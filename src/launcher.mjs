@@ -220,31 +220,20 @@ export function buildDispatchPrompt({
 
 export function buildFollowUpPrompt({
   issueIdentifier,
-  branchName = "",
   comment,
   promptContext,
-  guidance = null,
-  sessionCallback = null,
 }) {
-  const cleanIdentifier = String(issueIdentifier || "").trim();
-  const cleanBranch = String(branchName || "").trim();
-  const rawPromptContext = String(promptContext || "").trim();
   const rawCommentBody = String(comment?.body || "").trim();
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
-  const guidanceText = formatGuidance(guidance);
-
-  return [
-    `Follow-up on Linear issue ${cleanIdentifier || "UNKNOWN-ISSUE"}:`,
-    cleanBranch ? `Suggested branch name: ${cleanBranch}` : null,
-    commentBody && !isTextAlreadyIncluded(commentBody, rawPromptContext)
-      ? `\n${commentBody}`
-      : null,
-    rawPromptContext ? `\n${rawPromptContext}` : null,
-    guidanceText ? `\n## Linear Guidance\n${guidanceText}` : null,
-    ...buildCompactCallbackReminder(sessionCallback),
-  ]
-    .filter((line) => line !== null)
-    .join("\n");
+  if (commentBody) {
+    return commentBody;
+  }
+  const rawPromptContext = String(promptContext || "").trim();
+  if (rawPromptContext) {
+    return rawPromptContext;
+  }
+  const cleanIdentifier = String(issueIdentifier || "").trim();
+  return `Continue working on ${cleanIdentifier || "this task"}.`;
 }
 
 export function buildGitHubFeedbackPrompt({

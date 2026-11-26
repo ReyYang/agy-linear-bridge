@@ -447,7 +447,7 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       comment: { body: "Add an extra constraint" },
     });
     assert.equal(resumes.length, 1);
-    assert.ok(resumes[0].prompt.includes(expectedToken));
+    assert.equal(resumes[0].prompt, "Add an extra constraint");
     assert.equal(activities.at(-1).content.type, "thought");
     assert.equal(sessionStore.get("ase-handoff-1").status, "active");
 
@@ -703,12 +703,10 @@ test("EventDispatcher persists suggestedBranchName, includes it in initial thoug
     });
 
     assert.equal(resumes.length, 1);
-    assert.ok(resumes[0].prompt.startsWith("Follow-up on Linear issue ENG-101:"));
-    assert.ok(
-      resumes[0].prompt.includes("Suggested branch name: antigravity/eng-101-improve-throughput")
-    );
-    assert.ok(resumes[0].prompt.includes("## Linear Guidance\nFollow-up policy Y"));
-    assert.ok(resumes[0].prompt.includes("Run integration tests too"));
+    assert.equal(resumes[0].prompt, "Run integration tests too");
+    assert.ok(!resumes[0].prompt.includes("Follow-up on Linear issue"));
+    assert.ok(!resumes[0].prompt.includes("Suggested branch name:"));
+    assert.ok(!resumes[0].prompt.includes("## Linear Guidance"));
     assert.ok(!resumes[0].prompt.includes("This thread is for an agent session"));
     assert.ok(!resumes[0].prompt.includes("## Linear Agent Session Callback Protocol"));
   } finally {
