@@ -519,14 +519,13 @@ async function processLinearWebhookOnEdge({
   const runnerStatus = await store.getRunnerStatus();
 
   const ackBody = runnerStatus.online
-    ? action === "prompted"
-      ? `Received follow-up — forwarding to online Runner to resume the cloud session for ${issueLabel}...`
-      : `Accepted ${issueLabel} — fetching issue context and dispatching to online Runner to launch Antigravity Remote Agent...`
-    : `📥 Queued on Cloudflare Edge (Runner is currently offline or asleep — the cloud session for ${issueLabel} will launch automatically when Runner reconnects)...`;
+    ? `Working on ${issueLabel}...`
+    : `Queued on Cloudflare Edge (Runner is currently offline or asleep — ${issueLabel} will launch automatically when Runner reconnects)...`;
 
   await safeCreateActivity(linearClient, {
     agentSessionId,
     content: { type: "thought", body: ackBody },
+    ephemeral: true,
   });
 
   let issueContext = event.issue || {};

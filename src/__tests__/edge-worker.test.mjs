@@ -245,9 +245,10 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
   });
   assert.equal((await dupRes.json()).duplicate, true);
 
-  // Linear got an immediate offline-aware thought within the 10s rule!
+  // Linear got an immediate offline-aware ephemeral thought within the 10s rule!
   assert.equal(linearActivities.length, 1);
   assert.equal(linearActivities[0].content.type, "thought");
+  assert.equal(linearActivities[0].ephemeral, true);
   assert.match(linearActivities[0].content.body, /Runner is currently offline or asleep/);
 
   const healthOffline = await (await callEdge("/health")).json();
@@ -338,6 +339,8 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
 
   const claimedCount = await runnerRef.pollOnce();
   assert.equal(claimedCount, 1);
+  // Handoff launch should NOT spam a permanent boilerplate activity into Linear
+  assert.equal(linearActivities.length, 1);
   assert.equal(launches.length, 1);
   assert.equal(launches[0].remoteProject, "remote-backend-uuid");
   assert.match(

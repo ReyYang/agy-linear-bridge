@@ -3,7 +3,8 @@ import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs"
 
 /**
  * Watches active remote Antigravity conversations in read-only mode and forwards
- * live status thoughts, tool actions, keepalives, and completion fallback responses to Linear.
+ * live status thoughts, tool actions, PR links, and keepalives to Linear.
+ * Session completion is left entirely to Antigravity Remote's own callback.
  */
 export class RemoteStreamWatcher {
   constructor({
@@ -38,7 +39,6 @@ export class RemoteStreamWatcher {
       statusThrottleMs: Number.isFinite(w.statusThrottleMs) ? w.statusThrottleMs : 12_000,
       actionThrottleMs: Number.isFinite(w.actionThrottleMs) ? w.actionThrottleMs : 15_000,
       keepaliveMs: Number.isFinite(w.keepaliveMs) ? w.keepaliveMs : 900_000,
-      idleGraceMs: Number.isFinite(w.idleGraceMs) ? w.idleGraceMs : 5_000,
       maxConcurrent: Math.max(1, Number(w.maxConcurrent || 4)),
       maxDurationSec: Math.max(60, Number(w.maxDurationSec || 7_200)),
     };
@@ -101,7 +101,6 @@ export class RemoteStreamWatcher {
       seenActions: new Set(),
       pendingActions: [],
       actionTimer: null,
-      idleTimer: null,
       keepaliveTimer: null,
       killTimer: null,
       stopped: false,
@@ -156,9 +155,7 @@ export class RemoteStreamWatcher {
       this.logger.log?.(
         `[watcher] Process exited session=${agentSessionId} conv=${conversationId} code=${code} signal=${signal || "-"}`
       );
-      if (!entry.idleTimer) {
-        this._cleanupEntry(agentSessionId);
-      }
+      this._cleanupEntry(agentSessionId);
     });
 
     this.logger.log?.(
@@ -246,70 +243,7 @@ export class RemoteStreamWatcher {
     }
 
     if (event === "idle") {
-      if (entry.idleTimer) {
-        return;
-      }
-      const finalText = typeof msg.finalText === "string" ? msg.finalText.trim() : "";
-      const finalize = async () => {
-        entry.idleTimer = null;
-        if (entry.stopped) {
-          return;
-        }
-        try {
-          if (entry.pendingActions.length > 0 && this._isSessionActive(agentSessionId)) {
-            await this._flushPendingActions(agentSessionId);
-          }
-          if (finalText && this._isSessionActive(agentSessionId)) {
-            await this._syncPrUrlsFromText(agentSessionId, finalText);
-          }
-          if (!this._isSessionActive(agentSessionId)) {
-            this.logger.log?.(
-              `[watcher] Idle grace confirmed session=${agentSessionId} already handled externally`
-            );
-            return;
-          }
-          const body = finalText
-            ? [
-                `✅ Cloud Remote Agent turn completed (synced automatically by stream watcher):`,
-                "",
-                finalText,
-                "",
-                `- Resume/attach: \`agy --remote-agent --conversation=${entry.conversationId}\``,
-              ].join("\n")
-            : [
-                `✅ Cloud Remote Agent turn completed.`,
-                `- Resume/attach: \`agy --remote-agent --conversation=${entry.conversationId}\``,
-              ].join("\n");
-
-          await this._safeSendActivity({
-            agentSessionId,
-            content: {
-              type: "response",
-              body,
-            },
-          });
-          this.sessionStore.upsert(agentSessionId, {
-            status: "complete",
-            lastActivityType: "watcher_fallback_response",
-          });
-          this.logger.log?.(
-            `[watcher] Fallback completion response sent session=${agentSessionId} conv=${entry.conversationId}`
-          );
-        } finally {
-          this.stop(agentSessionId);
-        }
-      };
-
-      entry.idleTimer = setTimeout(() => {
-        finalize().catch((err) => {
-          this.logger.error?.(
-            `[watcher] Idle finalize failed session=${agentSessionId}:`,
-            err
-          );
-          this.stop(agentSessionId);
-        });
-      }, settings.idleGraceMs);
-      entry.idleTimer.unref?.();
+      // Session completion is owned by Antigravity Remote's own callback; ignore TUI idle heuristics.
       return;
     }
 
@@ -425,10 +359,8 @@ export class RemoteStreamWatcher {
       return;
     }
     if (entry.actionTimer) clearTimeout(entry.actionTimer);
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
     if (entry.keepaliveTimer) clearInterval(entry.keepaliveTimer);
     entry.actionTimer = null;
-    entry.idleTimer = null;
     entry.keepaliveTimer = null;
     this.active.delete(agentSessionId);
   }

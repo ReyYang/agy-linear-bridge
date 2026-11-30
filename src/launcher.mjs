@@ -222,18 +222,18 @@ export function buildFollowUpPrompt({
   issueIdentifier,
   comment,
   promptContext,
+  sessionCallback = null,
 }) {
   const rawCommentBody = String(comment?.body || "").trim();
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
-  if (commentBody) {
-    return commentBody;
-  }
   const rawPromptContext = String(promptContext || "").trim();
-  if (rawPromptContext) {
-    return rawPromptContext;
-  }
   const cleanIdentifier = String(issueIdentifier || "").trim();
-  return `Continue working on ${cleanIdentifier || "this task"}.`;
+  const basePrompt =
+    commentBody ||
+    rawPromptContext ||
+    `Continue working on ${cleanIdentifier || "this task"}.`;
+
+  return [basePrompt, ...buildCompactCallbackReminder(sessionCallback)].join("\n");
 }
 
 export function buildGitHubFeedbackPrompt({

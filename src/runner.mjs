@@ -363,16 +363,19 @@ export class EdgeRunner {
         status: "completed",
         agentSessionId,
         sessionPatch,
-        linearActivity: {
-          content: {
-            type: sessionCallback ? "thought" : "response",
-            body: [
-              `Forwarded follow-up to cloud Remote Agent session.`,
-              `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``,
-              `- Live progress and final \`response\` will be reported via Cloudflare Edge.`,
-            ].join("\n"),
-          },
-        },
+        ...(sessionCallback
+          ? {}
+          : {
+              linearActivity: {
+                content: {
+                  type: "response",
+                  body: [
+                    `✅ Forwarded follow-up to cloud Remote Agent session.`,
+                    `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``,
+                  ].join("\n"),
+                },
+              },
+            }),
       });
 
       if (!completeResp?.sessionStopped && sessionCallback && convId) {
@@ -627,13 +630,12 @@ export class EdgeRunner {
     };
 
     const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
-    const handoffLines = [
-      `🚀 Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched cloud Remote Agent via Cloudflare Edge:`,
+    const standaloneLines = [
+      `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched cloud Remote Agent:`,
       branchLine,
       convId
         ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
         : `- Launch log: \`${launchResult.logFile}\``,
-      `- Cloud session reports progress and final \`response\` directly to Cloudflare Edge.`,
     ].filter(Boolean);
 
     const completeResp = await this._reportJobComplete(jobId, {
@@ -641,12 +643,16 @@ export class EdgeRunner {
       agentSessionId,
       sessionPatch,
       sessionUpdate: { externalUrls: initialExternalUrls },
-      linearActivity: {
-        content: {
-          type: sessionCallback ? "thought" : "response",
-          body: handoffLines.join("\n"),
-        },
-      },
+      ...(sessionCallback
+        ? {}
+        : {
+            linearActivity: {
+              content: {
+                type: "response",
+                body: standaloneLines.join("\n"),
+              },
+            },
+          }),
     });
 
     if (!completeResp?.sessionStopped && sessionCallback && convId) {

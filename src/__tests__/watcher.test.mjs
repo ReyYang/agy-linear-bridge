@@ -97,6 +97,22 @@ test("watch_remote_agent.py extract_snapshot parses running tasks, actions, igno
   const loadingSnap = parseSnapshotWithPython(loadingFrame);
   assert.equal(loadingSnap.isIdle, false);
 
+  // Unhydrated startup welcome banner (when agy cleared "Loading conversation..." before rendering history)
+  const unhydratedBannerFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.20",
+    "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+    "    Gemini 4 Neon (High) workspace",
+    "   ▄remote workspace",
+    "  ▄▀▀      ▀▀▄",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · jianghu · Gemini 4 Neon · high",
+  ];
+  const unhydratedSnap = parseSnapshotWithPython(unhydratedBannerFrame);
+  assert.equal(unhydratedSnap.isRunning, false);
+  assert.equal(unhydratedSnap.isIdle, false);
+
   const idleFrame = [
     "○ Thought for 2m 10s",
     "● Ran (pnpm test)",
@@ -115,7 +131,7 @@ test("watch_remote_agent.py extract_snapshot parses running tasks, actions, igno
   assert.match(idleSnap.finalText, /84s to 6\.4s/);
 });
 
-test("RemoteStreamWatcher throttles status/actions, deduplicates actions, runs idle fallback only when active, and stops cleanly", async () => {
+test("RemoteStreamWatcher throttles status/actions, deduplicates actions, never closes sessions on idle, and stops cleanly", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-watcher-"));
   try {
     let fakeNow = 1_000_000;
@@ -138,7 +154,6 @@ test("RemoteStreamWatcher throttles status/actions, deduplicates actions, runs i
         statusThrottleMs: 12_000,
         actionThrottleMs: 15_000,
         keepaliveMs: 900_000,
-        idleGraceMs: 40,
         maxConcurrent: 2,
         maxDurationSec: 3600,
       },
@@ -219,78 +234,44 @@ test("RemoteStreamWatcher throttles status/actions, deduplicates actions, runs i
       parameter: "2 files (runtime.ts, outbound.ts)",
     });
 
-    // Idle while still active -> sends fallback response & completes session
+    // Any stray idle event must NEVER emit a fallback response or mark session complete
     await watcher.handleWatcherEvent("sess-1", {
       event: "idle",
-      finalText: "Investigated root cause and fixed in PR #99",
+      finalText: "",
     });
-    await new Promise((resolve) => setTimeout(resolve, 90));
-    assert.equal(activities.length, 4);
-    assert.equal(activities[3].content.type, "response");
-    assert.match(activities[3].content.body, /Investigated root cause and fixed in PR #99/);
-    assert.equal(sessionStore.get("sess-1").status, "complete");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(activities.length, 3);
+    assert.equal(sessionStore.get("sess-1").status, "active");
+    assert.equal(watcher.activeCount(), 1);
+
+    // Explicit stop terminates child cleanly (e.g. after remote callback completes session)
+    watcher.stop("sess-1");
     assert.equal(watcher.activeCount(), 0);
     assert.deepEqual(spawned[0].child.killedSignals, ["SIGTERM"]);
 
-    // Second session closed via callback during idle grace -> skips duplicate response
+    // stopAll terminates remaining watchers (and isResume forwards --resume)
     sessionStore.upsert("sess-2", {
       agyConversationId: "conv-2",
-      issueIdentifier: "ENG-102",
       status: "active",
     });
-    watcher.start({
-      agentSessionId: "sess-2",
-      conversationId: "conv-2",
-      issueIdentifier: "ENG-102",
-    });
-    await watcher.handleWatcherEvent("sess-2", {
-      event: "idle",
-      finalText: "Should not be emitted because callback finished it",
-    });
-    sessionStore.upsert("sess-2", { status: "complete" });
-    await new Promise((resolve) => setTimeout(resolve, 90));
-    assert.equal(activities.length, 4);
-    assert.equal(watcher.activeCount(), 0);
-
-    // stopAll terminates remaining watchers (and isResume forwards --resume)
-    sessionStore.upsert("sess-3", {
-      agyConversationId: "conv-3",
-      status: "active",
-    });
-    watcher.start({ agentSessionId: "sess-3", conversationId: "conv-3", isResume: true });
+    watcher.start({ agentSessionId: "sess-2", conversationId: "conv-2", isResume: true });
     assert.equal(watcher.activeCount(), 1);
-    assert.ok(spawned[2].args.includes("--resume"));
+    assert.ok(spawned[1].args.includes("--resume"));
     watcher.stopAll();
     assert.equal(watcher.activeCount(), 0);
-    assert.deepEqual(spawned[2].child.killedSignals, ["SIGTERM"]);
+    assert.deepEqual(spawned[1].child.killedSignals, ["SIGTERM"]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("watch_remote_agent.py should_emit_idle holds off during cold-uVM resume wakeup until saw_running=True", () => {
-  const py = [
-    "import importlib.util, json, sys",
-    "spec = importlib.util.spec_from_file_location('w', sys.argv[1])",
-    "mod = importlib.util.module_from_spec(spec)",
-    "spec.loader.exec_module(mod)",
-    "# 1) At t=10s in --resume mode (startup_grace=60s), previous turn footer looks idle -> must NOT emit idle",
-    "e1, s1 = mod.should_emit_idle(is_idle=True, saw_running=False, now=110.0, attached_at=100.0, idle_since=None, idle_confirm_seconds=8.0, startup_grace_seconds=60.0)",
-    "# 2) At t=25s uVM wakes up (saw_running=True) and finishes at t=40s -> starts counting idle_since=140.0",
-    "e2, s2 = mod.should_emit_idle(is_idle=True, saw_running=True, now=140.0, attached_at=100.0, idle_since=None, idle_confirm_seconds=8.0, startup_grace_seconds=60.0)",
-    "# 3) 8.5s later (t=48.5s) -> emits idle cleanly without waiting 60s",
-    "e3, s3 = mod.should_emit_idle(is_idle=True, saw_running=True, now=148.5, attached_at=100.0, idle_since=s2, idle_confirm_seconds=8.0, startup_grace_seconds=60.0)",
-    "print(json.dumps({'e1': e1, 's1': s1, 'e2': e2, 's2': s2, 'e3': e3}))",
-  ].join("\n");
-  const out = JSON.parse(execFileSync("python3", ["-c", py, WATCH_SCRIPT], { encoding: "utf8" }));
-  assert.equal(out.e1, false);
-  assert.equal(out.s1, null);
-  assert.equal(out.e2, false);
-  assert.equal(out.s2, 140.0);
-  assert.equal(out.e3, true);
+test("watch_remote_agent.py never emits idle completion heuristic", () => {
+  const src = fs.readFileSync(WATCH_SCRIPT, "utf8");
+  assert.ok(!src.includes('"event": "idle"'));
+  assert.ok(!src.includes("should_emit_idle"));
 });
 
-test("RemoteStreamWatcher extracts PR URLs from actions and finalText, preserving Antigravity Remote and deduplicating updates", async () => {
+test("RemoteStreamWatcher extracts PR URLs from actions, preserving Antigravity Remote and deduplicating updates", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-watcher-pr-"));
   try {
     const sessionUpdates = [];
@@ -308,7 +289,7 @@ test("RemoteStreamWatcher extracts PR URLs from actions and finalText, preservin
         rootDir: tmpDir,
         launcher: { pythonBin: "python3", agyBin: "agy" },
         paths: { watchScript: WATCH_SCRIPT },
-        watcher: { enabled: true, statusThrottleMs: 1000, actionThrottleMs: 0, idleGraceMs: 30 },
+        watcher: { enabled: true, statusThrottleMs: 1000, actionThrottleMs: 0 },
       },
       linearClient: {
         async createAgentActivity(payload) {
@@ -339,13 +320,14 @@ test("RemoteStreamWatcher extracts PR URLs from actions and finalText, preservin
     ]);
     assert.equal(sessionStore.get("sess-pr").prNumber, 205);
 
-    // Same PR mentioned in idle finalText should not trigger a duplicate updateAgentSession
+    // Same PR mentioned in another action should not trigger a duplicate updateAgentSession
     await watcher.handleWatcherEvent("sess-pr", {
-      event: "idle",
-      finalText: "Opened https://github.com/acme/backend-app/pull/205 for review.",
+      event: "action",
+      action: "Ran",
+      parameter: "gh pr view https://github.com/acme/backend-app/pull/205",
     });
-    await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(sessionUpdates.length, 1);
+    watcher.stopAll();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

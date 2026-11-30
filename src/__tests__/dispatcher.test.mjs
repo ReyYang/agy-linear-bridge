@@ -432,10 +432,9 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       /https:\/\/bridge\.example\.com\/api\/sessions\/ase-handoff-1\/activity/
     );
     assert.ok(launches[0].prompt.includes(`Authorization: Bearer ${expectedToken}`));
-    assert.equal(activities.length, 2);
+    assert.equal(activities.length, 1);
     assert.equal(activities[0].content.type, "thought");
-    assert.equal(activities[1].content.type, "thought");
-    assert.equal(activities[1].ephemeral, undefined);
+    assert.equal(activities[0].ephemeral, true);
     assert.equal(sessionStore.get("ase-handoff-1").status, "active");
     assert.equal(sessionStore.get("ase-handoff-1").aceUvmId, "uvm-123");
 
@@ -447,8 +446,11 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       comment: { body: "Add an extra constraint" },
     });
     assert.equal(resumes.length, 1);
-    assert.equal(resumes[0].prompt, "Add an extra constraint");
+    assert.ok(resumes[0].prompt.startsWith("Add an extra constraint\n\n> Callback "));
+    assert.ok(resumes[0].prompt.includes(expectedToken));
+    assert.equal(activities.length, 2);
     assert.equal(activities.at(-1).content.type, "thought");
+    assert.equal(activities.at(-1).ephemeral, true);
     assert.equal(sessionStore.get("ase-handoff-1").status, "active");
 
     const unauth = await fetch(`${baseLocal}/api/sessions/ase-handoff-1/activity`, {
@@ -685,9 +687,8 @@ test("EventDispatcher persists suggestedBranchName, includes it in initial thoug
       sessionStore.get("ase-branch-1").suggestedBranchName,
       "antigravity/eng-101-improve-throughput"
     );
-    assert.ok(
-      activities[1].content.body.includes("Suggested branch: `antigravity/eng-101-improve-throughput`")
-    );
+    assert.equal(activities.length, 1);
+    assert.equal(activities[0].ephemeral, true);
     assert.ok(launches[0].prompt.includes("Suggested branch name: antigravity/eng-101-improve-throughput"));
     assert.ok(launches[0].prompt.includes("## Linear Guidance\nWorkspace policy X"));
 
@@ -703,7 +704,10 @@ test("EventDispatcher persists suggestedBranchName, includes it in initial thoug
     });
 
     assert.equal(resumes.length, 1);
-    assert.equal(resumes[0].prompt, "Run integration tests too");
+    assert.ok(resumes[0].prompt.startsWith("Run integration tests too\n\n> Callback "));
+    assert.ok(
+      resumes[0].prompt.includes("https://bridge.example.com/api/sessions/ase-branch-1/activity")
+    );
     assert.ok(!resumes[0].prompt.includes("Follow-up on Linear issue"));
     assert.ok(!resumes[0].prompt.includes("Suggested branch name:"));
     assert.ok(!resumes[0].prompt.includes("## Linear Guidance"));

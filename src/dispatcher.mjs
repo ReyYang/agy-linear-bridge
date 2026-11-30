@@ -72,10 +72,7 @@ export class EventDispatcher {
       agentSessionId,
       content: {
         type: "thought",
-        body:
-          action === "prompted"
-            ? `Received follow-up — locating cloud session for ${issueLabel}...`
-            : `Accepted ${issueLabel} — routing issue and launching isolated Antigravity Remote Agent...`,
+        body: `Working on ${issueLabel}...`,
       },
       ephemeral: true,
     });
@@ -223,26 +220,19 @@ export class EventDispatcher {
       lastError: null,
     });
 
-    await this._safeSendActivity({
-      agentSessionId,
-      content: sessionCallback
-        ? {
-            type: "thought",
-            body: [
-              `Forwarded follow-up to cloud Remote Agent session.`,
-              `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``,
-              `- Live progress and final \`response\` will be reported via session callback.`,
-            ].join("\n"),
-          }
-        : {
-            type: "response",
-            body: [
-              `✅ Forwarded follow-up to cloud Remote Agent session.`,
-              `- Resume command: \`agy --remote-agent --conversation=${convId}\``,
-              `- Further updates will be posted directly on the issue.`,
-            ].join("\n"),
-          },
-    });
+    if (!sessionCallback) {
+      await this._safeSendActivity({
+        agentSessionId,
+        content: {
+          type: "response",
+          body: [
+            `✅ Forwarded follow-up to cloud Remote Agent session.`,
+            `- Resume command: \`agy --remote-agent --conversation=${convId}\``,
+            `- Further updates will be posted directly on the issue.`,
+          ].join("\n"),
+        },
+      });
+    }
 
     if (sessionCallback && convId) {
       this.watcher?.start({
@@ -428,32 +418,25 @@ export class EventDispatcher {
       externalUrls: initialExternalUrls,
     });
 
-    const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
-    const handoffLines = [
-      `🚀 Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched cloud Remote Agent; Linear AgentSession (\`active\`) handed off:`,
-      branchLine,
-      convId
-        ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
-        : `- Launch log: \`${launchResult.logFile}\` (\`--conversation\` ID not captured; check \`antigravity.google.com\`)`,
-      `- Cloud Agent will stream progress via callbacks and post the final \`response\` upon completion.`,
-    ].filter(Boolean);
+    if (!sessionCallback) {
+      const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
+      const standaloneLines = [
+        `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched isolated cloud Remote Agent.`,
+        branchLine,
+        convId
+          ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
+          : `- Launch log: \`${launchResult.logFile}\` (\`--conversation\` ID not captured; check \`antigravity.google.com\`)`,
+        `- Further progress, questions, and PRs will be posted via the cloud \`linear\` CLI.`,
+      ].filter(Boolean);
 
-    const standaloneLines = [
-      `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched isolated cloud Remote Agent.`,
-      branchLine,
-      convId
-        ? `- Resume/attach: \`agy --remote-agent --conversation=${convId}\``
-        : `- Launch log: \`${launchResult.logFile}\` (\`--conversation\` ID not captured; check \`antigravity.google.com\`)`,
-      `- Further progress, questions, and PRs will be posted via the cloud \`linear\` CLI.`,
-    ].filter(Boolean);
-
-    await this._safeSendActivity({
-      agentSessionId,
-      content: {
-        type: sessionCallback ? "thought" : "response",
-        body: (sessionCallback ? handoffLines : standaloneLines).join("\n"),
-      },
-    });
+      await this._safeSendActivity({
+        agentSessionId,
+        content: {
+          type: "response",
+          body: standaloneLines.join("\n"),
+        },
+      });
+    }
 
     if (sessionCallback && convId) {
       this.watcher?.start({
