@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import { getProjectsConfig } from "./config.mjs";
 import {
@@ -50,6 +53,7 @@ export class EdgeLinearProxy {
     this.edgeBaseUrl = String(edgeBaseUrl || "").replace(/\/+$/, "");
     this.runnerSecret = String(runnerSecret || "").trim();
     this.sessionMirror = sessionMirror;
+    this._isDefaultFetch = fetchImpl === fetch;
     this.fetchImpl = (...args) => fetchImpl(...args);
   }
 
@@ -132,6 +136,7 @@ export class EdgeRunner {
     this.pollIntervalMs = Math.max(500, Number(config.edge?.pollIntervalMs || 3_000));
     this.launcher = launcher;
     this.logger = logger;
+    this._isDefaultFetch = fetchImpl === fetch;
     this.fetchImpl = (...args) => fetchImpl(...args);
     this.routeIssueFn = routeIssueFn;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
@@ -279,6 +284,51 @@ export class EdgeRunner {
     const { event = {}, issueContext = {}, sessionCallback = null } = payload;
     const isFollowUp = Boolean(event.action === "prompted" && existing?.agyConversationId);
 
+    if (isFollowUp && existing?.execution === "local") {
+      const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
+      const comment = event.promptBody
+        ? { body: event.promptBody }
+        : event.comment || null;
+      const prompt = buildFollowUpPrompt({
+        issueIdentifier,
+        branchName: existing.suggestedBranchName || "",
+        comment,
+        promptContext: event.promptContext,
+        guidance: event.guidance,
+        sessionCallback: null,
+      });
+
+      const localResult = await this._executeLocalBridge({
+        project: {
+          localBridgeUrl: existing.localBridgeUrl,
+          localCwd: existing.localCwd,
+          localSession: existing.localSession,
+        },
+        prompt,
+        conversationId: existing.agyConversationId,
+        mode: existing.localMode || "auto",
+      });
+
+      const convId = localResult.conversationId || existing.agyConversationId;
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          execution: "local",
+          agyConversationId: convId,
+          status: "complete",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "response",
+            body: localResult.response || "✅ Local Mac agy follow-up completed.",
+          },
+        },
+      });
+      return;
+    }
+
     if (isFollowUp) {
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
       const comment = event.promptBody
@@ -338,6 +388,76 @@ export class EdgeRunner {
     }
 
     const projectsConfig = getProjectsConfig(this.config);
+
+    // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy.
+    if (projectsConfig.defaultExecution === "local") {
+      const localProject = {
+        key: issueContext?.project?.slugId || "local-mac",
+        name: issueContext?.project?.name || "Local Mac",
+        execution: "local",
+        localBridgeUrl: projectsConfig.defaultLocalBridgeUrl || "http://127.0.0.1:18765",
+        localCwd: projectsConfig.defaultLocalCwd || "",
+        localSession: projectsConfig.defaultLocalSession || "",
+        mode: projectsConfig.defaultMode || "auto",
+      };
+      const prompt = buildDispatchPrompt({
+        issueContext,
+        comment: event.promptBody
+          ? { body: event.promptBody }
+          : event.comment || null,
+        promptContext: event.promptContext,
+        guidance: event.guidance,
+        creator: event.creator,
+        project: localProject,
+        workflow: null,
+        sessionCallback: null,
+      });
+
+      await this.linearProxy
+        .createAgentActivity({
+          agentSessionId,
+          content: {
+            type: "thought",
+            body: `Accepted **${issueContext?.identifier || "issue"}** on **Mac Mini local \`agy\`** — executing...`,
+          },
+          ephemeral: true,
+        })
+        .catch(() => {});
+
+      const localResult = await this._executeLocalBridge({
+        project: localProject,
+        prompt,
+        mode: localProject.mode,
+      });
+
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          issueId: issueContext?.id || event.issue?.id || null,
+          issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+          projectKey: localProject.key,
+          projectName: localProject.name,
+          execution: "local",
+          localBridgeUrl: localProject.localBridgeUrl,
+          localCwd: localProject.localCwd || null,
+          localSession: localProject.localSession || null,
+          localMode: localProject.mode,
+          agyConversationId: localResult.conversationId || null,
+          matchedBy: "defaultExecution:local",
+          status: "complete",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "response",
+            body: localResult.response || "✅ Local Mac agy execution completed.",
+          },
+        },
+      });
+      return;
+    }
+
     const decision = await this.routeIssueFn({
       issueContext,
       promptContext: [event.promptContext, event.comment?.body, event.promptBody]
@@ -362,6 +482,66 @@ export class EdgeRunner {
           content: {
             type: "elicitation",
             body: decision.clarifyingQuestion,
+          },
+        },
+      });
+      return;
+    }
+
+    if (decision.project?.execution === "local") {
+      const resolvedMode = decision.project?.mode || "auto";
+      const prompt = buildDispatchPrompt({
+        issueContext,
+        comment: event.promptBody
+          ? { body: event.promptBody }
+          : event.comment || null,
+        promptContext: event.promptContext,
+        guidance: event.guidance,
+        creator: event.creator,
+        project: decision.project,
+        workflow: null,
+        sessionCallback: null,
+      });
+
+      await this.linearProxy
+        .createAgentActivity({
+          agentSessionId,
+          content: {
+            type: "thought",
+            body: `Routed to **${decision.project.name || decision.project.key}** (local Mac \`agy\`) — executing...`,
+          },
+          ephemeral: true,
+        })
+        .catch(() => {});
+
+      const localResult = await this._executeLocalBridge({
+        project: decision.project,
+        prompt,
+        mode: resolvedMode,
+      });
+
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          issueId: issueContext?.id || event.issue?.id || null,
+          issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+          projectKey: decision.project.key || "local",
+          projectName: decision.project.name || decision.project.key || "Local Mac",
+          execution: "local",
+          localBridgeUrl: decision.project.localBridgeUrl || null,
+          localCwd: decision.project.localCwd || null,
+          localSession: decision.project.localSession || null,
+          localMode: resolvedMode,
+          agyConversationId: localResult.conversationId || null,
+          matchedBy: decision.matchedBy,
+          status: "complete",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "response",
+            body: localResult.response || "✅ Local Mac agy execution completed.",
           },
         },
       });
@@ -477,6 +657,107 @@ export class EdgeRunner {
         issueIdentifier: sessionPatch.issueIdentifier || "",
       });
     }
+  }
+
+  _loadLocalBridgeConfig(project = {}) {
+    let url =
+      project.localBridgeUrl ||
+      process.env.LOCAL_AGY_BRIDGE_URL ||
+      "http://127.0.0.1:18765";
+    let token = process.env.LOCAL_AGY_BRIDGE_TOKEN || "";
+    const envPath =
+      process.env.LOCAL_AGY_BRIDGE_ENV_FILE ||
+      "/var/lib/openbot/OpenBot/Shared/agy-bridge.env";
+    if (!token && fs.existsSync(envPath)) {
+      for (const line of fs.readFileSync(envPath, "utf8").split("\n")) {
+        const t = line.trim();
+        if (t.startsWith("AGY_BRIDGE_TOKEN=")) token = t.slice(17).trim();
+        else if (t.startsWith("AGY_BRIDGE_URL=") && !project.localBridgeUrl) {
+          url = t.slice(15).trim();
+        }
+      }
+    }
+    if (!token) {
+      throw new Error(
+        "Missing LOCAL_AGY_BRIDGE_TOKEN (set in .env or /var/lib/openbot/OpenBot/Shared/agy-bridge.env)"
+      );
+    }
+    return { url: url.replace(/\/+$/, ""), token };
+  }
+
+  _postJsonLongTimeout(urlStr, headers, bodyStr, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const target = new URL(urlStr);
+      const lib = target.protocol === "https:" ? https : http;
+      const req = lib.request(
+        target,
+        {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Length": Buffer.byteLength(bodyStr, "utf8"),
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            resolve({
+              ok: res.statusCode >= 200 && res.statusCode < 300,
+              status: res.statusCode || 0,
+              text: async () => text,
+            });
+          });
+          res.on("error", reject);
+        }
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`Local agy bridge timed out after ${Math.round(timeoutMs / 1000)}s`));
+      });
+      req.on("error", reject);
+      req.write(bodyStr);
+      req.end();
+    });
+  }
+
+  async _executeLocalBridge({ project = {}, prompt, conversationId = null, mode = "auto" }) {
+    const { url, token } = this._loadLocalBridgeConfig(project);
+    const timeoutSec = Number(project.localTimeoutSec || 900);
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+    const bodyStr = JSON.stringify({
+      task: prompt,
+      cwd: project.localCwd || undefined,
+      session: conversationId ? undefined : project.localSession || undefined,
+      conversationId: conversationId || undefined,
+      mode,
+      wait: true,
+      timeoutSec,
+    });
+    // Avoid Node/undici's 300s default headersTimeout for long-running local `agy` tasks.
+    const res =
+      this._isDefaultFetch
+        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, (timeoutSec + 120) * 1000)
+        : await this.fetchImpl(`${url}/run`, {
+            method: "POST",
+            headers,
+            body: bodyStr,
+          });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(`Local agy bridge invalid JSON (HTTP ${res.status}): ${text.slice(0, 200)}`);
+    }
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || `Local agy bridge HTTP ${res.status}`);
+    }
+    return data;
   }
 
   async _handleGitHubFeedbackJob(jobId, agentSessionId, payload, existing) {
