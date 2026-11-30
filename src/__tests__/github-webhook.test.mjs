@@ -190,6 +190,48 @@ test("parseGitHubEvent normalizes pull_request, check_run, workflow_run, review,
   });
   assert.equal(reviewComment.kind, "pr_review_comment");
   assert.equal(reviewComment.line, 84);
+
+  const prMerged = parseGitHubEvent({
+    eventName: "pull_request",
+    deliveryId: "del-pr-merged-1",
+    payload: {
+      action: "closed",
+      repository: { full_name: "acme/backend-app" },
+      sender: { login: "alice" },
+      pull_request: {
+        number: 128,
+        merged: true,
+        merge_commit_sha: "merge-sha-999",
+        merged_by: { login: "bob" },
+        html_url: "https://github.com/acme/backend-app/pull/128",
+        title: "perf(ENG-101): optimize outbound concurrency",
+        body: "Fixes ENG-101",
+        head: { ref: "antigravity/eng-101-opt", sha: "sha-1" },
+      },
+    },
+  });
+  assert.equal(prMerged.kind, "pr_merged");
+  assert.equal(prMerged.prNumber, 128);
+  assert.equal(prMerged.mergedBy, "bob");
+  assert.equal(prMerged.mergeCommitSha, "merge-sha-999");
+  assert.deepEqual(prMerged.issueIdentifiers, ["ENG-101"]);
+
+  const prClosedUnmerged = parseGitHubEvent({
+    eventName: "pull_request",
+    deliveryId: "del-pr-closed-1",
+    payload: {
+      action: "closed",
+      repository: { full_name: "acme/backend-app" },
+      pull_request: {
+        number: 129,
+        merged: false,
+        html_url: "https://github.com/acme/backend-app/pull/129",
+        title: "abandoned PR",
+        head: { ref: "antigravity/eng-102", sha: "sha-2" },
+      },
+    },
+  });
+  assert.equal(prClosedUnmerged, null);
 });
 
 test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round cap, resumes on review, and ignores stopped sessions", async () => {

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
+import path from "node:path";
 import { getProjectsConfig } from "./config.mjs";
 import {
   buildDispatchPrompt,
@@ -17,6 +18,37 @@ const ANTIGRAVITY_EXTERNAL_URL = {
   label: "Antigravity Remote",
   url: "https://antigravity.google.com",
 };
+
+/**
+ * Resolve cross-platform default env file candidates for the local `agy` bridge.
+ */
+export function resolveDefaultLocalBridgeEnvPaths({
+  platform = process.platform,
+  homeDir = os.homedir(),
+  envFile = process.env.LOCAL_AGY_BRIDGE_ENV_FILE,
+} = {}) {
+  const explicit = String(envFile || "").trim();
+  if (explicit) {
+    return [explicit];
+  }
+  const home = String(homeDir || "").trim();
+  if (platform === "darwin") {
+    return [
+      path.join(home, ".config", "openbot", "agy-bridge.env"),
+      path.join(home, "OpenBot", "Shared", "agy-bridge.env"),
+      path.join(home, ".agy-bridge.env"),
+    ];
+  }
+  return [
+    "/var/lib/openbot/OpenBot/Shared/agy-bridge.env",
+    ...(home
+      ? [
+          path.join(home, ".config", "openbot", "agy-bridge.env"),
+          path.join(home, "OpenBot", "Shared", "agy-bridge.env"),
+        ]
+      : []),
+  ];
+}
 
 /**
  * Lightweight in-memory session mirror so `RemoteStreamWatcher` operates identically on the Runner.
@@ -157,6 +189,7 @@ export class EdgeRunner {
       });
     this.running = false;
     this._timer = null;
+    this.activeJobs = new Map();
   }
 
   _headers() {
@@ -166,7 +199,16 @@ export class EdgeRunner {
     };
   }
 
-  async pollOnce() {
+  _maxConcurrentJobs() {
+    return Math.max(1, Number(this.config.launcher?.maxConcurrentLaunches || 2));
+  }
+
+  async drainActiveJobs() {
+    if (this.activeJobs.size === 0) return;
+    await Promise.allSettled(Array.from(this.activeJobs.values()));
+  }
+
+  async pollOnce({ waitForJobs = true } = {}) {
     if (!this.edgeBaseUrl || !this.runnerSecret) {
       throw new Error("EDGE_BASE_URL (or PUBLIC_BASE_URL) and RUNNER_SHARED_SECRET are required");
     }
@@ -177,12 +219,17 @@ export class EdgeRunner {
       .filter((s) => s.status === "active")
       .map((s) => s.linearSessionId);
 
+    const maxConcurrent = this._maxConcurrentJobs();
+    const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
+    const activeJobIds = Array.from(this.activeJobs.keys());
+
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
       headers: this._headers(),
       body: JSON.stringify({
         runnerId: this.runnerId,
-        maxJobs: this.config.launcher?.maxConcurrentLaunches || 2,
+        maxJobs: availableSlots,
+        activeJobIds,
         activeWatchers: this.watcher.activeCount(),
         projectsCount: projectsConfig.projects.length,
         activeSessionIds,
@@ -203,7 +250,28 @@ export class EdgeRunner {
     }
 
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-    await Promise.all(jobs.map((job) => this._executeJob(job)));
+    const launched = [];
+    for (const job of jobs) {
+      const jobKey = String(job?.id || "");
+      if (jobKey && this.activeJobs.has(jobKey)) {
+        continue;
+      }
+      const runPromise = Promise.resolve()
+        .then(() => this._executeJob(job))
+        .finally(() => {
+          if (jobKey) {
+            this.activeJobs.delete(jobKey);
+          }
+        });
+      if (jobKey) {
+        this.activeJobs.set(jobKey, runPromise);
+      }
+      launched.push(runPromise);
+    }
+
+    if (waitForJobs && launched.length > 0) {
+      await Promise.all(launched);
+    }
     return jobs.length;
   }
 
@@ -671,10 +739,9 @@ export class EdgeRunner {
       process.env.LOCAL_AGY_BRIDGE_URL ||
       "http://127.0.0.1:18765";
     let token = process.env.LOCAL_AGY_BRIDGE_TOKEN || "";
-    const envPath =
-      process.env.LOCAL_AGY_BRIDGE_ENV_FILE ||
-      "/var/lib/openbot/OpenBot/Shared/agy-bridge.env";
-    if (!token && fs.existsSync(envPath)) {
+    const envCandidates = resolveDefaultLocalBridgeEnvPaths();
+    const envPath = envCandidates.find((p) => fs.existsSync(p)) || envCandidates[0];
+    if (!token && envPath && fs.existsSync(envPath)) {
       for (const line of fs.readFileSync(envPath, "utf8").split("\n")) {
         const t = line.trim();
         if (t.startsWith("AGY_BRIDGE_TOKEN=")) token = t.slice(17).trim();
@@ -685,7 +752,7 @@ export class EdgeRunner {
     }
     if (!token) {
       throw new Error(
-        "Missing LOCAL_AGY_BRIDGE_TOKEN (set in .env or /var/lib/openbot/OpenBot/Shared/agy-bridge.env)"
+        `Missing LOCAL_AGY_BRIDGE_TOKEN (set in .env, LOCAL_AGY_BRIDGE_ENV_FILE, or ${envPath})`
       );
     }
     return { url: url.replace(/\/+$/, ""), token };
@@ -847,9 +914,9 @@ export class EdgeRunner {
       if (!this.running) return;
       let delay = this.pollIntervalMs;
       try {
-        const count = await this.pollOnce();
+        const count = await this.pollOnce({ waitForJobs: false });
         consecutiveErrors = 0;
-        if (count > 0) {
+        if (count > 0 && this.activeJobs.size < this._maxConcurrentJobs()) {
           delay = 250;
         }
       } catch (err) {

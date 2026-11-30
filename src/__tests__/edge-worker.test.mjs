@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { createEdgeWorkerHandler } from "../edge/worker.mjs";
+import { createEdgeWorkerHandler, notifyPmWebhook } from "../edge/worker.mjs";
 import { EdgeRunner } from "../runner.mjs";
 
 /**
@@ -479,4 +479,303 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
   assert.equal(stopJobCount, 1);
   assert.equal(cancels.length, 1);
   assert.equal(cancels[0].conversationId, "conv-edge-500");
+});
+
+test("notifyPmWebhook signs HMAC-SHA256, emits type/data schema, retries 5xx/network once, skips 4xx retry, and isolates errors", async () => {
+  const secret = "pm-webhook-test-secret";
+  const cfg = { pmWebhook: { url: "https://signal.example.com/hook", secret } };
+
+  // 1) 502 then 200 -> retries once with identical deliveryId and valid HMAC signature
+  const attempts = [];
+  const okAfterRetry = await notifyPmWebhook({
+    cfg,
+    retryDelayMs: 1,
+    timeoutMs: 2000,
+    event: {
+      kind: "pr_merged",
+      agentSessionId: "ase-pm-1",
+      issueIdentifier: "ENG-900",
+      projectKey: "backend-app",
+      githubRepo: "acme/backend-app",
+      prNumber: 77,
+    },
+    fetchImpl: async (url, init) => {
+      attempts.push({ url: String(url), init });
+      if (attempts.length === 1) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  assert.equal(okAfterRetry, true);
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].init.signal, "expected AbortSignal.timeout to be attached");
+
+  const headers1 = attempts[0].init.headers;
+  const headers2 = attempts[1].init.headers;
+  assert.equal(headers1["X-OpenBot-Delivery-Id"], headers2["X-OpenBot-Delivery-Id"]);
+
+  const rawBody = attempts[1].init.body;
+  const expectedSig = crypto
+    .createHmac("sha256", secret)
+    .update(`${headers2["X-OpenBot-Timestamp"]}.${headers2["X-OpenBot-Delivery-Id"]}.${rawBody}`, "utf8")
+    .digest("hex");
+  assert.equal(headers2["X-OpenBot-Signature"], `sha256=${expectedSig}`);
+
+  const parsed = JSON.parse(rawBody);
+  assert.equal(parsed.type, "agy.pr_merged");
+  assert.equal(parsed.data.source, "agy-linear-bridge");
+  assert.ok(typeof parsed.data.timestamp === "string" && parsed.data.timestamp.length > 0);
+  assert.equal(parsed.data.agentSessionId, "ase-pm-1");
+  assert.equal(parsed.data.issueIdentifier, "ENG-900");
+  assert.equal(parsed.data.projectKey, "backend-app");
+  assert.equal(parsed.data.githubRepo, "acme/backend-app");
+  assert.equal(parsed.data.prNumber, 77);
+
+  // 2) 400 -> does NOT retry
+  let badReqCount = 0;
+  const ok400 = await notifyPmWebhook({
+    cfg,
+    retryDelayMs: 1,
+    event: { kind: "agent_error", agentSessionId: "ase-pm-2" },
+    fetchImpl: async () => {
+      badReqCount += 1;
+      return new Response("invalid payload", { status: 400 });
+    },
+  });
+  assert.equal(ok400, false);
+  assert.equal(badReqCount, 1);
+
+  // 3) Network error -> retries once and isolates error without throwing
+  let netErrCount = 0;
+  const okNetErr = await notifyPmWebhook({
+    cfg,
+    retryDelayMs: 1,
+    event: { kind: "agent_response", agentSessionId: "ase-pm-3" },
+    fetchImpl: async () => {
+      netErrCount += 1;
+      throw new Error("ECONNRESET");
+    },
+  });
+  assert.equal(okNetErr, false);
+  assert.equal(netErrCount, 2);
+});
+
+test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non-blocking, and emits pr_opened & pr_merged via injected fetchImpl", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = 1_760_000_000_000;
+  const baseEnv = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "lin-cid",
+    LINEAR_CLIENT_SECRET: "lin-csec",
+    LINEAR_WEBHOOK_SECRET: "lin-wh-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-wh-sec",
+    RUNNER_SHARED_SECRET: "runner-super-secret",
+  };
+  const pmEnv = {
+    ...baseEnv,
+    PM_WEBHOOK_URL: "https://signal.example.com/pm",
+    PM_WEBHOOK_SECRET: "pm-sec-123",
+  };
+
+  const pmDeliveries = [];
+  let releaseSlowPm = null;
+  let blockNextPm = false;
+
+  const fetchMock = async (url, init = {}) => {
+    const u = String(url);
+    if (u === "https://api.linear.app/graphql") {
+      const { query, variables } = JSON.parse(init.body);
+      if (query.includes("AgentActivityCreate")) {
+        return Response.json({
+          data: {
+            agentActivityCreate: { success: true, agentActivity: { id: "act-pm-1" } },
+          },
+        });
+      }
+      if (query.includes("AgentSessionUpdate")) {
+        return Response.json({
+          data: { agentSessionUpdate: { success: true, agentSession: { id: variables.id } } },
+        });
+      }
+    }
+    if (u === "https://signal.example.com/pm") {
+      if (blockNextPm) {
+        blockNextPm = false;
+        await new Promise((resolve) => {
+          releaseSlowPm = resolve;
+        });
+      }
+      pmDeliveries.push({
+        headers: init.headers,
+        body: JSON.parse(init.body),
+      });
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected external fetch: ${u}`);
+  };
+
+  const backgroundPromises = [];
+  const makeCtx = () => ({
+    waitUntil(p) {
+      backgroundPromises.push(p);
+    },
+  });
+  const flushBg = async () => {
+    while (backgroundPromises.length > 0) {
+      const batch = backgroundPromises.splice(0, backgroundPromises.length);
+      await Promise.all(batch);
+    }
+  };
+
+  const handler = createEdgeWorkerHandler({
+    fetchImpl: fetchMock,
+    nowFn: () => nowMs,
+    pmWebhookRetryDelayMs: 1,
+  });
+
+  // 1) /health pmWebhookConfigured flag
+  const healthUnconf = await (
+    await handler(new Request("https://bridge.example.com/health"), baseEnv, makeCtx())
+  ).json();
+  assert.equal(healthUnconf.pmWebhookConfigured, false);
+
+  const healthConf = await (
+    await handler(new Request("https://bridge.example.com/health"), pmEnv, makeCtx())
+  ).json();
+  assert.equal(healthConf.pmWebhookConfigured, true);
+
+  // Seed token and a session via /api/runner/bootstrap
+  await handler(
+    new Request("https://bridge.example.com/api/runner/bootstrap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer runner-super-secret",
+      },
+      body: JSON.stringify({
+        token: {
+          accessToken: "lin-tok",
+          refreshToken: "lin-ref",
+          expiresAt: nowMs + 3_600_000,
+          authMode: "oauth",
+        },
+        sessions: [
+          {
+            linearSessionId: "ase-pm-edge",
+            issueIdentifier: "ENG-777",
+            projectKey: "game-proj",
+            githubRepo: "acme/game-repo",
+            suggestedBranchName: "antigravity/eng-777",
+            agyConversationId: "conv-pm-777",
+            status: "active",
+          },
+        ],
+      }),
+    }),
+    pmEnv,
+    makeCtx()
+  );
+
+  // 2) Runner job complete dispatches PM webhook non-blocking via waitUntil
+  blockNextPm = true;
+  const completeRes = await handler(
+    new Request("https://bridge.example.com/api/runner/jobs/job-pm-1/complete", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer runner-super-secret",
+      },
+      body: JSON.stringify({
+        status: "completed",
+        agentSessionId: "ase-pm-edge",
+        sessionPatch: {
+          issueIdentifier: "ENG-777",
+          projectKey: "game-proj",
+          githubRepo: "acme/game-repo",
+          status: "complete",
+        },
+        linearActivity: {
+          content: { type: "response", body: "Finished ENG-777" },
+        },
+      }),
+    }),
+    pmEnv,
+    makeCtx()
+  );
+  // HTTP response returned BEFORE slow PM webhook resolved!
+  assert.equal(completeRes.status, 200);
+  assert.equal(pmDeliveries.length, 0);
+  assert.ok(typeof releaseSlowPm === "function", "expected slow PM webhook to be in-flight");
+  releaseSlowPm();
+  await flushBg();
+
+  assert.equal(pmDeliveries.length, 1);
+  assert.equal(pmDeliveries[0].body.type, "agy.agent_response");
+  assert.equal(pmDeliveries[0].body.data.agentSessionId, "ase-pm-edge");
+  assert.equal(pmDeliveries[0].body.data.issueIdentifier, "ENG-777");
+  assert.equal(pmDeliveries[0].body.data.projectKey, "game-proj");
+  assert.equal(pmDeliveries[0].body.data.githubRepo, "acme/game-repo");
+
+  // 3) GitHub PR opened + PR merged -> both delivered via injected fetchImpl
+  const postGh = async (deliveryId, payload) => {
+    const raw = Buffer.from(JSON.stringify(payload), "utf8");
+    const res = await handler(
+      new Request("https://bridge.example.com/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "pull_request",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": signGitHub("gh-wh-sec", raw),
+        },
+        body: raw,
+      }),
+      pmEnv,
+      makeCtx()
+    );
+    await flushBg();
+    return res;
+  };
+
+  const openRes = await postGh("gh-pm-open", {
+    action: "opened",
+    repository: { full_name: "acme/game-repo" },
+    pull_request: {
+      number: 42,
+      html_url: "https://github.com/acme/game-repo/pull/42",
+      title: "feat(ENG-777): add boss fight",
+      head: { ref: "antigravity/eng-777", sha: "sha-open" },
+    },
+  });
+  assert.equal(openRes.status, 200);
+  assert.equal(pmDeliveries.length, 2);
+  assert.equal(pmDeliveries[1].body.type, "agy.pr_opened");
+  assert.equal(pmDeliveries[1].body.data.projectKey, "game-proj");
+  assert.equal(pmDeliveries[1].body.data.githubRepo, "acme/game-repo");
+
+  const mergeRes = await postGh("gh-pm-merge", {
+    action: "closed",
+    repository: { full_name: "acme/game-repo" },
+    pull_request: {
+      number: 42,
+      merged: true,
+      merge_commit_sha: "merge-sha-42",
+      merged_by: { login: "alice" },
+      html_url: "https://github.com/acme/game-repo/pull/42",
+      title: "feat(ENG-777): add boss fight",
+      head: { ref: "antigravity/eng-777", sha: "sha-open" },
+    },
+  });
+  assert.equal(mergeRes.status, 200);
+  assert.equal((await mergeRes.json()).kind, "pr_merged");
+  assert.equal(pmDeliveries.length, 3);
+  assert.equal(pmDeliveries[2].body.type, "agy.pr_merged");
+  assert.equal(pmDeliveries[2].body.data.agentSessionId, "ase-pm-edge");
+  assert.equal(pmDeliveries[2].body.data.issueIdentifier, "ENG-777");
+  assert.equal(pmDeliveries[2].body.data.projectKey, "game-proj");
+  assert.equal(pmDeliveries[2].body.data.githubRepo, "acme/game-repo");
+  assert.equal(pmDeliveries[2].body.data.mergedBy, "alice");
+  assert.equal(pmDeliveries[2].body.data.mergeCommitSha, "merge-sha-42");
 });

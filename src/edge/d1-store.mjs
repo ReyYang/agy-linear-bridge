@@ -492,11 +492,16 @@ export class D1BridgeStore {
   async claimJobs({ runnerId, maxJobs = 2, leaseMs = 300_000 }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
-    const limit = Math.max(1, Math.min(10, Number(maxJobs) || 2));
+    const parsedMax = Number(maxJobs);
+    const stopOnly = Number.isFinite(parsedMax) && parsedMax <= 0;
+    const limit = stopOnly ? 10 : Math.max(1, Math.min(10, parsedMax || 2));
+    const whereClause = stopOnly
+      ? "kind = 'stop_session' AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))"
+      : "status = 'pending' OR (status = 'claimed' AND lease_until < ?)";
     const candidatesRes = await this.db
       .prepare(
         `SELECT * FROM runner_jobs
-         WHERE status = 'pending' OR (status = 'claimed' AND lease_until < ?)
+         WHERE ${whereClause}
          ORDER BY created_at ASC
          LIMIT ?`
       )
@@ -546,6 +551,31 @@ export class D1BridgeStore {
     }
 
     return claimed;
+  }
+
+  async extendJobLeases({ runnerId, jobIds = [], leaseMs = 300_000 }) {
+    const ids = (Array.isArray(jobIds) ? jobIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean);
+    if (ids.length === 0) {
+      return 0;
+    }
+    await ensureEdgeSchema(this.db);
+    const now = this.nowFn();
+    const leaseUntil = now + leaseMs;
+    let updated = 0;
+    for (const jobId of ids) {
+      const res = await this.db
+        .prepare(
+          `UPDATE runner_jobs
+           SET lease_until = ?, updated_at = ?
+           WHERE id = ? AND status = 'claimed' AND claimed_by = ?`
+        )
+        .bind(leaseUntil, now, jobId, String(runnerId || "runner"))
+        .run();
+      updated += Number(res?.meta?.changes ?? res?.changes ?? 0);
+    }
+    return updated;
   }
 
   async completeJob(jobId, { status = "completed", lastError = null } = {}) {

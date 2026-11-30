@@ -45,6 +45,12 @@ export default defineConfig({
       ...(process.env.GITHUB_WEBHOOK_SECRET
         ? { GITHUB_WEBHOOK_SECRET: bindings.secret() }
         : {}),
+      ...(process.env.PM_WEBHOOK_URL
+        ? { PM_WEBHOOK_URL: bindings.text(process.env.PM_WEBHOOK_URL) }
+        : {}),
+      ...(process.env.PM_WEBHOOK_SECRET
+        ? { PM_WEBHOOK_SECRET: bindings.secret() }
+        : {}),
     },
   },
 });

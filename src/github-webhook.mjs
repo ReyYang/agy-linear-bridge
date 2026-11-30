@@ -165,10 +165,11 @@ export function parseGitHubEvent({
   );
 
   if (event === "pull_request") {
-    if (!["opened", "reopened", "synchronize"].includes(action)) {
+    const pr = payload.pull_request;
+    const isMerged = action === "closed" && pr?.merged === true;
+    if (!["opened", "reopened", "synchronize"].includes(action) && !isMerged) {
       return null;
     }
-    const pr = payload.pull_request;
     const prNumber = Number(pr?.number);
     if (!repo || !pr || !Number.isFinite(prNumber) || prNumber <= 0) {
       return null;
@@ -182,6 +183,21 @@ export function parseGitHubEvent({
         ...extractBranchIssueIdentifiers(branch),
       ])
     );
+    if (isMerged) {
+      return {
+        kind: "pr_merged",
+        deliveryId: String(deliveryId || ""),
+        repo,
+        prNumber,
+        prUrl,
+        branch,
+        title,
+        headSha: String(pr.head?.sha || "").trim(),
+        mergeCommitSha: String(pr.merge_commit_sha || "").trim() || null,
+        mergedBy: String(pr.merged_by?.login || payload.sender?.login || "").trim() || null,
+        issueIdentifiers,
+      };
+    }
     return {
       kind: "pr_sync",
       deliveryId: String(deliveryId || ""),
