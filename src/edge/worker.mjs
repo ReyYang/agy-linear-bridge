@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  buildReviewGroupKey,
   extractPullRequestUrls,
   mergeExternalUrls,
   parseGitHubEvent,
@@ -124,6 +125,10 @@ function resolveEnvConfig(env) {
         String(env.GITHUB_REVIEW_AUTO_RESUME || "true").toLowerCase() !== "false",
       maxCiFixRounds,
       ignoredActors: String(env.GITHUB_IGNORED_ACTORS || "")
+        .split(/[,\s]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+      allowedBotActors: String(env.GITHUB_ALLOWED_BOT_ACTORS || "")
         .split(/[,\s]+/)
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean),
@@ -458,6 +463,7 @@ export function createEdgeWorkerHandler({
           deliveryId,
           payload,
           ignoredActors: cfg.github.ignoredActors,
+          allowedBotActors: cfg.github.allowedBotActors,
         });
 
         if (ghEvent) {
@@ -626,6 +632,7 @@ async function processLinearWebhookOnEdge({
       issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
     status: isFollowUp ? "queued_followup" : "queued",
+    lastActivityType: null,
     lastError: null,
   });
 
@@ -799,6 +806,7 @@ async function processGitHubWebhookOnEdge({
       lastCiFixSha: ghEvent.headSha || null,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       status: "queued_followup",
+      lastActivityType: null,
     });
 
     await safeCreateActivity(linearClient, {
@@ -831,6 +839,14 @@ async function processGitHubWebhookOnEdge({
       return;
     }
 
+    const reviewGroupKey = buildReviewGroupKey(ghEvent);
+    if (reviewGroupKey) {
+      const isFirstInReview = await store.markDeliverySeen(reviewGroupKey, "github_review");
+      if (!isFirstInReview) {
+        return;
+      }
+    }
+
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
@@ -841,6 +857,7 @@ async function processGitHubWebhookOnEdge({
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       externalUrls,
       status: "queued_followup",
+      lastActivityType: null,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
 
@@ -1097,19 +1114,57 @@ async function handleRunnerApi({
       }
     }
 
-    return Response.json({ ok: true, jobs, stopWatcherSessionIds });
+    let activeSessions;
+    if (body.hydrateActiveSessions === true) {
+      const maxAgeMs =
+        Number.isFinite(Number(body.watcherMaxDurationSec)) &&
+        Number(body.watcherMaxDurationSec) > 0
+          ? Number(body.watcherMaxDurationSec) * 1000
+          : 7_200_000;
+      const limit =
+        Number.isFinite(Number(body.watcherMaxConcurrent)) &&
+        Number(body.watcherMaxConcurrent) > 0
+          ? Math.min(20, Number(body.watcherMaxConcurrent))
+          : 4;
+      const watchable = await store.listActiveWatchableSessions({ maxAgeMs, limit });
+      activeSessions = watchable.map((s) => ({
+        linearSessionId: s.linearSessionId,
+        agyConversationId: s.agyConversationId,
+        issueIdentifier: s.issueIdentifier || "",
+        ...(s.prUrl ? { prUrl: s.prUrl } : {}),
+        ...(s.prRepo ? { prRepo: s.prRepo } : {}),
+        ...(s.prNumber !== undefined ? { prNumber: s.prNumber } : {}),
+        ...(Array.isArray(s.externalUrls) ? { externalUrls: s.externalUrls } : {}),
+        ...(s.resolvedMode ? { resolvedMode: s.resolvedMode } : {}),
+        ...(s.memoryBank ? { memoryBank: s.memoryBank } : {}),
+        status: s.status,
+        updatedAt: s.updatedAt,
+      }));
+    }
+
+    return Response.json({
+      ok: true,
+      jobs,
+      stopWatcherSessionIds,
+      ...(activeSessions !== undefined ? { activeSessions } : {}),
+    });
   }
 
   const completeMatch = url.pathname.match(/^\/api\/runner\/jobs\/([^/]+)\/complete$/);
   if (completeMatch) {
     const jobId = decodeURIComponent(completeMatch[1]).trim();
     const agentSessionId = String(body.agentSessionId || "").trim();
+    const existingJob = await store.getJob(jobId);
     await store.completeJob(jobId, {
       status: body.status === "failed" ? "failed" : "completed",
       lastError: body.lastError || null,
     });
 
+    const TERMINAL_STATUSES = new Set(["complete", "error", "awaiting_clarification"]);
+    const TERMINAL_ACTIVITIES = new Set(["response", "error", "elicitation"]);
+
     let sessionStopped = false;
+    let sessionAlreadyTerminal = false;
     if (agentSessionId) {
       const current = await store.getSession(agentSessionId);
       if (current?.status === "stopped") {
@@ -1131,16 +1186,64 @@ async function handleRunnerApi({
           });
         }
       } else {
+        const currentUpdatedMs = Date.parse(current?.updatedAt || "");
+        const jobCreatedMs = Number(existingJob?.createdAt || 0);
+        sessionAlreadyTerminal = Boolean(
+          current &&
+            TERMINAL_STATUSES.has(current.status) &&
+            TERMINAL_ACTIVITIES.has(current.lastActivityType) &&
+            (!jobCreatedMs || (Number.isFinite(currentUpdatedMs) && currentUpdatedMs >= jobCreatedMs))
+        );
+
+        const existingUrls =
+          Array.isArray(current?.externalUrls) && current.externalUrls.length > 0
+            ? current.externalUrls
+            : [];
+
         if (body.sessionPatch && typeof body.sessionPatch === "object") {
-          await store.upsertSession(agentSessionId, body.sessionPatch);
+          const patchToApply = sessionAlreadyTerminal
+            ? Object.fromEntries(
+                Object.entries(body.sessionPatch).filter(
+                  ([key]) => key !== "status" && key !== "lastActivityType" && key !== "lastError"
+                )
+              )
+            : { ...body.sessionPatch };
+          if (existingUrls.length > 0 && Array.isArray(patchToApply.externalUrls)) {
+            patchToApply.externalUrls = mergeExternalUrls(existingUrls, patchToApply.externalUrls);
+          }
+          if (Object.keys(patchToApply).length > 0) {
+            await store.upsertSession(agentSessionId, patchToApply);
+          }
         }
         if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
-          await safeUpdateSession(linearClient, {
-            id: agentSessionId,
-            ...body.sessionUpdate,
-          });
+          const updatePayload = { ...body.sessionUpdate };
+          let skipSessionUpdate = false;
+          if (existingUrls.length > 0 && Array.isArray(updatePayload.externalUrls)) {
+            const mergedUpdateUrls = mergeExternalUrls(existingUrls, updatePayload.externalUrls);
+            updatePayload.externalUrls = mergedUpdateUrls;
+            const existingSet = new Set(
+              existingUrls.map((u) => String(u?.url || "").trim().toLowerCase())
+            );
+            const addsNewUrl = mergedUpdateUrls.some(
+              (u) => !existingSet.has(String(u?.url || "").trim().toLowerCase())
+            );
+            if (
+              sessionAlreadyTerminal &&
+              !addsNewUrl &&
+              updatePayload.plan === undefined &&
+              updatePayload.summary === undefined
+            ) {
+              skipSessionUpdate = true;
+            }
+          }
+          if (!skipSessionUpdate) {
+            await safeUpdateSession(linearClient, {
+              id: agentSessionId,
+              ...updatePayload,
+            });
+          }
         }
-        if (body.linearActivity && typeof body.linearActivity === "object") {
+        if (!sessionAlreadyTerminal && body.linearActivity && typeof body.linearActivity === "object") {
           await safeCreateActivity(linearClient, {
             agentSessionId,
             ...body.linearActivity,
@@ -1175,7 +1278,7 @@ async function handleRunnerApi({
       }
     }
 
-    return Response.json({ ok: true, sessionStopped });
+    return Response.json({ ok: true, sessionStopped, sessionAlreadyTerminal });
   }
 
   const proxyActMatch = url.pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/activity$/);

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { EdgeRunner, resolveDefaultLocalBridgeEnvPaths } from "../runner.mjs";
 
@@ -262,4 +265,135 @@ test("resolveDefaultLocalBridgeEnvPaths resolves platform-appropriate candidates
     envFile: "/custom/path/agy-bridge.env",
   });
   assert.deepEqual(explicit, ["/custom/path/agy-bridge.env"]);
+});
+
+test("EdgeRunner execution=local loads WORKFLOW.md from localCwd and never poisons Hindsight bank with hex slugId", async () => {
+  const prevToken = process.env.LOCAL_AGY_BRIDGE_TOKEN;
+  process.env.LOCAL_AGY_BRIDGE_TOKEN = "test-local-token";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-local-wf-"));
+
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "WORKFLOW.md"),
+      "---\nmode: plan\n---\nAlways run local smoke test before replying.\n",
+      "utf8"
+    );
+
+    const runBodies = [];
+    const memoryCalls = [];
+    const completeBodies = [];
+    const fetchImpl = async (url, init = {}) => {
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (String(url).endsWith("/run")) {
+        runBodies.push(body);
+        return Response.json({ ok: true, conversationId: "loc-conv-wf", response: "OK" });
+      }
+      if (String(url).includes("/complete")) {
+        completeBodies.push(body);
+      }
+      return Response.json({ ok: true });
+    };
+
+    const memoryClient = {
+      async prefetchContext({ bank, query }) {
+        memoryCalls.push({ bank, query });
+        return {
+          bank: bank || "global",
+          projectInitialized: Boolean(bank),
+          markdown: "## Global Preferences\nKeep it concise.",
+        };
+      },
+    };
+
+    // 1) Per-project execution=local loads WORKFLOW.md from localCwd and applies fm.mode=plan
+    const runnerPerProj = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        projectsConfig: {
+          projects: [
+            {
+              key: "local-repo",
+              name: "Local Repo",
+              githubRepo: "anilpixel/tabgate",
+              execution: "local",
+              localBridgeUrl: "http://127.0.0.1:18765",
+              localCwd: tmpDir,
+              mode: "auto",
+              linear: { labels: ["local-mac"] },
+            },
+          ],
+        },
+      },
+      memoryClient,
+      fetchImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runnerPerProj._handleLinearDispatchJob(
+      "job-loc-wf",
+      "sess-loc-wf",
+      {
+        event: { action: "created", promptBody: "Check local build" },
+        issueContext: {
+          id: "iss-wf",
+          identifier: "TAB-7",
+          title: "Check local build",
+          labels: { nodes: [{ name: "local-mac" }] },
+        },
+      },
+      null
+    );
+
+    assert.equal(runBodies.length, 1);
+    assert.equal(runBodies[0].mode, "plan", "WORKFLOW.md frontmatter mode must apply on execution=local");
+    assert.ok(runBodies[0].task.includes("Always run local smoke test before replying."));
+    assert.ok(runBodies[0].task.includes('<memory_context bank="tabgate" prefetched="true"'));
+    assert.equal(memoryCalls[0].bank, "tabgate");
+    assert.equal(completeBodies[0].sessionPatch.memoryBank, "tabgate");
+    assert.equal(completeBodies[0].sessionPatch.resolvedMode, "plan");
+
+    // 2) defaultExecution=local with unmatched Linear hex slugId must NOT pass hex slugId as memoryBank
+    const runnerDefaultLocal = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        projectsConfig: {
+          defaultExecution: "local",
+          defaultLocalBridgeUrl: "http://127.0.0.1:18765",
+          defaultLocalCwd: tmpDir,
+          projects: [],
+        },
+      },
+      memoryClient,
+      fetchImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runnerDefaultLocal._handleLinearDispatchJob(
+      "job-def-loc",
+      "sess-def-loc",
+      {
+        event: { action: "created", promptBody: "Ad-hoc Mac task" },
+        issueContext: {
+          id: "iss-hex",
+          identifier: "OPS-88",
+          title: "Ad-hoc Mac task",
+          project: { id: "p-unmatched", name: "Random", slugId: "979c484ec393" },
+        },
+      },
+      null
+    );
+
+    assert.equal(memoryCalls[1].bank, "", "unmatched defaultExecution=local must prefetch global only");
+    assert.ok(!runBodies[1].task.includes("979c484ec393"), "hex slugId must never appear as --bank");
+    assert.equal(completeBodies[1].sessionPatch.memoryBank, undefined);
+    assert.equal(completeBodies[1].sessionPatch.projectKey, "local-mac");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevToken === undefined) delete process.env.LOCAL_AGY_BRIDGE_TOKEN;
+    else process.env.LOCAL_AGY_BRIDGE_TOKEN = prevToken;
+  }
 });

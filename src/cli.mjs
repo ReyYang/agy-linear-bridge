@@ -56,8 +56,9 @@ async function cmdRunner(config) {
     );
   }
   const runner = new EdgeRunner({ config });
-  // Perform one immediate poll so auth/connectivity errors surface right on startup
-  await runner.pollOnce();
+  // Perform one immediate non-blocking poll so auth/connectivity errors surface right on startup
+  // without stalling heartbeats or lease extensions if jobs are already queued.
+  await runner.pollOnce({ waitForJobs: false });
   runner.start();
   console.log(
     `[agy-linear-bridge:runner] Connected to edge=${config.edge.baseUrl} runnerId=${runner.runnerId} (outbound-only, zero local ports)`

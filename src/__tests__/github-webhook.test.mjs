@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildReviewGroupKey,
   extractIssueIdentifiers,
   extractPullRequestUrls,
   parseGitHubEvent,
@@ -354,7 +355,7 @@ test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round c
       { label: "PR #128", url: "https://github.com/acme/backend-app/pull/128" },
     ]);
 
-    // 2) Review comment -> resumes remote conversation + starts watcher
+    // 2) Review comment -> resumes remote conversation once with lean prompt (no raw body dump, asks to fetch & resolve)
     const reviewRes = await postGh("pull_request_review_comment", "del-2", {
       action: "created",
       repository: { full_name: "acme/backend-app" },
@@ -364,6 +365,8 @@ test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round c
         head: { ref: "antigravity/eng-101-opt" },
       },
       comment: {
+        id: 2001,
+        pull_request_review_id: 9001,
         body: "Use per-entity key queue here",
         path: "outbound.ts",
         line: 42,
@@ -374,9 +377,36 @@ test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round c
     assert.equal(reviewRes.status, 200);
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(resumes.length, 1);
-    assert.match(resumes[0].prompt, /Use per-entity key queue here/);
-    assert.match(resumes[0].prompt, /outbound\.ts:42/);
+    assert.match(resumes[0].prompt, /PR: #128/);
+    assert.match(resumes[0].prompt, /Reviewer: @alice/);
+    assert.match(resumes[0].prompt, /Review ID: 9001/);
+    assert.match(resumes[0].prompt, /resolveReviewThread/);
+    assert.doesNotMatch(resumes[0].prompt, /Use per-entity key queue here/);
+    assert.doesNotMatch(resumes[0].prompt, /outbound\.ts:42/);
     assert.equal(watcherStarts.length, 1);
+
+    // Second inline comment in the same review (same pull_request_review_id) -> deduplicated, no second resume
+    const reviewResDup = await postGh("pull_request_review_comment", "del-2b", {
+      action: "created",
+      repository: { full_name: "acme/backend-app" },
+      pull_request: {
+        number: 128,
+        html_url: "https://github.com/acme/backend-app/pull/128",
+        head: { ref: "antigravity/eng-101-opt" },
+      },
+      comment: {
+        id: 2002,
+        pull_request_review_id: 9001,
+        body: "Second inline finding in same review",
+        path: "inbound.ts",
+        line: 12,
+        html_url: "https://github.com/acme/backend-app/pull/128#discussion_r3",
+        user: { login: "alice", type: "User" },
+      },
+    });
+    assert.equal(reviewResDup.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(resumes.length, 1);
 
     // 3) First CI failure -> resumes round 1 of maxCiFixRounds=1
     const ci1 = await postGh("check_run", "del-3", {
@@ -450,4 +480,128 @@ test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round c
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseGitHubEvent supports allowedBotActors, filters Codex receipt reviews, and extracts reviewId for group dedupe", () => {
+  const codexUser = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+  const pr = {
+    number: 1,
+    html_url: "https://github.com/anilpixel/viblab-dash/pull/1",
+    title: "feat(vibmatrix): PER-1212 refactor",
+    head: { ref: "antigravity/per-1212-refactor" },
+  };
+
+  // Without allowlist, Codex bot is ignored
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review_comment",
+      deliveryId: "del-codex-0",
+      payload: {
+        action: "created",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        comment: {
+          id: 4750777576,
+          pull_request_review_id: 6126983835,
+          body: "P1 finding",
+          path: "src/DataTable.tsx",
+          line: 94,
+          user: codexUser,
+        },
+      },
+    }),
+    null
+  );
+
+  // With allowlist, Codex top-level receipt review is still ignored
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review",
+      deliveryId: "del-codex-receipt",
+      allowedBotActors: ["chatgpt-codex-connector[bot]"],
+      payload: {
+        action: "submitted",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        review: {
+          id: 6126983835,
+          state: "commented",
+          body: "<!-- codex-review-receipt:v1 -->\n### Codex Review\nHere are some automated review suggestions.",
+          user: codexUser,
+        },
+      },
+    }),
+    null
+  );
+
+  // With allowlist, Codex inline review comment is accepted with reviewId & commentId
+  const codexComment = parseGitHubEvent({
+    eventName: "pull_request_review_comment",
+    deliveryId: "del-codex-1",
+    allowedBotActors: ["ChatGPT-Codex-Connector[bot]"],
+    payload: {
+      action: "created",
+      repository: { full_name: "anilpixel/viblab-dash" },
+      pull_request: pr,
+      comment: {
+        id: 4750777576,
+        pull_request_review_id: 6126983835,
+        body: "P1 finding",
+        path: "src/DataTable.tsx",
+        line: 94,
+        user: codexUser,
+      },
+    },
+  });
+  assert.equal(codexComment.kind, "pr_review_comment");
+  assert.equal(codexComment.reviewer, "chatgpt-codex-connector[bot]");
+  assert.equal(codexComment.reviewId, 6126983835);
+  assert.equal(codexComment.commentId, 4750777576);
+  assert.equal(
+    buildReviewGroupKey(codexComment),
+    "github_review:anilpixel/viblab-dash#1:review:6126983835"
+  );
+
+  // Unlisted bots stay blocked even when another bot is allowlisted
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review_comment",
+      deliveryId: "del-other-bot",
+      allowedBotActors: ["chatgpt-codex-connector[bot]"],
+      payload: {
+        action: "created",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        comment: {
+          id: 99,
+          pull_request_review_id: 88,
+          body: "Bot comment",
+          user: { login: "linear-code[bot]", type: "Bot" },
+        },
+      },
+    }),
+    null
+  );
+
+  // Explicit ignoredActors overrides allowedBotActors
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review_comment",
+      deliveryId: "del-override",
+      allowedBotActors: ["chatgpt-codex-connector[bot]"],
+      ignoredActors: ["chatgpt-codex-connector[bot]"],
+      payload: {
+        action: "created",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        comment: {
+          id: 4750777576,
+          pull_request_review_id: 6126983835,
+          body: "P1 finding",
+          user: codexUser,
+        },
+      },
+    }),
+    null
+  );
 });

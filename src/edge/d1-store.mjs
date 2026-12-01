@@ -31,8 +31,11 @@ export const EDGE_SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_pr ON sessions(pr_repo, pr_number)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_pr_number ON sessions(pr_number, updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_status_updated ON sessions(status, updated_at DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_suggested_branch ON sessions(suggested_branch_name)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_pr_branch ON sessions(pr_branch)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_pr_branch_lower ON sessions(LOWER(pr_branch))`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_issue_identifier ON sessions(issue_identifier)`,
   `CREATE TABLE IF NOT EXISTS runner_jobs (
     id TEXT PRIMARY KEY,
@@ -362,6 +365,29 @@ export class D1BridgeStore {
     return Number(row?.cnt || 0);
   }
 
+  async listActiveWatchableSessions({ maxAgeMs = 7_200_000, limit = 20 } = {}) {
+    await ensureEdgeSchema(this.db);
+    const safeAgeMs = Math.max(60_000, Number(maxAgeMs) || 7_200_000);
+    const safeLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+    const cutoffIso = new Date(this.nowFn() - safeAgeMs).toISOString();
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM sessions
+         WHERE status = 'active'
+           AND agy_conversation_id IS NOT NULL
+           AND updated_at >= ?
+         ORDER BY updated_at DESC
+         LIMIT ?`
+      )
+      .bind(cutoffIso, safeLimit * 2)
+      .all();
+
+    return (res?.results || [])
+      .map(rowToSession)
+      .filter((s) => s && s.agyConversationId && s.execution !== "local")
+      .slice(0, safeLimit);
+  }
+
   async findByPullRequest({
     repo = "",
     prNumber = null,
@@ -370,12 +396,6 @@ export class D1BridgeStore {
     issueIdentifiers = [],
   } = {}) {
     await ensureEdgeSchema(this.db);
-    const res = await this.db
-      .prepare(
-        "SELECT * FROM sessions WHERE agy_conversation_id IS NOT NULL ORDER BY updated_at DESC LIMIT 200"
-      )
-      .all();
-    const candidates = (res?.results || []).map(rowToSession).filter(Boolean);
 
     const normRepo = String(repo || "").trim().toLowerCase();
     const prNums = new Set();
@@ -397,40 +417,81 @@ export class D1BridgeStore {
     );
 
     if (prNums.size > 0) {
-      const tier1 = candidates.find((s) => {
-        const sPr = Number(s.prNumber);
-        if (!prNums.has(sPr)) return false;
-        if (!normRepo) return true;
-        const sPrRepo = String(s.prRepo || "").trim().toLowerCase();
-        const sGhRepo = String(s.githubRepo || "").trim().toLowerCase();
-        if (sPrRepo) return sPrRepo === normRepo;
-        if (sGhRepo) return sGhRepo === normRepo;
-        return true;
-      });
+      const numList = Array.from(prNums).slice(0, 20);
+      const placeholders = numList.map(() => "?").join(", ");
+      const res1 = await this.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE agy_conversation_id IS NOT NULL
+             AND pr_number IN (${placeholders})
+           ORDER BY updated_at DESC
+           LIMIT 20`
+        )
+        .bind(...numList)
+        .all();
+      const tier1 = (res1?.results || [])
+        .map(rowToSession)
+        .filter(Boolean)
+        .find((s) => {
+          if (!normRepo) return true;
+          const sPrRepo = String(s.prRepo || "").trim().toLowerCase();
+          const sGhRepo = String(s.githubRepo || "").trim().toLowerCase();
+          if (sPrRepo) return sPrRepo === normRepo;
+          if (sGhRepo) return sGhRepo === normRepo;
+          return true;
+        });
       if (tier1) return tier1;
     }
 
     if (normBranch) {
-      const tier2 = candidates.find((s) => {
-        const repoCompatible =
-          !normRepo ||
-          ((!s.prRepo || String(s.prRepo).trim().toLowerCase() === normRepo) &&
-            (!s.githubRepo || String(s.githubRepo).trim().toLowerCase() === normRepo));
-        if (!repoCompatible) return false;
-        const sPrBranch = String(s.prBranch || "").trim().toLowerCase();
-        const sSuggested = String(s.suggestedBranchName || "").trim().toLowerCase();
-        return sPrBranch === normBranch || sSuggested === normBranch;
-      });
+      const res2 = await this.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE agy_conversation_id IS NOT NULL
+             AND (LOWER(pr_branch) = ? OR LOWER(suggested_branch_name) = ?)
+           ORDER BY updated_at DESC
+           LIMIT 20`
+        )
+        .bind(normBranch, normBranch)
+        .all();
+      const tier2 = (res2?.results || [])
+        .map(rowToSession)
+        .filter(Boolean)
+        .find((s) => {
+          const repoCompatible =
+            !normRepo ||
+            ((!s.prRepo || String(s.prRepo).trim().toLowerCase() === normRepo) &&
+              (!s.githubRepo || String(s.githubRepo).trim().toLowerCase() === normRepo));
+          if (!repoCompatible) return false;
+          const sPrBranch = String(s.prBranch || "").trim().toLowerCase();
+          const sSuggested = String(s.suggestedBranchName || "").trim().toLowerCase();
+          return sPrBranch === normBranch || sSuggested === normBranch;
+        });
       if (tier2) return tier2;
     }
 
     if (idSet.size > 0) {
-      const tier3 = candidates.find((s) => {
-        const ident = String(s.issueIdentifier || "").trim().toUpperCase();
-        if (!ident || !idSet.has(ident)) return false;
-        if (!normRepo || !s.githubRepo) return true;
-        return String(s.githubRepo).trim().toLowerCase() === normRepo;
-      });
+      const idList = Array.from(idSet).slice(0, 20);
+      const placeholders = idList.map(() => "?").join(", ");
+      const res3 = await this.db
+        .prepare(
+          `SELECT * FROM sessions
+           WHERE agy_conversation_id IS NOT NULL
+             AND UPPER(issue_identifier) IN (${placeholders})
+           ORDER BY updated_at DESC
+           LIMIT 20`
+        )
+        .bind(...idList)
+        .all();
+      const tier3 = (res3?.results || [])
+        .map(rowToSession)
+        .filter(Boolean)
+        .find((s) => {
+          const ident = String(s.issueIdentifier || "").trim().toUpperCase();
+          if (!ident || !idSet.has(ident)) return false;
+          if (!normRepo || !s.githubRepo) return true;
+          return String(s.githubRepo).trim().toLowerCase() === normRepo;
+        });
       if (tier3) return tier3;
     }
 
@@ -489,6 +550,29 @@ export class D1BridgeStore {
       .run();
   }
 
+  async getJob(jobId) {
+    if (!jobId) return null;
+    await ensureEdgeSchema(this.db);
+    const row = await this.db
+      .prepare("SELECT * FROM runner_jobs WHERE id = ?")
+      .bind(String(jobId))
+      .first();
+    if (!row) return null;
+    return {
+      id: row.id,
+      agentSessionId: row.agent_session_id,
+      kind: row.kind,
+      status: row.status,
+      attempts: Number(row.attempts || 0),
+      claimedBy: row.claimed_by || null,
+      leaseUntil: row.lease_until !== null && row.lease_until !== undefined ? Number(row.lease_until) : null,
+      lastError: row.last_error || null,
+      payload: parseJsonSafe(row.payload_json, {}),
+      createdAt: Number(row.created_at || 0),
+      updatedAt: Number(row.updated_at || 0),
+    };
+  }
+
   async claimJobs({ runnerId, maxJobs = 2, leaseMs = 300_000 }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
@@ -497,7 +581,19 @@ export class D1BridgeStore {
     const limit = stopOnly ? 10 : Math.max(1, Math.min(10, parsedMax || 2));
     const whereClause = stopOnly
       ? "kind = 'stop_session' AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))"
-      : "status = 'pending' OR (status = 'claimed' AND lease_until < ?)";
+      : `(status = 'pending' OR (status = 'claimed' AND lease_until < ?))
+         AND (
+           kind = 'stop_session'
+           OR NOT EXISTS (
+             SELECT 1 FROM runner_jobs active
+             WHERE active.agent_session_id = runner_jobs.agent_session_id
+               AND active.kind != 'stop_session'
+               AND active.status = 'claimed'
+               AND active.lease_until >= ?
+               AND active.id != runner_jobs.id
+           )
+         )`;
+    const bindArgs = stopOnly ? [now, limit * 2] : [now, now, limit * 2];
     const candidatesRes = await this.db
       .prepare(
         `SELECT * FROM runner_jobs
@@ -505,13 +601,17 @@ export class D1BridgeStore {
          ORDER BY created_at ASC
          LIMIT ?`
       )
-      .bind(now, limit * 2)
+      .bind(...bindArgs)
       .all();
 
     const claimed = [];
+    const claimedNonStopSessions = new Set();
     for (const row of candidatesRes?.results || []) {
       if (claimed.length >= limit) {
         break;
+      }
+      if (row.kind !== "stop_session" && claimedNonStopSessions.has(row.agent_session_id)) {
+        continue;
       }
       if (Number(row.attempts || 0) >= 5) {
         await this.db
@@ -539,6 +639,9 @@ export class D1BridgeStore {
 
       const changes = Number(upd?.meta?.changes ?? upd?.changes ?? 0);
       if (changes > 0) {
+        if (row.kind !== "stop_session") {
+          claimedNonStopSessions.add(row.agent_session_id);
+        }
         claimed.push({
           id: row.id,
           agentSessionId: row.agent_session_id,

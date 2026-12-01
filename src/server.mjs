@@ -302,6 +302,7 @@ export function createBridgeServer({
           deliveryId,
           payload,
           ignoredActors: config.github?.ignoredActors,
+          allowedBotActors: config.github?.allowedBotActors,
         });
 
         logger.log?.(

@@ -1041,9 +1041,15 @@ test("EventDispatcher injects WORKFLOW.md body into prompt and applies frontmatt
           launches.push(args);
           return { ok: true, conversationId: "conv-wf-1", logFile: "/tmp/wf.log" };
         },
+        async resume(args) {
+          resumes.push(args);
+          return { ok: true, conversationId: args.conversationId, logFile: "/tmp/wf-res.log" };
+        },
       },
       logger: { log() {}, warn() {}, error() {} },
     });
+
+    const resumes = [];
 
     await dispatcher.enqueue({
       type: "AgentSessionEvent",
@@ -1063,6 +1069,32 @@ test("EventDispatcher injects WORKFLOW.md body into prompt and applies frontmatt
       maxCiFixRounds: 2,
     });
     assert.equal(sessionStore.get("ase-wf-1").githubRepo, "acme/backend-app");
+    assert.equal(sessionStore.get("ase-wf-1").resolvedMode, "auto");
+    assert.equal(sessionStore.get("ase-wf-1").memoryBank, "backend-app");
+
+    // Follow-up & GitHub CI/Review resumes preserve resolvedMode=auto and memoryBank=backend-app
+    await dispatcher.enqueue({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSessionId: "ase-wf-1",
+      issue: { id: "iss-wf-1", identifier: "ENG-110" },
+      promptBody: "Double-check edge cases",
+    });
+    assert.equal(resumes.length, 1);
+    assert.equal(resumes[0].mode, "auto");
+
+    await dispatcher.handleGitHubEvent({
+      kind: "ci_failure",
+      repo: "acme/backend-app",
+      name: "lint",
+      conclusion: "failure",
+      headSha: "sha-wf-1",
+      branch: "feat/eng-110",
+      issueIdentifiers: ["ENG-110"],
+    });
+    assert.equal(resumes.length, 2);
+    assert.equal(resumes[1].mode, "auto");
+    assert.ok(resumes[1].prompt.includes("--bank backend-app --doc-id wip-ENG-110"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

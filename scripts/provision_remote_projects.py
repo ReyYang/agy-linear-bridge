@@ -316,12 +316,32 @@ def probe_remote_project(agy_bin: str, project_name: str, cwd: str) -> str | Non
 
 def find_repo_line(lines: list[str], github_repo: str) -> str | None:
     token_re = re.compile(
-        rf"(?:\[\s\]|\[[^\s\]]\])\s+{re.escape(github_repo)}(?:\s|$)",
+        rf"(?:\[\s\]|\[[^\s\]]\])\s+{re.escape(github_repo)}(?![A-Za-z0-9._/-])",
         re.IGNORECASE,
     )
     for line in lines:
         if token_re.search(line):
             return line
+
+    # Fallback when MiniTerm leaves right-edge TUI hint residue (e.g. `esc Cancel` -> `c Cancel`)
+    # directly abutting a long repo name without a separating space.
+    fallback_re = re.compile(
+        rf"(?:\[\s\]|\[[^\s\]]\])\s+{re.escape(github_repo)}(.*)$",
+        re.IGNORECASE,
+    )
+    fallback_matches: list[str] = []
+    for line in lines:
+        m = fallback_re.search(line)
+        if not m:
+            continue
+        tail = m.group(1).rstrip()
+        # Reject genuine longer repo names (e.g. `repo-v2` or `foobar` with no TUI whitespace)
+        if not tail or tail[0] in "-_./":
+            continue
+        if re.search(r"\s+\S", tail):
+            fallback_matches.append(line)
+    if len(fallback_matches) == 1:
+        return fallback_matches[0]
     return None
 
 

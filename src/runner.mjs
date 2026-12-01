@@ -10,7 +10,8 @@ import {
   buildGitHubFeedbackPrompt,
   RemoteAgentLauncher,
 } from "./launcher.mjs";
-import { routeIssue } from "./router.mjs";
+import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
+import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
 
@@ -73,6 +74,10 @@ class RunnerSessionMirror {
 
   list() {
     return Array.from(this.map.values());
+  }
+
+  delete(linearSessionId) {
+    this.map.delete(String(linearSessionId));
   }
 }
 
@@ -152,6 +157,7 @@ export class EdgeRunner {
     config,
     launcher = new RemoteAgentLauncher({ config }),
     workflowLoader = null,
+    memoryClient = null,
     routeIssueFn = routeIssue,
     watcher = null,
     fetchImpl = fetch,
@@ -172,6 +178,7 @@ export class EdgeRunner {
     this.fetchImpl = (...args) => fetchImpl(...args);
     this.routeIssueFn = routeIssueFn;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
+    this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
     this.sessionMirror = new RunnerSessionMirror();
     this.linearProxy = new EdgeLinearProxy({
       edgeBaseUrl: this.edgeBaseUrl,
@@ -190,6 +197,7 @@ export class EdgeRunner {
     this.running = false;
     this._timer = null;
     this.activeJobs = new Map();
+    this._needsHydration = true;
   }
 
   _headers() {
@@ -208,20 +216,94 @@ export class EdgeRunner {
     await Promise.allSettled(Array.from(this.activeJobs.values()));
   }
 
+  _getActiveWatchedSessionIds() {
+    if (this.watcher?.active instanceof Map) {
+      return Array.from(this.watcher.active.keys());
+    }
+    return this.sessionMirror
+      .list()
+      .filter((s) => s.status === "active")
+      .map((s) => s.linearSessionId);
+  }
+
+  _hydrateActiveSessions(activeSessions) {
+    if (!Array.isArray(activeSessions) || activeSessions.length === 0) {
+      return 0;
+    }
+    let hydrated = 0;
+    for (const sess of activeSessions) {
+      const sid = String(sess?.linearSessionId || "").trim();
+      const convId = String(sess?.agyConversationId || "").trim();
+      if (!sid || !convId || sess?.execution === "local") {
+        continue;
+      }
+      if (this.watcher?.active instanceof Map && this.watcher.active.has(sid)) {
+        continue;
+      }
+      const existing = this.sessionMirror.get(sid);
+      if (existing && existing.status !== "active") {
+        continue;
+      }
+      const hadExisting = Boolean(existing);
+      this.sessionMirror.upsert(sid, { ...sess, status: "active" });
+      const started = this.watcher.start({
+        agentSessionId: sid,
+        conversationId: convId,
+        issueIdentifier: sess.issueIdentifier || "",
+        isResume: true,
+      });
+      if (started === false) {
+        if (!hadExisting) {
+          this.sessionMirror.delete(sid);
+        }
+        continue;
+      }
+      hydrated += 1;
+    }
+    return hydrated;
+  }
+
+  async _loadWorkflowSafe(project) {
+    if (!project || !this.workflowLoader?.load) {
+      return null;
+    }
+    try {
+      return await this.workflowLoader.load(project);
+    } catch (err) {
+      this.logger.warn?.(
+        `[runner] Failed loading WORKFLOW.md for project=${project?.key || "-"}: ${err.message}`
+      );
+      return null;
+    }
+  }
+
+  async _prefetchMemorySafe({ bank, issueContext }) {
+    if (!this.memoryClient?.prefetchContext) {
+      return null;
+    }
+    const query = [issueContext?.identifier, issueContext?.title].filter(Boolean).join(" ");
+    try {
+      return await this.memoryClient.prefetchContext({ bank, query });
+    } catch (err) {
+      this.logger.warn?.(
+        `[runner] Memory prefetch failed bank=${bank || "global"}: ${err.message}`
+      );
+      return null;
+    }
+  }
+
   async pollOnce({ waitForJobs = true } = {}) {
     if (!this.edgeBaseUrl || !this.runnerSecret) {
       throw new Error("EDGE_BASE_URL (or PUBLIC_BASE_URL) and RUNNER_SHARED_SECRET are required");
     }
 
     const projectsConfig = getProjectsConfig(this.config);
-    const activeSessionIds = this.sessionMirror
-      .list()
-      .filter((s) => s.status === "active")
-      .map((s) => s.linearSessionId);
+    const activeSessionIds = this._getActiveWatchedSessionIds();
 
     const maxConcurrent = this._maxConcurrentJobs();
     const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
     const activeJobIds = Array.from(this.activeJobs.keys());
+    const requestHydration = Boolean(this._needsHydration && this.config.watcher?.enabled !== false);
 
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
@@ -233,6 +315,13 @@ export class EdgeRunner {
         activeWatchers: this.watcher.activeCount(),
         projectsCount: projectsConfig.projects.length,
         activeSessionIds,
+        ...(requestHydration
+          ? {
+              hydrateActiveSessions: true,
+              watcherMaxConcurrent: Number(this.config.watcher?.maxConcurrent || 4),
+              watcherMaxDurationSec: Number(this.config.watcher?.maxDurationSec || 7_200),
+            }
+          : {}),
       }),
     });
 
@@ -242,6 +331,16 @@ export class EdgeRunner {
     }
 
     const data = await res.json();
+    if (requestHydration) {
+      this._needsHydration = false;
+      if (Array.isArray(data.activeSessions) && data.activeSessions.length > 0) {
+        const count = this._hydrateActiveSessions(data.activeSessions);
+        if (count > 0) {
+          this.logger.log?.(`[runner] Hydrated ${count} active watcher(s) from Edge D1`);
+        }
+      }
+    }
+
     for (const stopId of Array.isArray(data.stopWatcherSessionIds)
       ? data.stopWatcherSessionIds
       : []) {
@@ -414,7 +513,7 @@ export class EdgeRunner {
       this.watcher.stop(agentSessionId);
       const launchResult = await this.launcher.resume({
         conversationId: existing.agyConversationId,
-        mode: this.config.launcher.remoteMode,
+        mode: existing.resolvedMode || this.config.launcher.remoteMode,
         issueIdentifier: issueIdentifier || agentSessionId,
         prompt,
       });
@@ -446,7 +545,12 @@ export class EdgeRunner {
             }),
       });
 
-      if (!completeResp?.sessionStopped && sessionCallback && convId) {
+      if (
+        !completeResp?.sessionStopped &&
+        !completeResp?.sessionAlreadyTerminal &&
+        sessionCallback &&
+        convId
+      ) {
         this.sessionMirror.upsert(agentSessionId, { ...existing, ...sessionPatch });
         this.watcher.start({
           agentSessionId,
@@ -462,15 +566,33 @@ export class EdgeRunner {
 
     // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy.
     if (projectsConfig.defaultExecution === "local") {
+      const matchedEntry = matchProjectDeterministically(issueContext, projectsConfig)?.project || null;
       const localProject = {
-        key: issueContext?.project?.slugId || "local-mac",
-        name: issueContext?.project?.name || "Local Mac",
+        key: matchedEntry?.key || "local-mac",
+        name: matchedEntry?.name || issueContext?.project?.name || "Local Mac",
         execution: "local",
-        localBridgeUrl: projectsConfig.defaultLocalBridgeUrl || "http://127.0.0.1:18765",
-        localCwd: projectsConfig.defaultLocalCwd || "",
-        localSession: projectsConfig.defaultLocalSession || "",
-        mode: projectsConfig.defaultMode || "auto",
+        githubRepo: matchedEntry?.githubRepo || "",
+        memoryBank: matchedEntry?.memoryBank || "",
+        localPath: matchedEntry?.localPath || "",
+        workflowPath: matchedEntry?.workflowPath || "WORKFLOW.md",
+        extraInstructions: matchedEntry?.extraInstructions || "",
+        localBridgeUrl:
+          matchedEntry?.localBridgeUrl ||
+          projectsConfig.defaultLocalBridgeUrl ||
+          "http://127.0.0.1:18765",
+        localCwd: matchedEntry?.localCwd || projectsConfig.defaultLocalCwd || "",
+        localSession: matchedEntry?.localSession || projectsConfig.defaultLocalSession || "",
+        mode: matchedEntry?.mode || projectsConfig.defaultMode || "auto",
       };
+      const memoryBank = matchedEntry ? resolveMemoryBank(matchedEntry) : "";
+      const [workflow, memoryContext] = await Promise.all([
+        this._loadWorkflowSafe(localProject),
+        this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
+      ]);
+      const localFm = workflow?.frontmatter || {};
+      const resolvedLocalMode =
+        (typeof localFm.mode === "string" && localFm.mode.trim()) || localProject.mode || "auto";
+
       const prompt = buildDispatchPrompt({
         issueContext,
         comment: event.promptBody
@@ -480,7 +602,9 @@ export class EdgeRunner {
         guidance: event.guidance,
         creator: event.creator,
         project: localProject,
-        workflow: null,
+        workflow,
+        memoryBank,
+        memoryContext,
         sessionCallback: null,
       });
 
@@ -498,7 +622,7 @@ export class EdgeRunner {
       const localResult = await this._executeLocalBridge({
         project: localProject,
         prompt,
-        mode: localProject.mode,
+        mode: resolvedLocalMode,
       });
 
       await this._reportJobComplete(jobId, {
@@ -510,12 +634,15 @@ export class EdgeRunner {
           projectKey: localProject.key,
           projectName: localProject.name,
           execution: "local",
+          githubRepo: localProject.githubRepo || null,
           localBridgeUrl: localProject.localBridgeUrl,
           localCwd: localProject.localCwd || null,
           localSession: localProject.localSession || null,
-          localMode: localProject.mode,
+          localMode: resolvedLocalMode,
+          resolvedMode: resolvedLocalMode,
+          ...(memoryBank ? { memoryBank } : {}),
           agyConversationId: localResult.conversationId || null,
-          matchedBy: "defaultExecution:local",
+          matchedBy: matchedEntry ? "defaultExecution:local+matched" : "defaultExecution:local",
           status: "complete",
           lastError: null,
         },
@@ -560,7 +687,16 @@ export class EdgeRunner {
     }
 
     if (decision.project?.execution === "local") {
-      const resolvedMode = decision.project?.mode || "auto";
+      const memoryBank = resolveMemoryBank(decision.project);
+      const [workflow, memoryContext] = await Promise.all([
+        this._loadWorkflowSafe(decision.project),
+        this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
+      ]);
+      const localFm = workflow?.frontmatter || {};
+      const resolvedMode =
+        (typeof localFm.mode === "string" && localFm.mode.trim()) ||
+        decision.project?.mode ||
+        "auto";
       const prompt = buildDispatchPrompt({
         issueContext,
         comment: event.promptBody
@@ -570,7 +706,9 @@ export class EdgeRunner {
         guidance: event.guidance,
         creator: event.creator,
         project: decision.project,
-        workflow: null,
+        workflow,
+        memoryBank,
+        memoryContext,
         sessionCallback: null,
       });
 
@@ -600,10 +738,13 @@ export class EdgeRunner {
           projectKey: decision.project.key || "local",
           projectName: decision.project.name || decision.project.key || "Local Mac",
           execution: "local",
+          githubRepo: decision.project.githubRepo || null,
           localBridgeUrl: decision.project.localBridgeUrl || null,
           localCwd: decision.project.localCwd || null,
           localSession: decision.project.localSession || null,
           localMode: resolvedMode,
+          resolvedMode,
+          ...(memoryBank ? { memoryBank } : {}),
           agyConversationId: localResult.conversationId || null,
           matchedBy: decision.matchedBy,
           status: "complete",
@@ -630,16 +771,11 @@ export class EdgeRunner {
       );
     }
 
-    let workflow = null;
-    if (this.workflowLoader?.load) {
-      try {
-        workflow = await this.workflowLoader.load(decision.project);
-      } catch (err) {
-        this.logger.warn?.(
-          `[runner] Failed loading WORKFLOW.md for project=${decision.project?.key || "-"}: ${err.message}`
-        );
-      }
-    }
+    const memoryBank = resolveMemoryBank(decision.project);
+    const [workflow, memoryContext] = await Promise.all([
+      this._loadWorkflowSafe(decision.project),
+      this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
+    ]);
 
     const fm = workflow?.frontmatter || {};
     const workflowPolicy = {};
@@ -662,6 +798,8 @@ export class EdgeRunner {
       creator: event.creator,
       project: decision.project,
       workflow,
+      memoryBank,
+      memoryContext,
       sessionCallback,
     });
 
@@ -686,6 +824,8 @@ export class EdgeRunner {
       projectName: decision.project?.name || remoteProject,
       remoteProject,
       githubRepo: decision.project?.githubRepo || null,
+      resolvedMode,
+      ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
       agyConversationId: convId,
@@ -723,7 +863,12 @@ export class EdgeRunner {
           }),
     });
 
-    if (!completeResp?.sessionStopped && sessionCallback && convId) {
+    if (
+      !completeResp?.sessionStopped &&
+      !completeResp?.sessionAlreadyTerminal &&
+      sessionCallback &&
+      convId
+    ) {
       this.sessionMirror.upsert(agentSessionId, sessionPatch);
       this.watcher.start({
         agentSessionId,
@@ -850,13 +995,14 @@ export class EdgeRunner {
       issueIdentifier: existing.issueIdentifier,
       branchName,
       feedback: ghEvent,
+      memoryBank: existing.memoryBank || "",
       sessionCallback,
     });
 
     this.watcher.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
-      mode: this.config.launcher.remoteMode,
+      mode: existing.resolvedMode || this.config.launcher.remoteMode,
       issueIdentifier: existing.issueIdentifier || agentSessionId,
       prompt,
     });
@@ -876,7 +1022,12 @@ export class EdgeRunner {
       sessionPatch,
     });
 
-    if (!completeResp?.sessionStopped && sessionCallback && convId) {
+    if (
+      !completeResp?.sessionStopped &&
+      !completeResp?.sessionAlreadyTerminal &&
+      sessionCallback &&
+      convId
+    ) {
       this.sessionMirror.upsert(agentSessionId, { ...existing, ...sessionPatch });
       this.watcher.start({
         agentSessionId,
@@ -921,6 +1072,9 @@ export class EdgeRunner {
         }
       } catch (err) {
         consecutiveErrors += 1;
+        if (consecutiveErrors >= 3) {
+          this._needsHydration = true;
+        }
         delay = Math.min(30_000, this.pollIntervalMs * 2 ** Math.min(4, consecutiveErrors));
         this.logger.warn?.(`[runner] Poll warning (retry in ${delay}ms): ${err.message}`);
       }

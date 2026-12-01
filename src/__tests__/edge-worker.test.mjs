@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createEdgeWorkerHandler, notifyPmWebhook } from "../edge/worker.mjs";
+import { D1BridgeStore } from "../edge/d1-store.mjs";
 import { EdgeRunner } from "../runner.mjs";
 
 /**
@@ -913,4 +914,627 @@ test("EdgeD1Store throttles identical runner_heartbeat writes within 60s and wri
   nowMs += 60_000;
   assert.equal((await poll({ runnerId: "r1", activeWatchers: 1, projectsCount: 3 })).status, 200);
   assert.equal(heartbeatWrites, 3);
+});
+
+test("D1BridgeStore.findByPullRequest resolves matches past 250 rows across all 3 SQL tiers", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+
+  await store.upsertSession("sess-old-target", {
+    issueIdentifier: "OLD-42",
+    githubRepo: "acme/legacy-repo",
+    agyConversationId: "conv-old-42",
+    prUrl: "https://github.com/acme/legacy-repo/pull/42",
+    prRepo: "acme/legacy-repo",
+    prNumber: 42,
+    prBranch: "Feat/Old-Branch",
+    suggestedBranchName: "antigravity/old-42-fix",
+    status: "complete",
+  });
+
+  // Insert 250 newer unrelated sessions so `sess-old-target` sits well past row #200
+  for (let i = 1; i <= 250; i += 1) {
+    nowMs += 1_000;
+    await store.upsertSession(`sess-new-${i}`, {
+      issueIdentifier: `NEW-${i}`,
+      githubRepo: "acme/other-repo",
+      agyConversationId: `conv-new-${i}`,
+      prNumber: 1000 + i,
+      prRepo: "acme/other-repo",
+      prBranch: `feat/new-${i}`,
+      status: "complete",
+    });
+  }
+
+  // Tier 1: PR number + repo
+  const byPr = await store.findByPullRequest({ repo: "ACME/legacy-repo", prNumber: 42 });
+  assert.equal(byPr?.linearSessionId, "sess-old-target");
+
+  // Tier 2: case-insensitive branch match
+  const byBranch = await store.findByPullRequest({
+    repo: "acme/legacy-repo",
+    branch: "feat/old-branch",
+  });
+  assert.equal(byBranch?.linearSessionId, "sess-old-target");
+
+  // Tier 3: issue identifier match
+  const byIssue = await store.findByPullRequest({
+    repo: "acme/legacy-repo",
+    issueIdentifiers: ["old-42"],
+  });
+  assert.equal(byIssue?.linearSessionId, "sess-old-target");
+});
+
+test("D1BridgeStore.claimJobs serializes per session without head-of-line blocking and allows stop_session preemption", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+
+  const s1j1 = await store.enqueueJob({ agentSessionId: "sess-A", kind: "dispatch_linear", payload: { n: 1 } });
+  nowMs += 10;
+  const s1j2 = await store.enqueueJob({ agentSessionId: "sess-A", kind: "github_feedback", payload: { n: 2 } });
+  nowMs += 10;
+  const s1j3 = await store.enqueueJob({ agentSessionId: "sess-A", kind: "github_feedback", payload: { n: 3 } });
+  nowMs += 10;
+  const s2j1 = await store.enqueueJob({ agentSessionId: "sess-B", kind: "dispatch_linear", payload: { n: 4 } });
+
+  // Single batch with maxJobs=2 must claim sess-A job1 + sess-B job1 (never 2 for sess-A, no HOL block on sess-B)
+  const batch1 = await store.claimJobs({ runnerId: "r1", maxJobs: 2, leaseMs: 60_000 });
+  assert.deepEqual(
+    batch1.map((j) => j.id),
+    [s1j1.id, s2j1.id]
+  );
+
+  // While sess-A job1 holds an active lease, sess-A job2/job3 cannot be claimed
+  const batch2 = await store.claimJobs({ runnerId: "r1", maxJobs: 2, leaseMs: 60_000 });
+  assert.equal(batch2.length, 0);
+
+  // stop_session MUST preempt even while sess-A job1 is actively claimed
+  const stopJob = await store.enqueueJob({ agentSessionId: "sess-A", kind: "stop_session", payload: {} });
+  const batchStop = await store.claimJobs({ runnerId: "r1", maxJobs: 0, leaseMs: 60_000 });
+  assert.deepEqual(
+    batchStop.map((j) => j.id),
+    [stopJob.id]
+  );
+
+  // Completing sess-A job1 unlocks sess-A job2 next (and still not job3 in the same batch)
+  await store.completeJob(s1j1.id, { status: "completed" });
+  const batch3 = await store.claimJobs({ runnerId: "r1", maxJobs: 2, leaseMs: 60_000 });
+  assert.deepEqual(
+    batch3.map((j) => j.id),
+    [s1j2.id]
+  );
+  assert.notEqual(batch3[0].id, s1j3.id);
+});
+
+test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent, ISO cutoff, non-local) and guards terminal callbacks + resolvedMode persistence", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const nowFn = () => nowMs;
+  const store = new D1BridgeStore(db, { nowFn });
+
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lin-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-sec",
+    RUNNER_SHARED_SECRET: "runner-sec",
+  };
+
+  const linearSessionUpdates = [];
+  const linearFetch = async (url, init) => {
+    const { query, variables } = JSON.parse(init.body);
+    if (query.includes("IssueContext")) {
+      return Response.json({
+        data: {
+          issue: {
+            id: variables.id,
+            identifier: "PER-200",
+            title: "Persist mode and guard callbacks",
+            team: { id: "t-1", key: "PER", name: "Perf" },
+            project: { id: "p-1", name: "Jianghu", slugId: "slug-jh" },
+            labels: { nodes: [] },
+            state: { name: "Todo", type: "unstarted" },
+          },
+        },
+      });
+    }
+    if (query.includes("AgentActivityCreate")) {
+      return Response.json({
+        data: { agentActivityCreate: { success: true, agentActivity: { id: "act-x" } } },
+      });
+    }
+    if (query.includes("AgentSessionUpdate")) {
+      linearSessionUpdates.push(variables);
+      return Response.json({
+        data: { agentSessionUpdate: { success: true, agentSession: { id: variables.id } } },
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  const handler = createEdgeWorkerHandler({ fetchImpl: linearFetch, nowFn });
+  const callEdge = async (pathname, init = {}) => {
+    const bg = [];
+    const res = await handler(new Request(`https://bridge.example.com${pathname}`, init), env, {
+      waitUntil(p) {
+        bg.push(p);
+      },
+    });
+    await Promise.all(bg);
+    return res;
+  };
+
+  // Seed token + 4 sessions: 2 fresh active cloud, 1 fresh active local, 1 expired active cloud
+  await callEdge("/api/runner/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer runner-sec" },
+    body: JSON.stringify({
+      token: { accessToken: "tok", expiresAt: nowMs + 3_600_000, authMode: "oauth" },
+      sessions: [],
+    }),
+  });
+
+  // Expired active session (3h ago)
+  nowMs -= 3 * 3_600_000;
+  await store.upsertSession("sess-expired", {
+    agyConversationId: "conv-exp",
+    issueIdentifier: "OLD-1",
+    status: "active",
+  });
+  nowMs = 1_760_000_000_000;
+  await store.upsertSession("sess-local-active", {
+    agyConversationId: "conv-loc",
+    issueIdentifier: "LOC-1",
+    execution: "local",
+    status: "active",
+  });
+  nowMs += 1_000;
+  await store.upsertSession("sess-cloud-1", {
+    agyConversationId: "conv-c1",
+    issueIdentifier: "JH-1",
+    status: "active",
+  });
+  nowMs += 1_000;
+  await store.upsertSession("sess-cloud-2", {
+    agyConversationId: "conv-c2",
+    issueIdentifier: "JH-2",
+    status: "active",
+  });
+
+  // Fresh Runner with watcher.maxConcurrent = 1 hydrates ONLY newest cloud session (`sess-cloud-2`) and does NOT leak `sess-cloud-1` into sessionMirror
+  const activeWatcherMap = new Map();
+  const pollBodies = [];
+  const capWatcher = {
+    active: activeWatcherMap,
+    activeCount() {
+      return activeWatcherMap.size;
+    },
+    start(args) {
+      if (activeWatcherMap.size >= 1) return false;
+      activeWatcherMap.set(args.agentSessionId, args);
+      return true;
+    },
+    stop(id) {
+      activeWatcherMap.delete(id);
+    },
+    stopAll() {
+      activeWatcherMap.clear();
+    },
+  };
+
+  const launches = [];
+  const resumes = [];
+  const runner = new EdgeRunner({
+    config: {
+      edge: { baseUrl: "https://bridge.example.com", runnerSecret: "runner-sec", runnerId: "r-hyd" },
+      router: { mode: "rules" },
+      launcher: { remoteMode: "accept-edits", agyBin: "agy", maxConcurrentLaunches: 2 },
+      watcher: { enabled: true, maxConcurrent: 1, maxDurationSec: 7200 },
+      workflow: { enabled: false },
+      projectsConfig: {
+        projects: [
+          {
+            key: "jianghu",
+            name: "Jianghu",
+            githubRepo: "anilpixel/jianghu",
+            remoteProject: "remote-jh",
+            mode: "auto",
+            linear: { projectIds: ["p-1"], projectSlugs: [], projectNames: ["Jianghu"], teamKeys: [], labels: [] },
+          },
+        ],
+      },
+    },
+    watcher: capWatcher,
+    memoryClient: {
+      async prefetchContext({ bank }) {
+        return {
+          bank,
+          projectInitialized: true,
+          markdown: "## Global Preferences\nPrefetched OK.",
+        };
+      },
+    },
+    launcher: {
+      async launchNew(args) {
+        launches.push(args);
+        return { ok: true, conversationId: "conv-per-200", logFile: "/tmp/l.log" };
+      },
+      async resume(args) {
+        resumes.push(args);
+        return { ok: true, conversationId: args.conversationId, logFile: "/tmp/r.log" };
+      },
+    },
+    fetchImpl: async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/api/runner/poll" && init?.body) {
+        pollBodies.push(JSON.parse(init.body));
+      }
+      return callEdge(p, init);
+    },
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  await runner.pollOnce();
+  assert.equal(pollBodies[0].hydrateActiveSessions, true);
+  assert.deepEqual(Array.from(activeWatcherMap.keys()), ["sess-cloud-2"]);
+  assert.equal(runner.sessionMirror.get("sess-cloud-1"), null, "unwatched session must not leak into sessionMirror");
+
+  // Second poll omits hydrateActiveSessions and reports only actually watched session
+  await runner.pollOnce();
+  assert.equal(pollBodies[1].hydrateActiveSessions, undefined);
+  assert.deepEqual(pollBodies[1].activeSessionIds, ["sess-cloud-2"]);
+  capWatcher.stopAll();
+
+  // Now test: resolvedMode + memoryBank persistence, fast cloud callback terminal guard, and Turn 2 reset
+  nowMs += 5_000;
+  const createdRaw = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "created",
+      webhookTimestamp: nowMs,
+      agentSession: {
+        id: "ase-mode-guard",
+        issue: { id: "iss-200", identifier: "PER-200", title: "Persist mode" },
+      },
+    }),
+    "utf8"
+  );
+  await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-mode-1",
+      "Linear-Signature": signLinear("lin-sec", createdRaw),
+    },
+    body: createdRaw,
+  });
+
+  // Intercept launcher.launchNew to fire a fast cloud `elicitation` callback WITH a PR URL BEFORE job/complete arrives!
+  const origLaunch = runner.launcher.launchNew;
+  runner.launcher.launchNew = async (args) => {
+    const out = await origLaunch(args);
+    const cbMatch = args.prompt.match(/Authorization: Bearer ([0-9a-f]+)/);
+    nowMs += 500;
+    await callEdge("/api/sessions/ase-mode-guard/activity", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cbMatch[1]}`,
+      },
+      body: JSON.stringify({
+        type: "elicitation",
+        body: "Draft PR ready; need confirmation before proceeding.",
+        prUrl: "https://github.com/anilpixel/jianghu/pull/555",
+      }),
+    });
+    return out;
+  };
+
+  await runner.pollOnce();
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].mode, "auto");
+  assert.ok(launches[0].prompt.includes('<memory_context bank="jianghu" prefetched="true"'));
+
+  const afterFastElicit = await store.getSession("ase-mode-guard");
+  assert.equal(afterFastElicit.status, "awaiting_clarification", "terminal elicitation must not be overwritten back to active");
+  assert.equal(afterFastElicit.agyConversationId, "conv-per-200", "conversationId metadata must still merge");
+  assert.equal(afterFastElicit.resolvedMode, "auto");
+  assert.equal(afterFastElicit.memoryBank, "jianghu");
+  assert.equal(activeWatcherMap.has("ase-mode-guard"), false, "must NOT start zombie watcher on terminal session");
+  assert.ok(
+    afterFastElicit.externalUrls.some((u) => u.url === "https://github.com/anilpixel/jianghu/pull/555"),
+    "job/complete must merge externalUrls and NEVER wipe PR link attached by fast callback"
+  );
+  assert.ok(
+    linearSessionUpdates.at(-1).input.externalUrls.some(
+      (u) => u.url === "https://github.com/anilpixel/jianghu/pull/555"
+    ),
+    "Linear AgentSessionUpdate must preserve PR link on fast callback + job/complete race"
+  );
+
+  // Turn 2 follow-up (`prompted`) resets lastActivityType and reuses persisted `resolvedMode: "auto"`
+  nowMs += 2_000;
+  const promptedRaw = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      webhookTimestamp: nowMs,
+      agentSession: {
+        id: "ase-mode-guard",
+        issue: { id: "iss-200", identifier: "PER-200" },
+      },
+      agentActivity: { id: "act-p2", type: "prompt", body: "Confirmed, go ahead" },
+    }),
+    "utf8"
+  );
+  await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-mode-2",
+      "Linear-Signature": signLinear("lin-sec", promptedRaw),
+    },
+    body: promptedRaw,
+  });
+
+  await runner.pollOnce();
+  assert.equal(resumes.length, 1);
+  assert.equal(resumes[0].mode, "auto", "follow-up resume must preserve resolvedMode=auto");
+  assert.equal((await store.getSession("ase-mode-guard")).status, "active");
+  assert.equal(activeWatcherMap.has("ase-mode-guard"), true);
+
+  // GitHub CI failure resume also preserves `resolvedMode: "auto"` and passes `memoryBank: "jianghu"`
+  nowMs += 2_000;
+  const ciRaw = Buffer.from(
+    JSON.stringify({
+      action: "completed",
+      repository: { full_name: "anilpixel/jianghu" },
+      check_run: {
+        name: "godot-tests",
+        conclusion: "failure",
+        head_sha: "sha-999",
+        pull_requests: [{ number: 555, head: { ref: "antigravity/per-200" } }],
+      },
+    }),
+    "utf8"
+  );
+  await store.upsertSession("ase-mode-guard", { prNumber: 555, prRepo: "anilpixel/jianghu" });
+  await callEdge("/webhooks/github", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-GitHub-Event": "check_run",
+      "X-GitHub-Delivery": "gh-del-mode-1",
+      "X-Hub-Signature-256": signGitHub("gh-sec", ciRaw),
+    },
+    body: ciRaw,
+  });
+
+  await runner.pollOnce();
+  assert.equal(resumes.length, 2);
+  assert.equal(resumes[1].mode, "auto", "CI failure resume must preserve resolvedMode=auto");
+  assert.ok(resumes[1].prompt.includes("hindsight-mem retain --bank jianghu --doc-id wip-PER-200"));
+});
+
+test("Edge worker allows configured review bots, ignores Codex receipts, deduplicates multi-comment reviews atomically, and sends lean self-fetch/resolve prompt", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = Date.parse("2026-12-01T08:00:00Z");
+  const nowFn = () => nowMs;
+  const linearActivities = [];
+  const resumes = [];
+
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://agy-linear.viblab.dev",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lin-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-sec",
+    GITHUB_ALLOWED_BOT_ACTORS: "chatgpt-codex-connector[bot]",
+    RUNNER_SHARED_SECRET: "run-sec",
+  };
+
+  const linearFetch = async (url, init) => {
+    const parsed = JSON.parse(String(init?.body || "{}"));
+    const query = String(parsed.query || "");
+    const variables = parsed.variables || {};
+    if (query.includes("AgentActivityCreate")) {
+      linearActivities.push(variables.input);
+      return Response.json({
+        data: { agentActivityCreate: { success: true, agentActivity: { id: `act-${linearActivities.length}` } } },
+      });
+    }
+    if (query.includes("AgentSessionUpdate")) {
+      return Response.json({
+        data: { agentSessionUpdate: { success: true, agentSession: { id: variables.id } } },
+      });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+
+  const handler = createEdgeWorkerHandler({ fetchImpl: linearFetch, nowFn });
+  const callEdge = async (pathname, init = {}) => {
+    const bg = [];
+    const res = await handler(new Request(`https://agy-linear.viblab.dev${pathname}`, init), env, {
+      waitUntil(p) {
+        bg.push(p);
+      },
+    });
+    await Promise.all(bg);
+    return res;
+  };
+
+  await callEdge("/api/runner/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer run-sec" },
+    body: JSON.stringify({
+      token: { accessToken: "tok", expiresAt: nowMs + 3_600_000, authMode: "oauth" },
+      sessions: [],
+    }),
+  });
+
+  const store = new D1BridgeStore(db, { nowFn });
+  await store.upsertSession("ase-codex-1", {
+    issueIdentifier: "PER-1212",
+    projectKey: "viblab-dash",
+    githubRepo: "anilpixel/viblab-dash",
+    prRepo: "anilpixel/viblab-dash",
+    prNumber: 1,
+    prUrl: "https://github.com/anilpixel/viblab-dash/pull/1",
+    prBranch: "antigravity/per-1212-refactor",
+    agyConversationId: "conv-per-1212",
+    resolvedMode: "auto",
+    status: "complete",
+  });
+
+  const postGitHub = async (eventName, deliveryId, payload) => {
+    const raw = Buffer.from(JSON.stringify(payload), "utf8");
+    const res = await callEdge("/webhooks/github", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": eventName,
+        "X-GitHub-Delivery": deliveryId,
+        "X-Hub-Signature-256": signGitHub("gh-sec", raw),
+      },
+      body: raw,
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  const pr = {
+    number: 1,
+    html_url: "https://github.com/anilpixel/viblab-dash/pull/1",
+    title: "feat(vibmatrix): PER-1212 refactor",
+    head: { ref: "antigravity/per-1212-refactor" },
+  };
+  const codexUser = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+
+  // 1) Unlisted bot stays ignored
+  const otherBotRes = await postGitHub("pull_request_review_comment", "del-bot-other", {
+    action: "created",
+    repository: { full_name: "anilpixel/viblab-dash" },
+    pull_request: pr,
+    comment: {
+      id: 100,
+      pull_request_review_id: 500,
+      body: "Noise",
+      user: { login: "dependabot[bot]", type: "Bot" },
+    },
+  });
+  assert.equal(otherBotRes.status, 200);
+  assert.equal(otherBotRes.json.accepted, false);
+
+  // 2) Codex top-level receipt review is ignored
+  const receiptRes = await postGitHub("pull_request_review", "del-codex-receipt", {
+    action: "submitted",
+    repository: { full_name: "anilpixel/viblab-dash" },
+    pull_request: pr,
+    review: {
+      id: 6126983835,
+      state: "commented",
+      body: "<!-- codex-review-receipt:v1 -->\n### Codex Review",
+      user: codexUser,
+    },
+  });
+  assert.equal(receiptRes.status, 200);
+  assert.equal(receiptRes.json.accepted, false);
+  assert.equal(await store.countPendingJobs(), 0);
+
+  // 3) Codex inline comment #1 & #2 from the SAME review -> enqueues ONLY 1 job & 1 thought
+  const c1 = await postGitHub("pull_request_review_comment", "del-codex-c1", {
+    action: "created",
+    repository: { full_name: "anilpixel/viblab-dash" },
+    pull_request: pr,
+    comment: {
+      id: 4750777576,
+      pull_request_review_id: 6126983835,
+      body: "P1: Use Base UI Button instead of native button",
+      path: "src/components/vibmatrix/DataTable.tsx",
+      line: 94,
+      user: codexUser,
+    },
+  });
+  assert.equal(c1.status, 200);
+  assert.equal(c1.json.accepted, true);
+
+  const c2 = await postGitHub("pull_request_review_comment", "del-codex-c2", {
+    action: "created",
+    repository: { full_name: "anilpixel/viblab-dash" },
+    pull_request: pr,
+    comment: {
+      id: 4750777582,
+      pull_request_review_id: 6126983835,
+      body: "P2: Check Promise.allSettled before success toast",
+      path: "src/pages/DashboardPage.tsx",
+      line: 188,
+      user: codexUser,
+    },
+  });
+  assert.equal(c2.status, 200);
+  assert.equal(await store.countPendingJobs(), 1, "multiple inline comments in one review must enqueue only 1 job");
+  assert.equal(linearActivities.length, 1);
+
+  // 4) Runner claims and resumes with lean prompt (no raw comment text dumped, asks to fetch & resolve)
+  const runner = new EdgeRunner({
+    config: {
+      publicBaseUrl: "https://agy-linear.viblab.dev",
+      edge: { baseUrl: "https://agy-linear.viblab.dev", runnerSecret: "run-sec", runnerId: "r-codex", pollIntervalMs: 1000 },
+      launcher: { remoteMode: "accept-edits", agyBin: "agy", pythonBin: "python3" },
+      projectsConfig: { projects: [] },
+    },
+    launcher: {
+      async resume(args) {
+        resumes.push(args);
+        return { ok: true, conversationId: args.conversationId };
+      },
+      async launchNew() {
+        throw new Error("unexpected launchNew");
+      },
+      async cancel() {
+        return { ok: true };
+      },
+    },
+    watcher: {
+      activeCount() {
+        return 0;
+      },
+      start() {},
+      stop() {},
+    },
+    fetchImpl: async (url, init) => callEdge(new URL(url).pathname + new URL(url).search, init),
+    logger: { log() {}, warn() {}, error() {} },
+  });
+
+  const handled = await runner.pollOnce();
+  assert.equal(handled, 1);
+  assert.equal(resumes.length, 1);
+  assert.equal(resumes[0].conversationId, "conv-per-1212");
+  assert.match(resumes[0].prompt, /PR: #1/);
+  assert.match(resumes[0].prompt, /Reviewer: @chatgpt-codex-connector\[bot\]/);
+  assert.match(resumes[0].prompt, /Review ID: 6126983835/);
+  assert.match(resumes[0].prompt, /resolveReviewThread/);
+  assert.doesNotMatch(resumes[0].prompt, /Use Base UI Button instead of native button/);
+  assert.doesNotMatch(resumes[0].prompt, /DataTable\.tsx:94/);
+
+  // 5) Subsequent Codex review with a NEW pull_request_review_id triggers a fresh resume job
+  const c3 = await postGitHub("pull_request_review_comment", "del-codex-c3", {
+    action: "created",
+    repository: { full_name: "anilpixel/viblab-dash" },
+    pull_request: pr,
+    comment: {
+      id: 4750999999,
+      pull_request_review_id: 6126999999,
+      body: "Follow-up finding on second review",
+      path: "src/App.tsx",
+      line: 10,
+      user: codexUser,
+    },
+  });
+  assert.equal(c3.status, 200);
+  assert.equal(await store.countPendingJobs(), 1);
 });

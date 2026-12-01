@@ -38,6 +38,7 @@ export default defineConfig({
       GITHUB_REVIEW_AUTO_RESUME: bindings.text(process.env.GITHUB_REVIEW_AUTO_RESUME || "true"),
       GITHUB_MAX_CI_FIX_ROUNDS: bindings.text(process.env.GITHUB_MAX_CI_FIX_ROUNDS || "3"),
       GITHUB_IGNORED_ACTORS: bindings.text(process.env.GITHUB_IGNORED_ACTORS || ""),
+      GITHUB_ALLOWED_BOT_ACTORS: bindings.text(process.env.GITHUB_ALLOWED_BOT_ACTORS || ""),
       LINEAR_CLIENT_ID: bindings.secret(),
       LINEAR_CLIENT_SECRET: bindings.secret(),
       LINEAR_WEBHOOK_SECRET: bindings.secret(),

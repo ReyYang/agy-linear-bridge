@@ -1,10 +1,11 @@
 import { getProjectsConfig } from "./config.mjs";
-import { mergeExternalUrls } from "./github-webhook.mjs";
+import { buildReviewGroupKey, mergeExternalUrls } from "./github-webhook.mjs";
 import {
   buildDispatchPrompt,
   buildFollowUpPrompt,
   buildGitHubFeedbackPrompt,
 } from "./launcher.mjs";
+import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
 import { routeIssue } from "./router.mjs";
 import { KeyedQueue } from "./store.mjs";
 import { createSessionCallbackToken } from "./webhook.mjs";
@@ -28,6 +29,7 @@ export class EventDispatcher {
     launcher,
     watcher = null,
     workflowLoader = null,
+    memoryClient = null,
     routeIssueFn = routeIssue,
     logger = console,
   }) {
@@ -37,6 +39,7 @@ export class EventDispatcher {
     this.launcher = launcher;
     this.watcher = watcher;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
+    this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
     this.routeIssueFn = routeIssueFn;
     this.logger = logger;
     this.queue = new KeyedQueue();
@@ -204,7 +207,7 @@ export class EventDispatcher {
     this.watcher?.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
-      mode: this.config.launcher.remoteMode,
+      mode: existing.resolvedMode || this.config.launcher.remoteMode,
       issueIdentifier: issueIdentifier || agentSessionId,
       prompt,
     });
@@ -290,16 +293,28 @@ export class EventDispatcher {
       );
     }
 
-    let workflow = null;
-    if (this.workflowLoader?.load) {
-      try {
-        workflow = await this.workflowLoader.load(decision.project);
-      } catch (err) {
-        this.logger.warn?.(
-          `[dispatcher] Failed loading WORKFLOW.md for project=${decision.project?.key || "-"}: ${err.message}`
-        );
-      }
-    }
+    const memoryBank = resolveMemoryBank(decision.project);
+    const memoryQuery = [issueContext?.identifier, issueContext?.title].filter(Boolean).join(" ");
+    const [workflow, memoryContext] = await Promise.all([
+      this.workflowLoader?.load
+        ? this.workflowLoader.load(decision.project).catch((err) => {
+            this.logger.warn?.(
+              `[dispatcher] Failed loading WORKFLOW.md for project=${decision.project?.key || "-"}: ${err.message}`
+            );
+            return null;
+          })
+        : Promise.resolve(null),
+      this.memoryClient?.prefetchContext
+        ? this.memoryClient
+            .prefetchContext({ bank: memoryBank, query: memoryQuery })
+            .catch((err) => {
+              this.logger.warn?.(
+                `[dispatcher] Memory prefetch failed bank=${memoryBank || "global"}: ${err.message}`
+              );
+              return null;
+            })
+        : Promise.resolve(null),
+    ]);
 
     const fm = workflow?.frontmatter || {};
     const workflowPolicy = {};
@@ -323,6 +338,8 @@ export class EventDispatcher {
       creator: event.creator,
       project: decision.project,
       workflow,
+      memoryBank,
+      memoryContext,
       sessionCallback,
     });
 
@@ -380,6 +397,8 @@ export class EventDispatcher {
         projectName: decision.project?.name || remoteProject,
         remoteProject,
         githubRepo: decision.project?.githubRepo || null,
+        resolvedMode,
+        ...(memoryBank ? { memoryBank } : {}),
         ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
         ...(suggestedBranchName ? { suggestedBranchName } : {}),
         agyConversationId: convId,
@@ -402,6 +421,8 @@ export class EventDispatcher {
       projectName: decision.project?.name || remoteProject,
       remoteProject,
       githubRepo: decision.project?.githubRepo || null,
+      resolvedMode,
+      ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
       agyConversationId: convId,
@@ -543,6 +564,7 @@ export class EventDispatcher {
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
+          memoryBank: latest.memoryBank || "",
           sessionCallback,
         });
 
@@ -557,7 +579,7 @@ export class EventDispatcher {
 
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
-          mode: this.config.launcher.remoteMode,
+          mode: latest.resolvedMode || this.config.launcher.remoteMode,
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });
@@ -595,12 +617,14 @@ export class EventDispatcher {
 
         const deliveryKey =
           ghEvent.deliveryId || ghEvent.commentUrl || ghEvent.reviewUrl || "";
+        const reviewGroupKey = buildReviewGroupKey(ghEvent);
         const seenList = Array.isArray(latest.seenGithubDeliveries)
           ? latest.seenGithubDeliveries
           : [];
         if (
-          deliveryKey &&
-          (latest.lastGithubDeliveryId === deliveryKey || seenList.includes(deliveryKey))
+          (deliveryKey &&
+            (latest.lastGithubDeliveryId === deliveryKey || seenList.includes(deliveryKey))) ||
+          (reviewGroupKey && seenList.includes(reviewGroupKey))
         ) {
           return { handled: false, reason: "duplicate_delivery", agentSessionId };
         }
@@ -617,6 +641,7 @@ export class EventDispatcher {
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
+          memoryBank: latest.memoryBank || "",
           sessionCallback,
         });
 
@@ -631,15 +656,15 @@ export class EventDispatcher {
 
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
-          mode: this.config.launcher.remoteMode,
+          mode: latest.resolvedMode || this.config.launcher.remoteMode,
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });
 
         const convId = launchResult.conversationId || latest.agyConversationId;
-        const nextSeen = deliveryKey
-          ? [...seenList, deliveryKey].slice(-30)
-          : seenList;
+        const newSeenKeys = [deliveryKey, reviewGroupKey].filter(Boolean);
+        const nextSeen =
+          newSeenKeys.length > 0 ? [...seenList, ...newSeenKeys].slice(-30) : seenList;
 
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /**
@@ -153,6 +154,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
       mode: p.mode ? String(p.mode) : undefined,
       githubRepo: String(p.githubRepo || "").trim(),
+      memoryBank: String(p.memoryBank || "").trim(),
       workflowPath: String(p.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md",
       localPath: String(p.localPath || "").trim(),
       extraInstructions: String(p.extraInstructions || ""),
@@ -271,6 +273,10 @@ export function loadConfig(
         .split(/[,\s]+/)
         .map((s) => s.trim().toLowerCase())
         .filter(Boolean),
+      allowedBotActors: String(env.GITHUB_ALLOWED_BOT_ACTORS || "")
+        .split(/[,\s]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
     },
     edge: {
       baseUrl: String(env.EDGE_BASE_URL || publicBaseUrl || "")
@@ -282,6 +288,27 @@ export function loadConfig(
         env.RUNNER_POLL_INTERVAL_MS !== undefined && env.RUNNER_POLL_INTERVAL_MS !== ""
           ? Math.max(500, Number(env.RUNNER_POLL_INTERVAL_MS) || 10_000)
           : 10_000,
+    },
+    hindsight: {
+      enabled: env.HINDSIGHT_PREFETCH_ENABLED !== "false",
+      apiUrl: String(env.HINDSIGHT_API_URL || "")
+        .trim()
+        .replace(/\/+$/, ""),
+      apiKey: String(env.HINDSIGHT_API_KEY || "").trim(),
+      clientEnvFile: String(
+        env.HINDSIGHT_CLIENT_ENV_FILE ||
+          path.join(os.homedir(), ".gemini", "config", "hindsight", "client.env")
+      ).trim(),
+      timeoutMs:
+        env.HINDSIGHT_PREFETCH_TIMEOUT_MS !== undefined &&
+        env.HINDSIGHT_PREFETCH_TIMEOUT_MS !== ""
+          ? Math.max(500, Number(env.HINDSIGHT_PREFETCH_TIMEOUT_MS) || 5_000)
+          : 5_000,
+      maxChars:
+        env.HINDSIGHT_PREFETCH_MAX_CHARS !== undefined &&
+        env.HINDSIGHT_PREFETCH_MAX_CHARS !== ""
+          ? Math.max(1_000, Number(env.HINDSIGHT_PREFETCH_MAX_CHARS) || 6_000)
+          : 6_000,
     },
     projectsConfig,
   };

@@ -2,6 +2,24 @@ import crypto from "node:crypto";
 
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)/gi;
 const ISSUE_ID_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/g;
+const CODEX_REVIEW_RECEIPT_RE = /<!--\s*codex-review-receipt(?::[^\s>]+)?\s*-->/i;
+
+/**
+ * Build a stable deduplication key for all webhook events belonging to the same GitHub PR review
+ * (e.g. a review submission + N inline review comments sharing `pull_request_review_id`).
+ */
+export function buildReviewGroupKey(ghEvent) {
+  if (!ghEvent || (ghEvent.kind !== "pr_review" && ghEvent.kind !== "pr_review_comment")) {
+    return "";
+  }
+  const repo = String(ghEvent.repo || "").trim().toLowerCase();
+  const prNumber = Number(ghEvent.prNumber || 0);
+  const reviewId = Number(ghEvent.reviewId || 0);
+  if (repo && Number.isFinite(prNumber) && prNumber > 0 && Number.isFinite(reviewId) && reviewId > 0) {
+    return `github_review:${repo}#${prNumber}:review:${reviewId}`;
+  }
+  return "";
+}
 
 /**
  * Extract unique canonical GitHub Pull Request references from arbitrary text.
@@ -118,16 +136,19 @@ export function verifyGitHubWebhook({ rawBody, signature256Header, webhookSecret
   return { ok: true };
 }
 
-function isIgnoredActor(user, ignoredSet) {
+function isIgnoredActor(user, ignoredSet, allowedBotSet) {
   if (!user || typeof user !== "object") {
     return false;
   }
   const login = String(user.login || "").trim().toLowerCase();
   const type = String(user.type || "").trim().toLowerCase();
-  if (type === "bot" || /\[bot\]$/i.test(login)) {
+  if (login && ignoredSet.has(login)) {
     return true;
   }
-  return Boolean(login && ignoredSet.has(login));
+  if (type === "bot" || /\[bot\]$/i.test(login)) {
+    return !(login && allowedBotSet.has(login));
+  }
+  return false;
 }
 
 function extractBranchIssueIdentifiers(branch) {
@@ -150,6 +171,7 @@ export function parseGitHubEvent({
   deliveryId = "",
   payload,
   ignoredActors = [],
+  allowedBotActors = [],
 }) {
   if (!payload || typeof payload !== "object") {
     return null;
@@ -160,6 +182,11 @@ export function parseGitHubEvent({
   const repo = String(payload.repository?.full_name || "").trim();
   const ignoredSet = new Set(
     (Array.isArray(ignoredActors) ? ignoredActors : [])
+      .map((a) => String(a || "").trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const allowedBotSet = new Set(
+    (Array.isArray(allowedBotActors) ? allowedBotActors : [])
       .map((a) => String(a || "").trim().toLowerCase())
       .filter(Boolean)
   );
@@ -285,7 +312,7 @@ export function parseGitHubEvent({
     if (action !== "submitted" || !repo || !review || !pr || !Number.isFinite(prNumber) || prNumber <= 0) {
       return null;
     }
-    if (isIgnoredActor(review.user, ignoredSet)) {
+    if (isIgnoredActor(review.user, ignoredSet, allowedBotSet)) {
       return null;
     }
     const state = String(review.state || "").trim().toLowerCase();
@@ -293,6 +320,11 @@ export function parseGitHubEvent({
     if (state !== "changes_requested" && !(state === "commented" && body)) {
       return null;
     }
+    if (state !== "changes_requested" && CODEX_REVIEW_RECEIPT_RE.test(body)) {
+      return null;
+    }
+    const rawReviewId = Number(review.id);
+    const reviewId = Number.isFinite(rawReviewId) && rawReviewId > 0 ? rawReviewId : null;
     const branch = String(pr.head?.ref || "").trim();
     const issueIdentifiers = Array.from(
       new Set([
@@ -309,6 +341,7 @@ export function parseGitHubEvent({
       branch,
       reviewer: String(review.user?.login || "reviewer").trim(),
       state,
+      reviewId,
       body: body.slice(0, 4000),
       reviewUrl: String(review.html_url || pr.html_url || "").trim(),
       issueIdentifiers,
@@ -322,13 +355,17 @@ export function parseGitHubEvent({
     if (action !== "created" || !repo || !comment || !pr || !Number.isFinite(prNumber) || prNumber <= 0) {
       return null;
     }
-    if (isIgnoredActor(comment.user, ignoredSet)) {
+    if (isIgnoredActor(comment.user, ignoredSet, allowedBotSet)) {
       return null;
     }
     const body = String(comment.body || "").trim();
     if (!body) {
       return null;
     }
+    const rawReviewId = Number(comment.pull_request_review_id);
+    const reviewId = Number.isFinite(rawReviewId) && rawReviewId > 0 ? rawReviewId : null;
+    const rawCommentId = Number(comment.id);
+    const commentId = Number.isFinite(rawCommentId) && rawCommentId > 0 ? rawCommentId : null;
     const branch = String(pr.head?.ref || "").trim();
     const issueIdentifiers = Array.from(
       new Set([
@@ -346,6 +383,8 @@ export function parseGitHubEvent({
       prUrl: String(pr.html_url || `https://github.com/${repo}/pull/${prNumber}`).trim(),
       branch,
       reviewer: String(comment.user?.login || "reviewer").trim(),
+      reviewId,
+      commentId,
       filePath: String(comment.path || "").trim(),
       line,
       body: body.slice(0, 4000),

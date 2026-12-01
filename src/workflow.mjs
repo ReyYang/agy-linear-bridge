@@ -118,7 +118,7 @@ export class WorkflowLoader {
     }
 
     const workflowPath = String(project.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md";
-    const localPath = String(project.localPath || "").trim();
+    const localPath = String(project.localPath || project.localCwd || "").trim();
 
     if (localPath) {
       const fullPath = path.resolve(localPath, workflowPath);

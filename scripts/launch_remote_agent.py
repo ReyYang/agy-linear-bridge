@@ -130,17 +130,17 @@ def write_text_pty(
     use_bracketed_paste: bool,
     on_chunk,
 ) -> None:
-    """Send UTF-8 text in 80-char chunks so multi-byte characters are never split."""
+    """Send UTF-8 text in 256-char chunks so multi-byte characters are never split."""
     if use_bracketed_paste:
         write_all_pty(master_fd, proc, b"\x1b[200~", on_chunk, timeout=5.0)
         body = text
     else:
         body = text.replace("\n", " ")
 
-    for i in range(0, len(body), 80):
-        chunk_bytes = body[i : i + 80].encode("utf-8")
+    for i in range(0, len(body), 256):
+        chunk_bytes = body[i : i + 256].encode("utf-8")
         write_all_pty(master_fd, proc, chunk_bytes, on_chunk, timeout=10.0)
-        pump_io(master_fd, proc, 0.03, on_chunk)
+        pump_io(master_fd, proc, 0.015, on_chunk)
 
     if use_bracketed_paste:
         write_all_pty(master_fd, proc, b"\x1b[201~", on_chunk, timeout=5.0)
@@ -338,13 +338,15 @@ def main() -> int:
             log_offset_before_send = len(read_log_safe(log_path))
 
             write_text_pty(master_fd, proc, prompt_text, bracketed_paste_seen, handle_chunk)
-            pump_io(master_fd, proc, 0.35, handle_chunk)
+            settle_before_enter = min(1.5, 0.35 + len(prompt_text) / 20000.0)
+            pump_io(master_fd, proc, settle_before_enter, handle_chunk)
             write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
             prompt_sent_at = time.monotonic() - start_time
 
             # Phase 2: Wait for confirmation that Google backend received the message & booted cloud uVM
             send_deadline = time.monotonic() + args.send_timeout
             send_end_offset = None
+            enter_retried = False
             while time.monotonic() < send_deadline:
                 exited = pump_io(master_fd, proc, 0.2, handle_chunk)
                 log_tail = read_log_safe(log_path)[log_offset_before_send:]
@@ -353,6 +355,15 @@ def main() -> int:
                     if send_match is not None:
                         send_confirmed_at = time.monotonic() - start_time
                         send_end_offset = send_match.end()
+                    elif (
+                        not enter_retried
+                        and prompt_sent_at is not None
+                        and (time.monotonic() - start_time) - prompt_sent_at >= 8.0
+                        and not LOCAL_CONV_RE.search(log_tail)
+                        and proc.poll() is None
+                    ):
+                        enter_retried = True
+                        write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
                 if send_end_offset is not None:
                     if not is_resume:
                         post_send_tail = log_tail[send_end_offset:]

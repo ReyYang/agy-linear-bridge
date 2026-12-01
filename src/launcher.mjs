@@ -156,6 +156,8 @@ export function buildDispatchPrompt({
   creator = null,
   project,
   workflow = null,
+  memoryBank = "",
+  memoryContext = null,
   sessionCallback = null,
 }) {
   const identifier = issueContext?.identifier || "UNKNOWN-ISSUE";
@@ -171,6 +173,11 @@ export function buildDispatchPrompt({
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
   const guidanceText = formatGuidance(guidance);
   const workflowBody = String(workflow?.body || "").trim();
+  const cleanMemoryBank = String(memoryBank || "").trim();
+  const prefetchedMarkdown = String(memoryContext?.markdown || "").trim();
+  const bankAttr = cleanMemoryBank || String(memoryContext?.bank || "global").trim() || "global";
+  const bankFlag = cleanMemoryBank ? ` --bank ${cleanMemoryBank}` : "";
+  const wipDocId = `wip-${identifier}`;
 
   const statusParts = [
     stateName ? `State: ${stateName}` : null,
@@ -181,6 +188,14 @@ export function buildDispatchPrompt({
     parent?.identifier && !rawPromptContext.includes(parent.identifier)
       ? `Parent issue: ${parent.identifier}${parent.title ? ` (${parent.title})` : ""}`
       : null;
+
+  const memoryBlock = prefetchedMarkdown
+    ? `\n<memory_context bank="${escapeXmlAttr(bankAttr)}" prefetched="true" project_initialized="${memoryContext?.projectInitialized ? "true" : "false"}">\n${prefetchedMarkdown}\n</memory_context>`
+    : null;
+
+  const memoryGuideline = prefetchedMarkdown
+    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
+    : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`;
 
   const lines = [
     `Work on Linear issue ${identifier}:`,
@@ -202,6 +217,7 @@ export function buildDispatchPrompt({
       ? `\n## Repository Workflow Policy (${workflow.path || "WORKFLOW.md"})\n${workflowBody}`
       : null,
     project?.extraInstructions ? `\n## Project Instructions\n${project.extraInstructions}` : null,
+    memoryBlock,
     "",
     "## Git Branch, PR Linking & Execution Guidelines",
     branchName
@@ -212,6 +228,7 @@ export function buildDispatchPrompt({
       : "2. **Autonomous Execution & Verification**: Complete the issue autonomously inside this cloud Remote Project; if a root `WORKFLOW.md` exists in the repository, read and follow its verification gates before opening a PR.",
     `3. **Linear CLI**: If configured in the remote environment (\`/home/antigravity/.gemini/bin/linear\`), you can inspect issue relations/comments, update workflow states (\`In Progress\` / \`In Review\`), or add comments via \`linear issue comment add ${identifier}\`.`,
     "4. **Unattended Run**: Do not wait for interactive local terminal prompts; drive the task to completion or send an explicit `elicitation` callback if blocked on human input.",
+    memoryGuideline,
     ...buildSessionCallbackInstructions(sessionCallback),
   ];
 
@@ -240,10 +257,13 @@ export function buildGitHubFeedbackPrompt({
   issueIdentifier = "",
   branchName = "",
   feedback,
+  memoryBank = "",
   sessionCallback = null,
 }) {
   const cleanIdentifier = String(issueIdentifier || "").trim() || "UNKNOWN-ISSUE";
   const cleanBranch = String(branchName || feedback?.branch || "").trim();
+  const cleanMemoryBank = String(memoryBank || "").trim();
+  const bankFlag = cleanMemoryBank ? ` --bank ${cleanMemoryBank}` : "";
 
   let lines;
   if (feedback?.kind === "ci_failure") {
@@ -260,9 +280,8 @@ export function buildGitHubFeedbackPrompt({
       `Pull branch \`${cleanBranch || "the current PR branch"}\`, inspect the failing CI logs (via \`gh run view\` / \`gh pr checks\`), fix the root cause, verify locally, and push to the same branch.`,
     ];
   } else {
-    const fileLoc = feedback?.filePath
-      ? `${feedback.filePath}${feedback.line ? `:${feedback.line}` : ""}`
-      : "";
+    const repoHint = feedback?.repo || "<owner>/<repo>";
+    const prHint = feedback?.prNumber || "<pr-number>";
     lines = [
       `GitHub Pull Request review feedback received for Linear issue ${cleanIdentifier}:`,
       cleanBranch ? `Branch: ${cleanBranch}` : null,
@@ -270,17 +289,16 @@ export function buildGitHubFeedbackPrompt({
       feedback?.prNumber ? `PR: #${feedback.prNumber}` : null,
       feedback?.prUrl ? `PR URL: ${feedback.prUrl}` : null,
       feedback?.reviewer ? `Reviewer: @${feedback.reviewer}` : null,
-      feedback?.state ? `Review State: ${feedback.state}` : null,
-      fileLoc ? `Location: ${fileLoc}` : null,
-      feedback?.commentUrl || feedback?.reviewUrl
-        ? `Comment URL: ${feedback.commentUrl || feedback.reviewUrl}`
-        : null,
-      feedback?.body ? `\n## Review Comment\n${feedback.body}` : null,
+      feedback?.reviewId ? `Review ID: ${feedback.reviewId}` : null,
       "",
-      `Evaluate and address the review feedback on branch \`${cleanBranch || "the current PR branch"}\`, verify locally, push to the same branch, and reply on the PR via \`gh\` if appropriate.`,
+      `Pull branch \`${cleanBranch || "the current PR branch"}\`, fetch all unresolved PR review comments/threads via \`gh\` (e.g. \`gh api graphql\` \`reviewThreads\` and \`gh api repos/${repoHint}/pulls/${prHint}/comments\`), evaluate and address every valid finding, verify locally, push to the same branch, reply concisely if needed, and resolve each addressed review comment thread via GitHub GraphQL \`resolveReviewThread\`.`,
     ];
   }
 
+  lines.push(
+    "",
+    `> Memory: If this CI fix / PR review uncovers a non-obvious root cause or standing convention, retain it before final \`response\` via \`hindsight-mem retain${bankFlag} --doc-id wip-${cleanIdentifier} --context <bugfix|conventions|wip> "<concise summary>"\` (never store secrets).`
+  );
   lines.push(...buildCompactCallbackReminder(sessionCallback));
 
   return lines.filter((line) => line !== null).join("\n");
