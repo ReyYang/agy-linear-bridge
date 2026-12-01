@@ -381,6 +381,7 @@ test("POST /webhooks/github attaches PR externalUrls, enforces CI dedupe/round c
     assert.match(resumes[0].prompt, /Reviewer: @alice/);
     assert.match(resumes[0].prompt, /Review ID: 9001/);
     assert.match(resumes[0].prompt, /resolveReviewThread/);
+    assert.match(resumes[0].prompt, /<!-- agy-agent-reply -->/);
     assert.doesNotMatch(resumes[0].prompt, /Use per-entity key queue here/);
     assert.doesNotMatch(resumes[0].prompt, /outbound\.ts:42/);
     assert.equal(watcherStarts.length, 1);
@@ -604,4 +605,60 @@ test("parseGitHubEvent supports allowedBotActors, filters Codex receipt reviews,
     }),
     null
   );
+
+  // Agent self-replies marked with <!-- agy-agent-reply --> are ignored, while normal human comments still trigger
+  const humanAuthor = { login: "anilpixel", type: "User" };
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review_comment",
+      deliveryId: "del-self-echo-comment",
+      payload: {
+        action: "created",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        comment: {
+          id: 4751791928,
+          pull_request_review_id: 6128345434,
+          body: "Addressed in 96dc936.\n\n<!-- agy-agent-reply -->",
+          user: humanAuthor,
+        },
+      },
+    }),
+    null
+  );
+  assert.equal(
+    parseGitHubEvent({
+      eventName: "pull_request_review",
+      deliveryId: "del-self-echo-review",
+      payload: {
+        action: "submitted",
+        repository: { full_name: "anilpixel/viblab-dash" },
+        pull_request: pr,
+        review: {
+          id: 6128345434,
+          state: "commented",
+          body: "Addressed both comments.\n<!-- agy-agent-reply -->",
+          user: humanAuthor,
+        },
+      },
+    }),
+    null
+  );
+  const realHumanFollowup = parseGitHubEvent({
+    eventName: "pull_request_review_comment",
+    deliveryId: "del-human-real",
+    payload: {
+      action: "created",
+      repository: { full_name: "anilpixel/viblab-dash" },
+      pull_request: pr,
+      comment: {
+        id: 4751999999,
+        pull_request_review_id: 6128999999,
+        body: "Please also widen the mobile padding",
+        user: humanAuthor,
+      },
+    },
+  });
+  assert.equal(realHumanFollowup.kind, "pr_review_comment");
+  assert.equal(realHumanFollowup.reviewer, "anilpixel");
 });

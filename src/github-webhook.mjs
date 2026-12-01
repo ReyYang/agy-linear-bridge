@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 const PR_URL_RE = /https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)/gi;
 const ISSUE_ID_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/g;
 const CODEX_REVIEW_RECEIPT_RE = /<!--\s*codex-review-receipt(?::[^\s>]+)?\s*-->/i;
+const AGENT_REPLY_MARKER_RE = /<!--\s*agy-agent-reply(?::[^\s>]+)?\s*-->/i;
 
 /**
  * Build a stable deduplication key for all webhook events belonging to the same GitHub PR review
@@ -323,6 +324,9 @@ export function parseGitHubEvent({
     if (state !== "changes_requested" && CODEX_REVIEW_RECEIPT_RE.test(body)) {
       return null;
     }
+    if (AGENT_REPLY_MARKER_RE.test(body)) {
+      return null;
+    }
     const rawReviewId = Number(review.id);
     const reviewId = Number.isFinite(rawReviewId) && rawReviewId > 0 ? rawReviewId : null;
     const branch = String(pr.head?.ref || "").trim();
@@ -359,7 +363,7 @@ export function parseGitHubEvent({
       return null;
     }
     const body = String(comment.body || "").trim();
-    if (!body) {
+    if (!body || AGENT_REPLY_MARKER_RE.test(body)) {
       return null;
     }
     const rawReviewId = Number(comment.pull_request_review_id);

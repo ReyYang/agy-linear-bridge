@@ -291,7 +291,7 @@ export function buildGitHubFeedbackPrompt({
       feedback?.reviewer ? `Reviewer: @${feedback.reviewer}` : null,
       feedback?.reviewId ? `Review ID: ${feedback.reviewId}` : null,
       "",
-      `Pull branch \`${cleanBranch || "the current PR branch"}\`, fetch all unresolved PR review comments/threads via \`gh\` (e.g. \`gh api graphql\` \`reviewThreads\` and \`gh api repos/${repoHint}/pulls/${prHint}/comments\`), evaluate and address every valid finding, verify locally, push to the same branch, reply concisely if needed, and resolve each addressed review comment thread via GitHub GraphQL \`resolveReviewThread\`.`,
+      `Pull branch \`${cleanBranch || "the current PR branch"}\`, fetch all unresolved PR review comments/threads via \`gh\` (e.g. \`gh api graphql\` \`reviewThreads\` and \`gh api repos/${repoHint}/pulls/${prHint}/comments\`), evaluate and address every valid finding, verify locally, push to the same branch, reply concisely if needed (always append \`<!-- agy-agent-reply -->\` to any PR comment you post so the bridge does not re-trigger on your own reply), and resolve each addressed review comment thread via GitHub GraphQL \`resolveReviewThread\`.`,
     ];
   }
 
