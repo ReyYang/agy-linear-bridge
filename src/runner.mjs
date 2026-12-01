@@ -19,6 +19,19 @@ const ANTIGRAVITY_EXTERNAL_URL = {
   label: "Antigravity Remote",
   url: "https://antigravity.google.com",
 };
+const IDLE_BACKOFF_AFTER_MS = 5 * 60_000;
+const DEEP_IDLE_BACKOFF_AFTER_MS = 30 * 60_000;
+
+function resolveRunnerIntervalMs(value, fallback, minMs = 500) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return Math.max(minMs, parsed);
+}
 
 /**
  * Resolve cross-platform default env file candidates for the local `agy` bridge.
@@ -162,6 +175,9 @@ export class EdgeRunner {
     watcher = null,
     fetchImpl = fetch,
     logger = console,
+    nowFn = Date.now,
+    idleAfterMs = IDLE_BACKOFF_AFTER_MS,
+    deepIdleAfterMs = DEEP_IDLE_BACKOFF_AFTER_MS,
   }) {
     this.config = config;
     this.edgeBaseUrl = String(config.edge?.baseUrl || config.publicBaseUrl || "").replace(
@@ -171,7 +187,30 @@ export class EdgeRunner {
     this.runnerSecret = String(config.edge?.runnerSecret || "").trim();
     this.runnerId =
       config.edge?.runnerId || `${os.hostname()}-${process.pid}`;
-    this.pollIntervalMs = Math.max(500, Number(config.edge?.pollIntervalMs || 10_000));
+    this.pollIntervalMs = resolveRunnerIntervalMs(config.edge?.pollIntervalMs, 10_000);
+    this.activePollIntervalMs = resolveRunnerIntervalMs(
+      config.edge?.activePollIntervalMs,
+      Math.min(5_000, this.pollIntervalMs)
+    );
+    this.idlePollIntervalMs = resolveRunnerIntervalMs(
+      config.edge?.idlePollIntervalMs,
+      Math.max(15_000, this.pollIntervalMs)
+    );
+    this.deepIdlePollIntervalMs = resolveRunnerIntervalMs(
+      config.edge?.deepIdlePollIntervalMs,
+      Math.max(30_000, this.idlePollIntervalMs)
+    );
+    this.nowFn = nowFn;
+    const parsedIdleAfter = Number(idleAfterMs);
+    this.idleAfterMs =
+      Number.isFinite(parsedIdleAfter) && parsedIdleAfter > 0
+        ? parsedIdleAfter
+        : IDLE_BACKOFF_AFTER_MS;
+    const parsedDeepIdleAfter = Number(deepIdleAfterMs);
+    this.deepIdleAfterMs =
+      Number.isFinite(parsedDeepIdleAfter) && parsedDeepIdleAfter >= this.idleAfterMs
+        ? parsedDeepIdleAfter
+        : Math.max(this.idleAfterMs, DEEP_IDLE_BACKOFF_AFTER_MS);
     this.launcher = launcher;
     this.logger = logger;
     this._isDefaultFetch = fetchImpl === fetch;
@@ -198,6 +237,14 @@ export class EdgeRunner {
     this._timer = null;
     this.activeJobs = new Map();
     this._needsHydration = true;
+    this._lastJobAt = null;
+    this._idleSince = this.nowFn();
+  }
+
+  _activeWatcherCount() {
+    return typeof this.watcher?.activeCount === "function"
+      ? Math.max(0, Number(this.watcher.activeCount()) || 0)
+      : 0;
   }
 
   _headers() {
@@ -349,6 +396,10 @@ export class EdgeRunner {
     }
 
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (jobs.length > 0) {
+      this._lastJobAt = this.nowFn();
+      this._idleSince = null;
+    }
     const launched = [];
     for (const job of jobs) {
       const jobKey = String(job?.id || "");
@@ -361,6 +412,11 @@ export class EdgeRunner {
           if (jobKey) {
             this.activeJobs.delete(jobKey);
           }
+          const finishedAt = this.nowFn();
+          this._lastJobAt = finishedAt;
+          if (this.activeJobs.size === 0 && this._activeWatcherCount() === 0) {
+            this._idleSince = finishedAt;
+          }
         });
       if (jobKey) {
         this.activeJobs.set(jobKey, runPromise);
@@ -370,6 +426,13 @@ export class EdgeRunner {
 
     if (waitForJobs && launched.length > 0) {
       await Promise.all(launched);
+    }
+    if (jobs.length === 0) {
+      if (this.activeJobs.size > 0 || this._activeWatcherCount() > 0) {
+        this._idleSince = null;
+      } else if (this._idleSince === null) {
+        this._idleSince = this.nowFn();
+      }
     }
     return jobs.length;
   }
@@ -1054,6 +1117,45 @@ export class EdgeRunner {
     return res.json();
   }
 
+  _computeNextPollDelay(claimedCount = 0) {
+    const now = this.nowFn();
+    const activeWatchers = this._activeWatcherCount();
+
+    if (claimedCount > 0) {
+      this._lastJobAt = now;
+      this._idleSince = null;
+      if (this.activeJobs.size < this._maxConcurrentJobs()) {
+        return 250;
+      }
+      return this.activePollIntervalMs;
+    }
+
+    if (this.activeJobs.size > 0 || activeWatchers > 0) {
+      this._idleSince = null;
+      return this.activePollIntervalMs;
+    }
+
+    if (this._idleSince === null || now < this._idleSince) {
+      this._idleSince = now;
+    }
+
+    const idleDurationMs = now - this._idleSince;
+    if (idleDurationMs >= this.deepIdleAfterMs) {
+      return this.deepIdlePollIntervalMs;
+    }
+    if (idleDurationMs >= this.idleAfterMs) {
+      return this.idlePollIntervalMs;
+    }
+    if (
+      this._lastJobAt !== null &&
+      now >= this._lastJobAt &&
+      now - this._lastJobAt < this.idleAfterMs
+    ) {
+      return this.activePollIntervalMs;
+    }
+    return this.pollIntervalMs;
+  }
+
   start() {
     if (this.running) {
       return;
@@ -1067,9 +1169,7 @@ export class EdgeRunner {
       try {
         const count = await this.pollOnce({ waitForJobs: false });
         consecutiveErrors = 0;
-        if (count > 0 && this.activeJobs.size < this._maxConcurrentJobs()) {
-          delay = 250;
-        }
+        delay = this._computeNextPollDelay(count);
       } catch (err) {
         consecutiveErrors += 1;
         if (consecutiveErrors >= 3) {

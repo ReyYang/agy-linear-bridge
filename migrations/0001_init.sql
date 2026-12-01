@@ -68,3 +68,6 @@ CREATE TABLE IF NOT EXISTS seen_deliveries (
   source TEXT NOT NULL,
   created_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_seen_deliveries_created_at
+  ON seen_deliveries(created_at);

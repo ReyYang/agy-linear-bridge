@@ -174,6 +174,32 @@ function normalizeList(value) {
 }
 
 /**
+ * Parse a Cloudflare observability sampling rate clamped to [0, 1].
+ */
+export function parseObservabilitySampleRate(raw, fallback = 0.2) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return fallback;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  return Math.min(1, Math.max(0, parsed));
+}
+
+function parsePollIntervalMs(raw, fallback, minMs = 500) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+  return Math.max(minMs, parsed);
+}
+
+/**
  * Load runtime configuration for agy-linear-bridge.
  */
 export function loadConfig(
@@ -196,6 +222,23 @@ export function loadConfig(
   const webhookMaxAgeMs = Number(env.WEBHOOK_MAX_AGE_MS || 300000);
   const routerTimeoutMs = Number(env.ROUTER_TIMEOUT_MS || 90000);
   const maxConcurrentLaunches = Math.max(1, Number(env.MAX_CONCURRENT_LAUNCHES || 2));
+  const pollIntervalMs = parsePollIntervalMs(env.RUNNER_POLL_INTERVAL_MS, 10_000);
+  const activePollIntervalMs = parsePollIntervalMs(
+    env.RUNNER_ACTIVE_POLL_INTERVAL_MS,
+    Math.min(5_000, pollIntervalMs)
+  );
+  const idlePollIntervalMs = parsePollIntervalMs(
+    env.RUNNER_IDLE_POLL_INTERVAL_MS,
+    Math.max(15_000, pollIntervalMs)
+  );
+  const deepIdlePollIntervalMs = parsePollIntervalMs(
+    env.RUNNER_DEEP_IDLE_POLL_INTERVAL_MS,
+    Math.max(30_000, idlePollIntervalMs)
+  );
+  const observabilityLogsSampleRate = parseObservabilitySampleRate(
+    env.OBSERVABILITY_LOGS_SAMPLE_RATE,
+    0.2
+  );
 
   return {
     rootDir,
@@ -284,10 +327,11 @@ export function loadConfig(
         .replace(/\/+$/, ""),
       runnerSecret: String(env.RUNNER_SHARED_SECRET || "").trim(),
       runnerId: String(env.RUNNER_ID || "").trim(),
-      pollIntervalMs:
-        env.RUNNER_POLL_INTERVAL_MS !== undefined && env.RUNNER_POLL_INTERVAL_MS !== ""
-          ? Math.max(500, Number(env.RUNNER_POLL_INTERVAL_MS) || 10_000)
-          : 10_000,
+      pollIntervalMs,
+      activePollIntervalMs,
+      idlePollIntervalMs,
+      deepIdlePollIntervalMs,
+      observabilityLogsSampleRate,
     },
     hindsight: {
       enabled: env.HINDSIGHT_PREFETCH_ENABLED !== "false",

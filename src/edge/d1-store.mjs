@@ -57,9 +57,30 @@ export const EDGE_SCHEMA_STATEMENTS = [
     source TEXT NOT NULL,
     created_at INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_seen_deliveries_created_at ON seen_deliveries(created_at)`,
 ];
 
+const DEFAULT_DELIVERY_RETENTION_MS = 86_400_000;
+const DEFAULT_DELIVERY_PRUNE_INTERVAL_MS = 600_000;
+
 const schemaReadyByDb = new WeakMap();
+const lastDeliveryPruneByDb = new WeakMap();
+
+function resolveNonNegativeMs(value, fallback) {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function resolvePositiveMs(value, fallback) {
+  if (value === undefined || value === null || value === "") {
+    return fallback;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 export async function ensureEdgeSchema(db) {
   if (!db) {
@@ -250,9 +271,24 @@ export class D1OAuthStateStore {
  * D1-backed persistence for sessions, outbound Runner jobs, webhook deduplication, and heartbeats.
  */
 export class D1BridgeStore {
-  constructor(db, { nowFn = Date.now } = {}) {
+  constructor(
+    db,
+    {
+      nowFn = Date.now,
+      deliveryPruneIntervalMs = DEFAULT_DELIVERY_PRUNE_INTERVAL_MS,
+      deliveryRetentionMs = DEFAULT_DELIVERY_RETENTION_MS,
+    } = {}
+  ) {
     this.db = db;
     this.nowFn = nowFn;
+    this.deliveryPruneIntervalMs = resolveNonNegativeMs(
+      deliveryPruneIntervalMs,
+      DEFAULT_DELIVERY_PRUNE_INTERVAL_MS
+    );
+    this.deliveryRetentionMs = resolvePositiveMs(
+      deliveryRetentionMs,
+      DEFAULT_DELIVERY_RETENTION_MS
+    );
   }
 
   async getSession(agentSessionId) {
@@ -498,18 +534,46 @@ export class D1BridgeStore {
     return null;
   }
 
-  async markDeliverySeen(deliveryId, source) {
+  async markDeliverySeen(
+    deliveryId,
+    source,
+    {
+      pruneIntervalMs = this.deliveryPruneIntervalMs,
+      retentionMs = this.deliveryRetentionMs,
+    } = {}
+  ) {
     const clean = String(deliveryId || "").trim();
     if (!clean) {
       return true;
     }
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
-    // Prune deliveries older than 24 hours opportunistically
-    await this.db
-      .prepare("DELETE FROM seen_deliveries WHERE created_at < ?")
-      .bind(now - 86_400_000)
-      .run();
+    const interval = resolveNonNegativeMs(pruneIntervalMs, DEFAULT_DELIVERY_PRUNE_INTERVAL_MS);
+    const retention = resolvePositiveMs(retentionMs, DEFAULT_DELIVERY_RETENTION_MS);
+
+    // Prune deliveries older than 24 hours at most once per pruneIntervalMs per DB binding
+    const lastPrune = lastDeliveryPruneByDb.get(this.db);
+    const shouldPrune =
+      interval === 0 ||
+      lastPrune === undefined ||
+      now < lastPrune ||
+      now - lastPrune >= interval;
+    if (shouldPrune) {
+      lastDeliveryPruneByDb.set(this.db, now);
+      try {
+        await this.db
+          .prepare("DELETE FROM seen_deliveries WHERE created_at < ?")
+          .bind(now - retention)
+          .run();
+      } catch (err) {
+        if (lastPrune === undefined) {
+          lastDeliveryPruneByDb.delete(this.db);
+        } else {
+          lastDeliveryPruneByDb.set(this.db, lastPrune);
+        }
+        throw err;
+      }
+    }
 
     const res = await this.db
       .prepare(

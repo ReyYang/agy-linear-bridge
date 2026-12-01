@@ -1,9 +1,15 @@
 import { bindings, defineConfig } from "cf/config";
+import { parseObservabilitySampleRate } from "./src/config.mjs";
 
 const customDomains = (process.env.WORKER_CUSTOM_DOMAIN || "")
   .split(",")
   .map((domain) => domain.trim())
   .filter(Boolean);
+
+const observabilityLogsSampleRate = parseObservabilitySampleRate(
+  process.env.OBSERVABILITY_LOGS_SAMPLE_RATE,
+  0.2
+);
 
 export default defineConfig({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID || undefined,
@@ -17,7 +23,7 @@ export default defineConfig({
       enabled: true,
       logs: {
         enabled: true,
-        headSamplingRate: 1,
+        headSamplingRate: observabilityLogsSampleRate,
       },
       traces: {
         enabled: true,
