@@ -850,3 +850,67 @@ test("notifyPmWebhook routes matching repo/projectKey to specialist PM webhook a
     .digest("hex");
   assert.equal(deliveries[2].headers["X-OpenBot-Signature"], `sha256=${expectedSig3}`);
 });
+
+test("EdgeD1Store throttles identical runner_heartbeat writes within 60s and writes on change or expiry", async () => {
+  const rawDb = createSqliteD1Binding();
+  let heartbeatWrites = 0;
+  const db = {
+    prepare(sql) {
+      const stmt = rawDb.prepare(sql);
+      if (sql.includes("INSERT INTO kv_state") && sql.includes("runner_heartbeat")) {
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...vals) => {
+          const bound = origBind(...vals);
+          const origRun = bound.run.bind(bound);
+          bound.run = async () => {
+            heartbeatWrites += 1;
+            return origRun();
+          };
+          return bound;
+        };
+      }
+      return stmt;
+    },
+    batch: (stmts) => rawDb.batch(stmts),
+  };
+
+  let nowMs = 1_760_000_000_000;
+  const handler = createEdgeWorkerHandler({ nowFn: () => nowMs });
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    RUNNER_SHARED_SECRET: "runner-secret",
+  };
+
+  const poll = (body) =>
+    handler(
+      new Request("https://bridge.example.com/api/runner/poll", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer runner-secret",
+        },
+        body: JSON.stringify(body),
+      }),
+      env
+    );
+
+  // 1) First poll writes heartbeat
+  assert.equal((await poll({ runnerId: "r1", activeWatchers: 0, projectsCount: 3 })).status, 200);
+  assert.equal(heartbeatWrites, 1);
+
+  // 2) Identical poll 10s later skips D1 write
+  nowMs += 10_000;
+  assert.equal((await poll({ runnerId: "r1", activeWatchers: 0, projectsCount: 3 })).status, 200);
+  assert.equal(heartbeatWrites, 1);
+
+  // 3) State change (activeWatchers changed) writes immediately
+  nowMs += 10_000;
+  assert.equal((await poll({ runnerId: "r1", activeWatchers: 1, projectsCount: 3 })).status, 200);
+  assert.equal(heartbeatWrites, 2);
+
+  // 4) After >=60s unchanged poll writes again
+  nowMs += 60_000;
+  assert.equal((await poll({ runnerId: "r1", activeWatchers: 1, projectsCount: 3 })).status, 200);
+  assert.equal(heartbeatWrites, 3);
+});

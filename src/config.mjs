@@ -280,8 +280,8 @@ export function loadConfig(
       runnerId: String(env.RUNNER_ID || "").trim(),
       pollIntervalMs:
         env.RUNNER_POLL_INTERVAL_MS !== undefined && env.RUNNER_POLL_INTERVAL_MS !== ""
-          ? Math.max(500, Number(env.RUNNER_POLL_INTERVAL_MS) || 3_000)
-          : 3_000,
+          ? Math.max(500, Number(env.RUNNER_POLL_INTERVAL_MS) || 10_000)
+          : 10_000,
     },
     projectsConfig,
   };

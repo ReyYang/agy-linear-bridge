@@ -165,7 +165,7 @@ export class EdgeRunner {
     this.runnerSecret = String(config.edge?.runnerSecret || "").trim();
     this.runnerId =
       config.edge?.runnerId || `${os.hostname()}-${process.pid}`;
-    this.pollIntervalMs = Math.max(500, Number(config.edge?.pollIntervalMs || 3_000));
+    this.pollIntervalMs = Math.max(500, Number(config.edge?.pollIntervalMs || 10_000));
     this.launcher = launcher;
     this.logger = logger;
     this._isDefaultFetch = fetchImpl === fetch;

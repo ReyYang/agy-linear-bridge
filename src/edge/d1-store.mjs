@@ -602,15 +602,42 @@ export class D1BridgeStore {
     return Number(row?.cnt || 0);
   }
 
-  async recordRunnerHeartbeat({ runnerId, activeWatchers = 0, projectsCount = 0 }) {
+  async recordRunnerHeartbeat({
+    runnerId,
+    activeWatchers = 0,
+    projectsCount = 0,
+    minIntervalMs = 60_000,
+  }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
+    const normalizedRunnerId = String(runnerId || "runner");
+    const normalizedWatchers = Number(activeWatchers || 0);
+    const normalizedProjects = Number(projectsCount || 0);
+
+    if (minIntervalMs > 0) {
+      const existing = await this.db
+        .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = 'runner_heartbeat'")
+        .first();
+      if (existing) {
+        const prev = parseJsonSafe(existing.value_json, null);
+        const prevMs = Number(prev?.lastSeenMs || existing.updated_at || 0);
+        const unchanged =
+          prev &&
+          prev.runnerId === normalizedRunnerId &&
+          Number(prev.activeWatchers || 0) === normalizedWatchers &&
+          Number(prev.projectsCount || 0) === normalizedProjects;
+        if (unchanged && now >= prevMs && now - prevMs < minIntervalMs) {
+          return prev;
+        }
+      }
+    }
+
     const value = {
-      runnerId: String(runnerId || "runner"),
+      runnerId: normalizedRunnerId,
       lastSeenAt: new Date(now).toISOString(),
       lastSeenMs: now,
-      activeWatchers: Number(activeWatchers || 0),
-      projectsCount: Number(projectsCount || 0),
+      activeWatchers: normalizedWatchers,
+      projectsCount: normalizedProjects,
     };
     await this.db
       .prepare(
@@ -625,7 +652,7 @@ export class D1BridgeStore {
     return value;
   }
 
-  async getRunnerStatus({ maxAgeMs = 45_000 } = {}) {
+  async getRunnerStatus({ maxAgeMs = 180_000 } = {}) {
     await ensureEdgeSchema(this.db);
     const row = await this.db
       .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = 'runner_heartbeat'")
