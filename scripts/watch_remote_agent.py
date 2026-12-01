@@ -30,11 +30,19 @@ THOUGHT_FOR_RE = re.compile(r"^[○▸]\s+Thought for\s+(.+)$")
 MORE_ACTIONS_RE = re.compile(r"…\s*(\d+\s+more actions[^…]*?)\s*…")
 CTRL_O_SUFFIX_RE = re.compile(r"\s*\(ctrl\+o to expand\)\s*$", re.IGNORECASE)
 LOADING_CONV_RE = re.compile(r"^Loading conversation\b", re.IGNORECASE)
+STARTUP_BANNER_SPINNER_RE = re.compile(r"^Signing in\b", re.IGNORECASE)
 
 
 def _clean_spinner_text(raw: str) -> str:
     text = re.sub(r"[.…]+$", "", raw.strip()).strip()
     return re.sub(r"\s+", " ", text)
+
+
+def _is_startup_banner_spinner(line: str) -> bool:
+    m = SPINNER_LINE_RE.match(line.strip())
+    if not m:
+        return False
+    return bool(STARTUP_BANNER_SPINNER_RE.match(_clean_spinner_text(m.group(1))))
 
 
 def _find_screen_split(lines: list[str]) -> tuple[list[str], list[str]]:
@@ -119,6 +127,8 @@ def extract_snapshot(lines: list[str]) -> dict:
             candidate = _clean_spinner_text(m.group(1))
             if LOADING_CONV_RE.match(candidate):
                 has_loading_spinner = True
+            elif STARTUP_BANNER_SPINNER_RE.match(candidate):
+                continue
             elif candidate:
                 raw_spinner_text = candidate
 
@@ -163,6 +173,7 @@ def extract_snapshot(lines: list[str]) -> dict:
                 l.strip().startswith(("▄", "▀", "Welcome to the Antigravity CLI", "Antigravity CLI "))
                 or l.strip().lower().endswith("workspace")
                 or "(google ai" in l.strip().lower()
+                or _is_startup_banner_spinner(l)
             )
             for l in content_lines
             if l.strip()

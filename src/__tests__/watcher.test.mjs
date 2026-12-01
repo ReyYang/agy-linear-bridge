@@ -129,6 +129,58 @@ test("watch_remote_agent.py extract_snapshot parses running tasks, actions, igno
   assert.equal(idleSnap.isIdle, true);
   assert.match(idleSnap.finalText, /Completed fix and opened PR #128/);
   assert.match(idleSnap.finalText, /84s to 6\.4s/);
+
+  // Short completed conversation where agy 1.5.21's top banner `⡿  Signing in...` has not scrolled off
+  const signedInBannerIdleFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.21",
+    "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+    "    Gemini 4 Neon (XHigh) workspace",
+    "   ⡿  Signing in...",
+    "○ Thought for 4s",
+    "● Ran (bash ~/.gemini/bin/devbox-bootstrap.sh)",
+    "▸ Thought for 2s, 120 tokens",
+    '  {"ok": true, "smoke_ok": true}',
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · spec-flow · Gemini 4 Neon · xhigh",
+  ];
+  const signedInBannerIdleSnap = parseSnapshotWithPython(signedInBannerIdleFrame);
+  assert.equal(signedInBannerIdleSnap.isRunning, false);
+  assert.equal(signedInBannerIdleSnap.isIdle, true);
+  assert.equal(signedInBannerIdleSnap.statusText, "");
+  assert.match(signedInBannerIdleSnap.finalText, /smoke_ok/);
+
+  // Unhydrated banner containing ONLY `⡿  Signing in...` must still NOT trigger premature idle
+  const unhydratedSigningInFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.21",
+    "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+    "    Gemini 4 Neon (XHigh) workspace",
+    "   ⡿  Signing in...",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · spec-flow · Gemini 4 Neon · xhigh",
+  ];
+  const unhydratedSigningInSnap = parseSnapshotWithPython(unhydratedSigningInFrame);
+  assert.equal(unhydratedSigningInSnap.isRunning, false);
+  assert.equal(unhydratedSigningInSnap.isIdle, false);
+
+  // Active turn with top banner `⡿  Signing in...` + real active spinner + `esc to cancel`
+  const signedInBannerActiveFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.21",
+    "   ⡿  Signing in...",
+    "● Ran (bash ~/.gemini/bin/devbox-bootstrap.sh)",
+    "⣾ Verifying cold-boot smoke checks...",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel   remote · spec-flow · Gemini 4 Neon · xhigh",
+  ];
+  const signedInBannerActiveSnap = parseSnapshotWithPython(signedInBannerActiveFrame);
+  assert.equal(signedInBannerActiveSnap.isRunning, true);
+  assert.equal(signedInBannerActiveSnap.isIdle, false);
+  assert.equal(signedInBannerActiveSnap.statusText, "Verifying cold-boot smoke checks");
 });
 
 test("RemoteStreamWatcher throttles status/actions, deduplicates actions, never closes sessions on idle, and stops cleanly", async () => {

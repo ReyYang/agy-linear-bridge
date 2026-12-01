@@ -190,6 +190,27 @@ def extract_json_block(
     return None
 
 
+def detect_marker(marker: str, *texts: str) -> bool:
+    """Detect completion marker in rendered screen or raw PTY text, tolerating TUI line wraps."""
+    if not marker:
+        return False
+    for text in texts:
+        if not text:
+            continue
+        if marker in text or marker in re.sub(r"\s+", "", text):
+            return True
+    return False
+
+
+def build_agy_extra_args(remote_project: str, effort: str = "low") -> list[str]:
+    """Build agy --remote-agent extra CLI flags for a project sync run."""
+    args = ["--project", remote_project, "--mode", "auto"]
+    clean_effort = str(effort or "").strip()
+    if clean_effort:
+        args.extend(["--effort", clean_effort])
+    return args
+
+
 def evaluate_sync_ok(
     *,
     mode: str,
@@ -197,9 +218,12 @@ def evaluate_sync_ok(
     template_sha256: str,
     marker_seen: bool,
     error_message: str | None,
+    idle_completed: bool = False,
 ) -> bool:
     """Evaluate strict per-mode pass criteria so partial/failed applies never report OK."""
-    if error_message is not None or not marker_seen or not isinstance(parsed, dict):
+    if error_message is not None or not isinstance(parsed, dict):
+        return False
+    if not marker_seen and not idle_completed:
         return False
     if mode == "apply":
         if not bool(parsed.get("smoke_ok")):
@@ -230,6 +254,7 @@ def run_project_sync(
     agy_bin: str,
     cwd: str,
     timeout: float,
+    effort: str = "low",
 ) -> dict:
     """Run one audit/apply/verify-fresh turn in an isolated cloud project PTY session."""
     key = project["key"]
@@ -249,14 +274,16 @@ def run_project_sync(
     conv_id: str | None = None
     ace_uvm_id: str | None = None
     marker_seen = False
+    idle_completed = False
     error_message: str | None = None
     final_screen = ""
+    all_text = ""
 
     try:
         with PtySession(
             agy_bin=agy_bin,
             cwd=cwd,
-            extra_args=["--project", remote_project, "--mode", "auto"],
+            extra_args=build_agy_extra_args(remote_project, effort),
             rows=200,
             cols=180,
         ) as sess:
@@ -334,7 +361,7 @@ def run_project_sync(
                 screen_txt = "\n".join(lines)
                 if snap["isRunning"]:
                     running_seen = True
-                if marker in screen_txt:
+                if detect_marker(marker, screen_txt):
                     marker_seen = True
 
                 # Wait for idle completion so the Antigravity server persists env-setup.sh on --apply
@@ -342,8 +369,10 @@ def run_project_sync(
                     if idle_since is None:
                         idle_since = time.monotonic()
                     elif marker_seen and time.monotonic() - idle_since >= 2.5:
+                        idle_completed = True
                         break
                     elif time.monotonic() - idle_since >= 15.0:
+                        idle_completed = True
                         break
                 else:
                     idle_since = None
@@ -369,13 +398,15 @@ def run_project_sync(
     except Exception as exc:
         error_message = str(exc)
 
-    parsed = extract_json_block(final_screen)
+    marker_seen = marker_seen or detect_marker(marker, final_screen, all_text)
+    parsed = extract_json_block(final_screen) or extract_json_block(all_text)
     ok = evaluate_sync_ok(
         mode=mode,
         parsed=parsed,
         template_sha256=template_sha256,
         marker_seen=marker_seen,
         error_message=error_message,
+        idle_completed=idle_completed,
     )
 
     return {
@@ -443,6 +474,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Max concurrent cloud DevBox sessions (1..3, default 2)",
     )
     parser.add_argument("--timeout", type=float, default=240.0, help="Per-project timeout in seconds")
+    parser.add_argument(
+        "--effort",
+        default="low",
+        help="Reasoning effort passed to agy --effort (default: low; empty to inherit default)",
+    )
     parser.add_argument("--cwd", default=str(repo_root), help="Working directory for agy CLI")
     parser.add_argument("--json-out", default="", help="Optional path to write full JSON report")
     args = parser.parse_args(argv)
@@ -479,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                 agy_bin=args.agy_bin,
                 cwd=args.cwd,
                 timeout=args.timeout,
+                effort=args.effort,
             ): proj["key"]
             for proj in projects
         }

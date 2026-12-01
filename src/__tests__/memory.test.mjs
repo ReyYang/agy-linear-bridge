@@ -246,12 +246,19 @@ test("templates/remote-env-setup.sh and scripts/sync_remote_env_setup.py enforce
     "ok_apply_bad_sha = mod.evaluate_sync_ok(mode='apply', parsed={'action': 'updated', 'env_setup_sha256': 'deadbeef', 'run1_rc': 0, 'run2_rc': 0, 'smoke_ok': True}, template_sha256=tpl_sha, marker_seen=True, error_message=None)",
     "ok_apply_bad_rc = mod.evaluate_sync_ok(mode='apply', parsed={'action': 'updated', 'env_setup_sha256': tpl_sha, 'run1_rc': 0, 'run2_rc': 1, 'smoke_ok': True}, template_sha256=tpl_sha, marker_seen=True, error_message=None)",
     "ok_apply_skipped = mod.evaluate_sync_ok(mode='apply', parsed={'action': 'skipped', 'env_setup_sha256': tpl_sha, 'smoke_ok': True}, template_sha256=tpl_sha, marker_seen=True, error_message=None)",
+    "ok_apply_idle_fallback = mod.evaluate_sync_ok(mode='apply', parsed={'action': 'updated', 'env_setup_sha256': tpl_sha, 'run1_rc': 0, 'run2_rc': 0, 'smoke_ok': True}, template_sha256=tpl_sha, marker_seen=False, idle_completed=True, error_message=None)",
+    "ok_apply_neither_marker_nor_idle = mod.evaluate_sync_ok(mode='apply', parsed={'action': 'updated', 'env_setup_sha256': tpl_sha, 'run1_rc': 0, 'run2_rc': 0, 'smoke_ok': True}, template_sha256=tpl_sha, marker_seen=False, idle_completed=False, error_message=None)",
+    "marker_wrap_hit = mod.detect_marker('DONE_SYNC_02C06082', 'some output', 'DONE_SYNC_\\n02C06082')",
+    "marker_prompt_miss = mod.detect_marker('DONE_SYNC_02C06082', p_sf, mod.build_apply_prompt('food-deck', tpl_bytes, tpl_sha, 'DONE_SYNC_02C06082'))",
+    "default_effort = mod.parse_args(['--apply']).effort",
+    "extra_args_low = mod.build_agy_extra_args('proj-1', 'low')",
+    "extra_args_empty = mod.build_agy_extra_args('proj-1', '')",
     "with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as tf:",
     "  json.dump({'projects': [{'key': 'a', 'remoteProject': 'u1'}, {'key': 'b', 'execution': 'local', 'remoteProject': 'u2'}, {'key': 'c', 'remoteProject': 'u3'}]}, tf)",
     "  tf_path = tf.name",
     "targets = mod.load_target_projects(tf_path, only=['a','b','c'], skip=['c'])",
     "Path(tf_path).unlink(missing_ok=True)",
-    "print(json.dumps({'sf_has_specflow': 'specflow --version' in p_sf, 'jh_forbids_specflow': 'Do NOT run `specflow`' in p_jh, 'parsed': parsed, 'target_keys': [t['key'] for t in targets], 'ok_apply_good': ok_apply_good, 'ok_apply_bad_sha': ok_apply_bad_sha, 'ok_apply_bad_rc': ok_apply_bad_rc, 'ok_apply_skipped': ok_apply_skipped, 'has_not_found_guard': hasattr(mod, 'CLOUD_PROJECT_NOT_FOUND_RE') and hasattr(mod, 'CLOUD_FATAL_RE')}))",
+    "print(json.dumps({'sf_has_specflow': 'specflow --version' in p_sf, 'jh_forbids_specflow': 'Do NOT run `specflow`' in p_jh, 'parsed': parsed, 'target_keys': [t['key'] for t in targets], 'ok_apply_good': ok_apply_good, 'ok_apply_bad_sha': ok_apply_bad_sha, 'ok_apply_bad_rc': ok_apply_bad_rc, 'ok_apply_skipped': ok_apply_skipped, 'ok_apply_idle_fallback': ok_apply_idle_fallback, 'ok_apply_neither_marker_nor_idle': ok_apply_neither_marker_nor_idle, 'marker_wrap_hit': marker_wrap_hit, 'marker_prompt_miss': marker_prompt_miss, 'default_effort': default_effort, 'extra_args_low': extra_args_low, 'extra_args_empty': extra_args_empty, 'has_not_found_guard': hasattr(mod, 'CLOUD_PROJECT_NOT_FOUND_RE') and hasattr(mod, 'CLOUD_FATAL_RE')}))",
   ].join("\n");
   const out = JSON.parse(execFileSync("python3", ["-c", py, SYNC_SCRIPT_PATH, TEMPLATE_PATH], { encoding: "utf8" }));
   assert.equal(out.sf_has_specflow, true);
@@ -262,6 +269,13 @@ test("templates/remote-env-setup.sh and scripts/sync_remote_env_setup.py enforce
   assert.equal(out.ok_apply_bad_sha, false);
   assert.equal(out.ok_apply_bad_rc, false);
   assert.equal(out.ok_apply_skipped, true);
+  assert.equal(out.ok_apply_idle_fallback, true);
+  assert.equal(out.ok_apply_neither_marker_nor_idle, false);
+  assert.equal(out.marker_wrap_hit, true);
+  assert.equal(out.marker_prompt_miss, false);
+  assert.equal(out.default_effort, "low");
+  assert.deepEqual(out.extra_args_low, ["--project", "proj-1", "--mode", "auto", "--effort", "low"]);
+  assert.deepEqual(out.extra_args_empty, ["--project", "proj-1", "--mode", "auto"]);
   assert.equal(out.has_not_found_guard, true);
 
   const pyProv = [
