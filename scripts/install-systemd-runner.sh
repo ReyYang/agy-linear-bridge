@@ -44,6 +44,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${ROOT_DIR}
 Environment="NODE_ENV=production"
+Environment="AGY_CLI_DISABLE_AUTO_UPDATE=1"
 Environment="PATH=${HOME}/.local/bin:${NODE_DIR}:/usr/local/bin:/usr/bin:/bin"
 Environment="SSH_CONNECTION=127.0.0.1 0 127.0.0.1 22"
 ExecStart=${NODE_BIN} ${ROOT_DIR}/src/cli.mjs runner
