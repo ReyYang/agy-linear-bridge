@@ -779,3 +779,74 @@ test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non
   assert.equal(pmDeliveries[2].body.data.mergedBy, "alice");
   assert.equal(pmDeliveries[2].body.data.mergeCommitSha, "merge-sha-42");
 });
+
+test("notifyPmWebhook routes matching repo/projectKey to specialist PM webhook and falls back to default", async () => {
+  const deliveries = [];
+  const fakeFetch = async (url, init) => {
+    deliveries.push({
+      url,
+      headers: init.headers,
+      rawBody: init.body,
+    });
+    return new Response("", { status: 202 });
+  };
+
+  const cfg = {
+    pmWebhook: {
+      url: "https://signal.openbot.run/v1/webhooks/chief-default",
+      secret: "whsec_chief_default",
+      routes: [
+        {
+          name: "jianghu",
+          repos: ["anilpixel/jianghu"],
+          projectKeys: ["jianghu"],
+          url: "https://signal.openbot.run/v1/webhooks/jianghu-bot",
+          secret: "whsec_jianghu_bot",
+        },
+      ],
+    },
+  };
+
+  // 1) Matched by repo -> routes to jianghu-bot and signs with whsec_jianghu_bot
+  const ok1 = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: { kind: "pr_opened", githubRepo: "anilpixel/jianghu", issueIdentifier: "PER-1200" },
+  });
+  assert.equal(ok1, true);
+  assert.equal(deliveries[0].url, "https://signal.openbot.run/v1/webhooks/jianghu-bot");
+  const expectedSig1 = crypto
+    .createHmac("sha256", "whsec_jianghu_bot")
+    .update(
+      `${deliveries[0].headers["X-OpenBot-Timestamp"]}.${deliveries[0].headers["X-OpenBot-Delivery-Id"]}.${deliveries[0].rawBody}`,
+      "utf8"
+    )
+    .digest("hex");
+  assert.equal(deliveries[0].headers["X-OpenBot-Signature"], `sha256=${expectedSig1}`);
+
+  // 2) Matched by projectKey -> routes to jianghu-bot
+  const ok2 = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: { kind: "agent_response", projectKey: "jianghu", issueIdentifier: "PER-1201" },
+  });
+  assert.equal(ok2, true);
+  assert.equal(deliveries[1].url, "https://signal.openbot.run/v1/webhooks/jianghu-bot");
+
+  // 3) Unmatched project -> falls back to chief-default and signs with whsec_chief_default
+  const ok3 = await notifyPmWebhook({
+    cfg,
+    fetchImpl: fakeFetch,
+    event: { kind: "pr_opened", githubRepo: "anilpixel/food-deck", projectKey: "food-deck" },
+  });
+  assert.equal(ok3, true);
+  assert.equal(deliveries[2].url, "https://signal.openbot.run/v1/webhooks/chief-default");
+  const expectedSig3 = crypto
+    .createHmac("sha256", "whsec_chief_default")
+    .update(
+      `${deliveries[2].headers["X-OpenBot-Timestamp"]}.${deliveries[2].headers["X-OpenBot-Delivery-Id"]}.${deliveries[2].rawBody}`,
+      "utf8"
+    )
+    .digest("hex");
+  assert.equal(deliveries[2].headers["X-OpenBot-Signature"], `sha256=${expectedSig3}`);
+});

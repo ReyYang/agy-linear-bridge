@@ -51,6 +51,9 @@ export default defineConfig({
       ...(process.env.PM_WEBHOOK_SECRET
         ? { PM_WEBHOOK_SECRET: bindings.secret() }
         : {}),
+      ...(process.env.PM_WEBHOOK_ROUTES
+        ? { PM_WEBHOOK_ROUTES: bindings.secret() }
+        : {}),
     },
   },
 });

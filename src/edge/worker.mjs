@@ -132,8 +132,58 @@ function resolveEnvConfig(env) {
     pmWebhook: {
       url: String(env.PM_WEBHOOK_URL || "").trim(),
       secret: String(env.PM_WEBHOOK_SECRET || "").trim(),
+      routes: parsePmWebhookRoutes(env.PM_WEBHOOK_ROUTES),
     },
   };
+}
+
+function parsePmWebhookRoutes(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (r) => r && typeof r === "object" && String(r.url || "").trim() && String(r.secret || "").trim()
+      )
+      .map((r) => ({
+        name: String(r.name || "").trim() || null,
+        repos: (Array.isArray(r.repos) ? r.repos : r.repo ? [r.repo] : [])
+          .map((s) => String(s || "").trim().toLowerCase())
+          .filter(Boolean),
+        projectKeys: (Array.isArray(r.projectKeys)
+          ? r.projectKeys
+          : r.projectKey
+            ? [r.projectKey]
+            : []
+        )
+          .map((s) => String(s || "").trim().toLowerCase())
+          .filter(Boolean),
+        url: String(r.url).trim(),
+        secret: String(r.secret).trim(),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export function resolvePmWebhookTarget(pmWebhook, event = {}) {
+  const routes = Array.isArray(pmWebhook?.routes) ? pmWebhook.routes : [];
+  const repo = String(event?.githubRepo || event?.repo || "").trim().toLowerCase();
+  const projectKey = String(event?.projectKey || "").trim().toLowerCase();
+
+  for (const route of routes) {
+    const repoHit = Boolean(repo && route.repos.includes(repo));
+    const keyHit = Boolean(projectKey && route.projectKeys.includes(projectKey));
+    if (repoHit || keyHit) {
+      return { url: route.url, secret: route.secret, routeName: route.name || "route" };
+    }
+  }
+
+  const url = String(pmWebhook?.url || "").trim();
+  const secret = String(pmWebhook?.secret || "").trim();
+  if (!url || !secret) return null;
+  return { url, secret, routeName: "default" };
 }
 
 function buildSessionCallback(publicBaseUrl, secret, agentSessionId) {
@@ -205,7 +255,10 @@ export function createEdgeWorkerHandler({
           webhookConfigured: Boolean(cfg.linear.webhookSecret),
           githubWebhookConfigured: Boolean(cfg.github.webhookSecret),
           runnerAuthConfigured: Boolean(cfg.runnerSecret),
-          pmWebhookConfigured: Boolean(cfg.pmWebhook.url && cfg.pmWebhook.secret),
+          pmWebhookConfigured: Boolean(
+            (cfg.pmWebhook.url && cfg.pmWebhook.secret) || cfg.pmWebhook.routes.length > 0
+          ),
+          pmWebhookRoutesCount: cfg.pmWebhook.routes.length,
           hasToken: Boolean(hasToken),
           sessionsCount,
           pendingJobsCount,
@@ -1242,9 +1295,9 @@ export async function notifyPmWebhook({
   maxRetries = 1,
   retryDelayMs = 500,
 }) {
-  const url = cfg?.pmWebhook?.url;
-  const secret = cfg?.pmWebhook?.secret;
-  if (!url || !secret) return false;
+  const target = resolvePmWebhookTarget(cfg?.pmWebhook, event);
+  if (!target) return false;
+  const { url, secret, routeName } = target;
 
   const body = JSON.stringify({
     type: `agy.${event?.kind || "milestone"}`,
@@ -1263,6 +1316,7 @@ export async function notifyPmWebhook({
 
   const logMeta = {
     kind: event?.kind || null,
+    routeName,
     agentSessionId: event?.agentSessionId || null,
     issueIdentifier: event?.issueIdentifier || null,
     projectKey: event?.projectKey || null,
