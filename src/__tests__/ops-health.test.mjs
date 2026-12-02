@@ -141,6 +141,51 @@ test("probeHindsightUi recognizes 302 Access redirect as healthy and 200 as Acce
   assert.equal(bypassed.accessBypassed, true);
 });
 
+test("probeHindsightUi retries transient local failure once before failing", async () => {
+  let localCalls = 0;
+  const recovered = await probeHindsightUi({
+    localRetries: 1,
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (url.includes("127.0.0.1")) {
+        localCalls += 1;
+        if (localCalls === 1) throw new Error("The operation was aborted");
+        return { status: 307, headers: new Headers({ location: "/banks" }) };
+      }
+      return {
+        status: 302,
+        headers: new Headers({
+          location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/hindsight.viblab.dev",
+        }),
+      };
+    },
+  });
+  assert.equal(localCalls, 2);
+  assert.equal(recovered.localOk, true);
+  assert.equal(recovered.localHttpStatus, 307);
+
+  let failingCalls = 0;
+  const stillDown = await probeHindsightUi({
+    localRetries: 1,
+    retryDelayMs: 0,
+    fetchImpl: async (url) => {
+      if (url.includes("127.0.0.1")) {
+        failingCalls += 1;
+        throw new Error("connect ECONNREFUSED");
+      }
+      return {
+        status: 302,
+        headers: new Headers({
+          location: "https://example.cloudflareaccess.com/cdn-cgi/access/login/hindsight.viblab.dev",
+        }),
+      };
+    },
+  });
+  assert.equal(failingCalls, 2);
+  assert.equal(stillDown.localOk, false);
+  assert.equal(stillDown.localHttpStatus, 0);
+});
+
 test("computeAlertNotifications deduplicates within cooldown, fires newCrits once, and emits RESOLVED", () => {
   const t0 = 1_000_000;
   const critA = { dedupeKey: "runner-offline:agy-linear-bridge", severity: "crit", summary: "Runner offline" };

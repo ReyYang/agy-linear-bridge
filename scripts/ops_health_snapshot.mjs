@@ -182,6 +182,10 @@ export async function probeWorker(worker, fetchImpl = fetch, timeoutMs = 8000) {
 export async function probeHindsightUi({
   localUrl = "http://127.0.0.1:9999/",
   externalUrl = "https://hindsight.viblab.dev/",
+  localTimeoutMs = 8000,
+  localRetries = 1,
+  retryDelayMs = 500,
+  externalTimeoutMs = 8000,
   fetchImpl = fetch,
 } = {}) {
   const fetchNoRedirect = async (url, timeoutMs) => {
@@ -208,12 +212,25 @@ export async function probeHindsightUi({
     }
   };
 
+  const isLocalOk = (status) => status === 200 || status === 307 || status === 302;
+  const fetchLocalWithRetry = async () => {
+    let last = { status: 0, location: "" };
+    for (let attempt = 0; attempt <= localRetries; attempt += 1) {
+      last = await fetchNoRedirect(localUrl, localTimeoutMs);
+      if (isLocalOk(last.status)) return last;
+      if (attempt < localRetries && retryDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+    }
+    return last;
+  };
+
   const [local, external] = await Promise.all([
-    fetchNoRedirect(localUrl, 3000),
-    fetchNoRedirect(externalUrl, 6000),
+    fetchLocalWithRetry(),
+    fetchNoRedirect(externalUrl, externalTimeoutMs),
   ]);
 
-  const localOk = local.status === 200 || local.status === 307 || local.status === 302;
+  const localOk = isLocalOk(local.status);
   const isAccessRedirect =
     external.status === 302 &&
     /cloudflareaccess\.com|\/cdn-cgi\/access\/login/i.test(external.location);
