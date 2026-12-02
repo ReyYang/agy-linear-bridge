@@ -21,6 +21,15 @@ const ANTIGRAVITY_EXTERNAL_URL = {
 };
 const IDLE_BACKOFF_AFTER_MS = 5 * 60_000;
 const DEEP_IDLE_BACKOFF_AFTER_MS = 30 * 60_000;
+const DEFAULT_LOCAL_TIMEOUT_SEC = 3600;
+
+function parsePositiveTimeoutSec(value) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
 
 function resolveRunnerIntervalMs(value, fallback, minMs = 500) {
   if (value === undefined || value === null || String(value).trim() === "") {
@@ -515,6 +524,7 @@ export class EdgeRunner {
     const isFollowUp = Boolean(event.action === "prompted" && existing?.agyConversationId);
 
     if (isFollowUp && existing?.execution === "local") {
+      const projectsConfig = getProjectsConfig(this.config);
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
       const comment = event.promptBody
         ? { body: event.promptBody }
@@ -528,12 +538,19 @@ export class EdgeRunner {
         sessionCallback: null,
       });
 
+      const resolvedLocalTimeoutSec = this._resolveLocalTimeoutSec(
+        { localTimeoutSec: existing.localTimeoutSec },
+        projectsConfig
+      );
+
       const localResult = await this._executeLocalBridge({
         project: {
           localBridgeUrl: existing.localBridgeUrl,
           localCwd: existing.localCwd,
           localSession: existing.localSession,
+          localTimeoutSec: resolvedLocalTimeoutSec,
         },
+        projectsConfig,
         prompt,
         conversationId: existing.agyConversationId,
         mode: existing.localMode || "auto",
@@ -545,6 +562,7 @@ export class EdgeRunner {
         agentSessionId,
         sessionPatch: {
           execution: "local",
+          localTimeoutSec: resolvedLocalTimeoutSec,
           agyConversationId: convId,
           status: "complete",
           lastError: null,
@@ -630,6 +648,10 @@ export class EdgeRunner {
     // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy.
     if (projectsConfig.defaultExecution === "local") {
       const matchedEntry = matchProjectDeterministically(issueContext, projectsConfig)?.project || null;
+      const resolvedLocalTimeoutSec = this._resolveLocalTimeoutSec(
+        matchedEntry || {},
+        projectsConfig
+      );
       const localProject = {
         key: matchedEntry?.key || "local-mac",
         name: matchedEntry?.name || issueContext?.project?.name || "Local Mac",
@@ -645,6 +667,7 @@ export class EdgeRunner {
           "http://127.0.0.1:18765",
         localCwd: matchedEntry?.localCwd || projectsConfig.defaultLocalCwd || "",
         localSession: matchedEntry?.localSession || projectsConfig.defaultLocalSession || "",
+        localTimeoutSec: resolvedLocalTimeoutSec,
         mode: matchedEntry?.mode || projectsConfig.defaultMode || "auto",
       };
       const memoryBank = matchedEntry ? resolveMemoryBank(matchedEntry) : "";
@@ -684,6 +707,7 @@ export class EdgeRunner {
 
       const localResult = await this._executeLocalBridge({
         project: localProject,
+        projectsConfig,
         prompt,
         mode: resolvedLocalMode,
       });
@@ -701,6 +725,7 @@ export class EdgeRunner {
           localBridgeUrl: localProject.localBridgeUrl,
           localCwd: localProject.localCwd || null,
           localSession: localProject.localSession || null,
+          localTimeoutSec: resolvedLocalTimeoutSec,
           localMode: resolvedLocalMode,
           resolvedMode: resolvedLocalMode,
           ...(memoryBank ? { memoryBank } : {}),
@@ -786,8 +811,13 @@ export class EdgeRunner {
         })
         .catch(() => {});
 
+      const resolvedLocalTimeoutSec = this._resolveLocalTimeoutSec(
+        decision.project,
+        projectsConfig
+      );
       const localResult = await this._executeLocalBridge({
-        project: decision.project,
+        project: { ...decision.project, localTimeoutSec: resolvedLocalTimeoutSec },
+        projectsConfig,
         prompt,
         mode: resolvedMode,
       });
@@ -805,6 +835,7 @@ export class EdgeRunner {
           localBridgeUrl: decision.project.localBridgeUrl || null,
           localCwd: decision.project.localCwd || null,
           localSession: decision.project.localSession || null,
+          localTimeoutSec: resolvedLocalTimeoutSec,
           localMode: resolvedMode,
           resolvedMode,
           ...(memoryBank ? { memoryBank } : {}),
@@ -1003,9 +1034,25 @@ export class EdgeRunner {
     });
   }
 
-  async _executeLocalBridge({ project = {}, prompt, conversationId = null, mode = "auto" }) {
+  _resolveLocalTimeoutSec(project = {}, projectsConfig = null) {
+    const cfg = projectsConfig || getProjectsConfig(this.config);
+    return (
+      parsePositiveTimeoutSec(project?.localTimeoutSec) ??
+      parsePositiveTimeoutSec(cfg?.defaultLocalTimeoutSec) ??
+      parsePositiveTimeoutSec(process.env.LOCAL_AGY_TIMEOUT_SEC) ??
+      DEFAULT_LOCAL_TIMEOUT_SEC
+    );
+  }
+
+  async _executeLocalBridge({
+    project = {},
+    projectsConfig = null,
+    prompt,
+    conversationId = null,
+    mode = "auto",
+  }) {
     const { url, token } = this._loadLocalBridgeConfig(project);
-    const timeoutSec = Number(project.localTimeoutSec || 900);
+    const timeoutSec = this._resolveLocalTimeoutSec(project, projectsConfig);
     const headers = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,

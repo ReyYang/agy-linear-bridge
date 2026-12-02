@@ -135,6 +135,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
 
   const parsed = JSON.parse(fs.readFileSync(target, "utf8"));
   const projects = Array.isArray(parsed.projects) ? parsed.projects : [];
+  const defaultLocalTimeoutSec = parsePositiveTimeoutSec(parsed.defaultLocalTimeoutSec);
   return {
     defaultRemoteProject: String(parsed.defaultRemoteProject || ""),
     defaultMode: String(parsed.defaultMode || "accept-edits"),
@@ -142,6 +143,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     defaultLocalBridgeUrl: String(parsed.defaultLocalBridgeUrl || "").trim(),
     defaultLocalCwd: String(parsed.defaultLocalCwd || "").trim(),
     defaultLocalSession: String(parsed.defaultLocalSession || "").trim(),
+    ...(defaultLocalTimeoutSec !== undefined ? { defaultLocalTimeoutSec } : {}),
     projects: projects.map((p) => ({
       key: String(p.key || ""),
       name: String(p.name || p.key || ""),
@@ -150,7 +152,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       localBridgeUrl: String(p.localBridgeUrl || parsed.defaultLocalBridgeUrl || "").trim(),
       localCwd: String(p.localCwd || parsed.defaultLocalCwd || "").trim(),
       localSession: String(p.localSession || parsed.defaultLocalSession || "").trim(),
-      localTimeoutSec: p.localTimeoutSec ? Number(p.localTimeoutSec) : undefined,
+      localTimeoutSec: parsePositiveTimeoutSec(p.localTimeoutSec),
       remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
       mode: p.mode ? String(p.mode) : undefined,
       githubRepo: String(p.githubRepo || "").trim(),
@@ -167,6 +169,14 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       },
     })),
   };
+}
+
+function parsePositiveTimeoutSec(value) {
+  if (value === undefined || value === null || String(value).trim() === "") {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function normalizeList(value) {

@@ -3,11 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadProjectsConfig } from "../config.mjs";
 import { EdgeRunner, resolveDefaultLocalBridgeEnvPaths } from "../runner.mjs";
 
 test("EdgeRunner executes execution=local projects via local agy bridge and resumes follow-ups", async () => {
   const prevToken = process.env.LOCAL_AGY_BRIDGE_TOKEN;
+  const prevTimeout = process.env.LOCAL_AGY_TIMEOUT_SEC;
   process.env.LOCAL_AGY_BRIDGE_TOKEN = "test-local-token";
+  delete process.env.LOCAL_AGY_TIMEOUT_SEC;
 
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
@@ -79,10 +82,12 @@ test("EdgeRunner executes execution=local projects via local agy bridge and resu
     assert.equal(runCall.headers.Authorization, "Bearer test-local-token");
     assert.equal(runCall.body.session, "ops");
     assert.equal(runCall.body.cwd, "/Users/eziosnone");
+    assert.equal(runCall.body.timeoutSec, 3600);
 
     const completeCall = calls.find((c) => c.url.includes("/api/runner/jobs/job-init/complete"));
     assert.ok(completeCall, "expected job complete callback");
     assert.equal(completeCall.body.sessionPatch.execution, "local");
+    assert.equal(completeCall.body.sessionPatch.localTimeoutSec, 3600);
     assert.equal(completeCall.body.sessionPatch.agyConversationId, "local-conv-42");
     assert.equal(completeCall.body.linearActivity.content.type, "response");
     assert.equal(completeCall.body.linearActivity.content.body, "LOCAL_INITIAL_DONE");
@@ -100,12 +105,16 @@ test("EdgeRunner executes execution=local projects via local agy bridge and resu
     const runCalls = calls.filter((c) => c.url === "http://127.0.0.1:18765/run");
     assert.equal(runCalls.length, 2);
     assert.equal(runCalls[1].body.conversationId, "local-conv-42");
+    assert.equal(runCalls[1].body.timeoutSec, 3600);
 
     const followComplete = calls.find((c) => c.url.includes("/api/runner/jobs/job-follow/complete"));
+    assert.equal(followComplete.body.sessionPatch.localTimeoutSec, 3600);
     assert.equal(followComplete.body.linearActivity.content.body, "LOCAL_FOLLOWUP_DONE");
   } finally {
     if (prevToken === undefined) delete process.env.LOCAL_AGY_BRIDGE_TOKEN;
     else process.env.LOCAL_AGY_BRIDGE_TOKEN = prevToken;
+    if (prevTimeout === undefined) delete process.env.LOCAL_AGY_TIMEOUT_SEC;
+    else process.env.LOCAL_AGY_TIMEOUT_SEC = prevTimeout;
   }
 });
 
@@ -395,5 +404,221 @@ test("EdgeRunner execution=local loads WORKFLOW.md from localCwd and never poiso
     fs.rmSync(tmpDir, { recursive: true, force: true });
     if (prevToken === undefined) delete process.env.LOCAL_AGY_BRIDGE_TOKEN;
     else process.env.LOCAL_AGY_BRIDGE_TOKEN = prevToken;
+  }
+});
+
+test("EdgeRunner local timeout honors project override, defaultLocalTimeoutSec, env fallback, follow-up forwarding, and HTTP timeout", async () => {
+  const prevToken = process.env.LOCAL_AGY_BRIDGE_TOKEN;
+  const prevTimeout = process.env.LOCAL_AGY_TIMEOUT_SEC;
+  process.env.LOCAL_AGY_BRIDGE_TOKEN = "test-local-token";
+  delete process.env.LOCAL_AGY_TIMEOUT_SEC;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-local-timeout-"));
+
+  try {
+    const runBodies = [];
+    const completeBodies = [];
+    const fetchImpl = async (url, init = {}) => {
+      const u = String(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      if (u.endsWith("/run")) {
+        runBodies.push(body);
+        return Response.json({
+          ok: true,
+          conversationId: body.conversationId || `conv-${runBodies.length}`,
+          response: "OK",
+        });
+      }
+      if (u.includes("/complete")) {
+        completeBodies.push(body);
+      }
+      return Response.json({ ok: true });
+    };
+
+    // 1) Explicit per-project localTimeoutSec overrides defaultLocalTimeoutSec & env, persists in sessionPatch, and forwards on follow-up
+    process.env.LOCAL_AGY_TIMEOUT_SEC = "2100";
+    const runnerOverride = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        projectsConfig: {
+          defaultLocalTimeoutSec: 2700,
+          projects: [
+            {
+              key: "long-ops",
+              name: "Long Local Ops",
+              execution: "local",
+              localBridgeUrl: "http://127.0.0.1:18766",
+              localCwd: tmpDir,
+              localTimeoutSec: 4800,
+              linear: { labels: ["long-ops"] },
+            },
+          ],
+        },
+      },
+      fetchImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runnerOverride._handleLinearDispatchJob(
+      "job-ov-1",
+      "sess-ov-1",
+      {
+        event: { action: "created", promptBody: "Long build" },
+        issueContext: {
+          id: "iss-ov",
+          identifier: "OPS-201",
+          title: "Long build",
+          labels: { nodes: [{ name: "long-ops" }] },
+        },
+      },
+      null
+    );
+
+    assert.equal(runBodies[0].timeoutSec, 4800);
+    assert.equal(completeBodies[0].sessionPatch.localTimeoutSec, 4800);
+
+    // Follow-up must forward persisted localTimeoutSec=4800 even though defaultLocalTimeoutSec=2700 & env=2100
+    await runnerOverride._handleLinearDispatchJob(
+      "job-ov-2",
+      "sess-ov-1",
+      {
+        event: { action: "prompted", promptBody: "Continue long build" },
+        issueContext: { id: "iss-ov", identifier: "OPS-201" },
+      },
+      completeBodies[0].sessionPatch
+    );
+
+    assert.equal(runBodies[1].conversationId, "conv-1");
+    assert.equal(runBodies[1].timeoutSec, 4800);
+    assert.equal(completeBodies[1].sessionPatch.localTimeoutSec, 4800);
+
+    // 2) defaultExecution=local with defaultLocalTimeoutSec loaded from projects.json on disk
+    const projectsFile = path.join(tmpDir, "projects.json");
+    fs.writeFileSync(
+      projectsFile,
+      JSON.stringify({
+        defaultExecution: "local",
+        defaultLocalBridgeUrl: "http://127.0.0.1:18766",
+        defaultLocalCwd: tmpDir,
+        defaultLocalTimeoutSec: 5400,
+        projects: [],
+      }),
+      "utf8"
+    );
+    const loadedProjects = loadProjectsConfig(projectsFile);
+    assert.equal(loadedProjects.defaultLocalTimeoutSec, 5400);
+
+    const runnerDefaultCfg = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        paths: { projectsFile },
+      },
+      fetchImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runnerDefaultCfg._handleLinearDispatchJob(
+      "job-def-1",
+      "sess-def-1",
+      {
+        event: { action: "created", promptBody: "Default local task" },
+        issueContext: { id: "iss-def", identifier: "OPS-202", title: "Default local task" },
+      },
+      null
+    );
+
+    assert.equal(runBodies[2].timeoutSec, 5400);
+    assert.equal(completeBodies[2].sessionPatch.localTimeoutSec, 5400);
+
+    // 3) LOCAL_AGY_TIMEOUT_SEC env fallback when neither project nor projectsConfig sets timeout
+    const runnerEnvFallback = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        projectsConfig: {
+          defaultExecution: "local",
+          defaultLocalBridgeUrl: "http://127.0.0.1:18766",
+          projects: [],
+        },
+      },
+      fetchImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    // Legacy follow-up session lacking localTimeoutSec falls back to env (2100) then default (3600)
+    await runnerEnvFallback._handleLinearDispatchJob(
+      "job-legacy-env",
+      "sess-legacy-1",
+      {
+        event: { action: "prompted", promptBody: "Resume legacy session" },
+        issueContext: { id: "iss-leg", identifier: "OPS-203" },
+      },
+      {
+        execution: "local",
+        agyConversationId: "conv-legacy",
+        localBridgeUrl: "http://127.0.0.1:18766",
+        localCwd: tmpDir,
+      }
+    );
+    assert.equal(runBodies[3].timeoutSec, 2100);
+
+    delete process.env.LOCAL_AGY_TIMEOUT_SEC;
+    await runnerEnvFallback._handleLinearDispatchJob(
+      "job-legacy-default",
+      "sess-legacy-2",
+      {
+        event: { action: "prompted", promptBody: "Resume default timeout" },
+        issueContext: { id: "iss-leg2", identifier: "OPS-204" },
+      },
+      {
+        execution: "local",
+        agyConversationId: "conv-legacy-2",
+        localBridgeUrl: "http://127.0.0.1:18766",
+        localCwd: tmpDir,
+      }
+    );
+    assert.equal(runBodies[4].timeoutSec, 3600);
+
+    // 4) Default fetch path passes (timeoutSec + 120) * 1000 = 3720000ms to _postJsonLongTimeout
+    const longTimeoutCalls = [];
+    const runnerDefaultFetch = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret" },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        router: { mode: "rules" },
+        projectsConfig: {
+          defaultExecution: "local",
+          defaultLocalBridgeUrl: "http://127.0.0.1:18766",
+          projects: [],
+        },
+      },
+      logger: { info() {}, warn() {}, error() {} },
+    });
+    runnerDefaultFetch._postJsonLongTimeout = async (urlStr, headers, bodyStr, timeoutMs) => {
+      longTimeoutCalls.push({ urlStr, body: JSON.parse(bodyStr), timeoutMs });
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, conversationId: "conv-http", response: "OK" }),
+      };
+    };
+
+    await runnerDefaultFetch._executeLocalBridge({
+      project: { localBridgeUrl: "http://127.0.0.1:18766" },
+      prompt: "Ping",
+    });
+    assert.equal(longTimeoutCalls.length, 1);
+    assert.equal(longTimeoutCalls[0].body.timeoutSec, 3600);
+    assert.equal(longTimeoutCalls[0].timeoutMs, (3600 + 120) * 1000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (prevToken === undefined) delete process.env.LOCAL_AGY_BRIDGE_TOKEN;
+    else process.env.LOCAL_AGY_BRIDGE_TOKEN = prevToken;
+    if (prevTimeout === undefined) delete process.env.LOCAL_AGY_TIMEOUT_SEC;
+    else process.env.LOCAL_AGY_TIMEOUT_SEC = prevTimeout;
   }
 });
