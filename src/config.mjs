@@ -364,6 +364,20 @@ export function loadConfig(
           ? Math.max(1_000, Number(env.HINDSIGHT_PREFETCH_MAX_CHARS) || 6_000)
           : 6_000,
     },
+    triage: {
+      enabled: env.TRIAGE_SYNC_ENABLED !== "false",
+      stateFile: String(env.TRIAGE_STATE_FILE || "").trim(),
+      stateUrl: String(
+        env.TRIAGE_STATE_URL !== undefined
+          ? env.TRIAGE_STATE_URL
+          : process.platform === "linux"
+            ? "http://127.0.0.1:8099/api/triage-state"
+            : ""
+      ).trim(),
+      pollIntervalMs: parsePollIntervalMs(env.TRIAGE_SYNC_INTERVAL_MS, 30_000, 1_000),
+      refreshIntervalMs: parsePollIntervalMs(env.TRIAGE_SYNC_REFRESH_MS, 600_000, 5_000),
+      timeoutMs: parsePollIntervalMs(env.TRIAGE_SYNC_TIMEOUT_MS, 2_000, 200),
+    },
     projectsConfig,
   };
 }

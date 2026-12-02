@@ -11,6 +11,10 @@ import {
   RemoteAgentLauncher,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
+import {
+  compactTriageStateSnapshot,
+  computeTriageStateSignature,
+} from "./pm-webhook-filter.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
@@ -183,6 +187,7 @@ export class EdgeRunner {
     routeIssueFn = routeIssue,
     watcher = null,
     fetchImpl = fetch,
+    triageFetchImpl = null,
     logger = console,
     nowFn = Date.now,
     idleAfterMs = IDLE_BACKOFF_AFTER_MS,
@@ -224,6 +229,11 @@ export class EdgeRunner {
     this.logger = logger;
     this._isDefaultFetch = fetchImpl === fetch;
     this.fetchImpl = (...args) => fetchImpl(...args);
+    this.triageFetchImpl = triageFetchImpl
+      ? (...args) => triageFetchImpl(...args)
+      : this._isDefaultFetch
+        ? (...args) => fetch(...args)
+        : null;
     this.routeIssueFn = routeIssueFn;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
     this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
@@ -248,6 +258,9 @@ export class EdgeRunner {
     this._needsHydration = true;
     this._lastJobAt = null;
     this._idleSince = this.nowFn();
+    this._lastTriageCheckAt = 0;
+    this._lastSyncedTriageSig = null;
+    this._lastSyncedTriageAt = 0;
   }
 
   _activeWatcherCount() {
@@ -348,6 +361,77 @@ export class EdgeRunner {
     }
   }
 
+  async _loadTriageStateForSync() {
+    const triageCfg = this.config?.triage || {};
+    if (triageCfg.enabled === false) {
+      return null;
+    }
+
+    const now = this.nowFn();
+    const pollIntervalMs = resolveRunnerIntervalMs(triageCfg.pollIntervalMs, 30_000, 1_000);
+    if (this._lastTriageCheckAt > 0 && now >= this._lastTriageCheckAt && now - this._lastTriageCheckAt < pollIntervalMs) {
+      return null;
+    }
+    this._lastTriageCheckAt = now;
+
+    const stateFile = String(triageCfg.stateFile || "").trim();
+    const stateUrl = String(triageCfg.stateUrl || "").trim();
+    const defaultFileCandidate =
+      !stateFile && process.platform === "linux"
+        ? "/var/lib/openbot/OpenBot/Shared/dash/triage-state.json"
+        : "";
+
+    let raw = null;
+    const fileToTry = stateFile || defaultFileCandidate;
+    if (fileToTry) {
+      try {
+        if (fs.existsSync(fileToTry)) {
+          raw = JSON.parse(fs.readFileSync(fileToTry, "utf8"));
+        }
+      } catch {
+        raw = null;
+      }
+    }
+
+    if (!raw && stateUrl && typeof this.triageFetchImpl === "function") {
+      try {
+        const timeoutMs = resolveRunnerIntervalMs(triageCfg.timeoutMs, 2_000, 200);
+        const signal =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(timeoutMs)
+            : undefined;
+        const res = await this.triageFetchImpl(stateUrl, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          ...(signal ? { signal } : {}),
+        });
+        if (res && res.ok) {
+          raw = await res.json();
+        }
+      } catch {
+        raw = null;
+      }
+    }
+
+    const compacted = compactTriageStateSnapshot(raw);
+    if (!compacted) {
+      return null;
+    }
+
+    const sig = computeTriageStateSignature(compacted);
+    const refreshIntervalMs = resolveRunnerIntervalMs(triageCfg.refreshIntervalMs, 600_000, 5_000);
+    const needsSync =
+      sig !== this._lastSyncedTriageSig ||
+      this._lastSyncedTriageAt === 0 ||
+      now < this._lastSyncedTriageAt ||
+      now - this._lastSyncedTriageAt >= refreshIntervalMs;
+
+    if (!needsSync) {
+      return null;
+    }
+    return { snapshot: compacted, sig };
+  }
+
   async pollOnce({ waitForJobs = true } = {}) {
     if (!this.edgeBaseUrl || !this.runnerSecret) {
       throw new Error("EDGE_BASE_URL (or PUBLIC_BASE_URL) and RUNNER_SHARED_SECRET are required");
@@ -360,6 +444,7 @@ export class EdgeRunner {
     const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
     const activeJobIds = Array.from(this.activeJobs.keys());
     const requestHydration = Boolean(this._needsHydration && this.config.watcher?.enabled !== false);
+    const pendingTriageSync = await this._loadTriageStateForSync();
 
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
@@ -371,6 +456,7 @@ export class EdgeRunner {
         activeWatchers: this.watcher.activeCount(),
         projectsCount: projectsConfig.projects.length,
         activeSessionIds,
+        ...(pendingTriageSync ? { triageState: pendingTriageSync.snapshot } : {}),
         ...(requestHydration
           ? {
               hydrateActiveSessions: true,
@@ -384,6 +470,18 @@ export class EdgeRunner {
     if (!res.ok) {
       const txt = await res.text().catch(() => "");
       throw new Error(`Runner poll failed (${res.status}): ${txt}`);
+    }
+
+    if (pendingTriageSync) {
+      const changed = pendingTriageSync.sig !== this._lastSyncedTriageSig;
+      this._lastSyncedTriageSig = pendingTriageSync.sig;
+      this._lastSyncedTriageAt = this.nowFn();
+      if (changed) {
+        const entryCount = Object.keys(pendingTriageSync.snapshot.entries || {}).length;
+        this.logger.log?.(
+          `[runner] Synced VibLab Dash triage state to Edge (rev=${pendingTriageSync.snapshot.revision}, entries=${entryCount})`
+        );
+      }
     }
 
     const data = await res.json();

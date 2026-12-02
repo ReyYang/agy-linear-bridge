@@ -61,6 +61,22 @@ export default defineConfig({
       ...(process.env.PM_WEBHOOK_ROUTES
         ? { PM_WEBHOOK_ROUTES: bindings.secret() }
         : {}),
+      ...(process.env.PM_WEBHOOK_FILTER_ENABLED !== undefined &&
+      process.env.PM_WEBHOOK_FILTER_ENABLED !== ""
+        ? { PM_WEBHOOK_FILTER_ENABLED: bindings.text(process.env.PM_WEBHOOK_FILTER_ENABLED) }
+        : {}),
+      ...(process.env.PM_WEBHOOK_FORWARD_PR_MERGED !== undefined &&
+      process.env.PM_WEBHOOK_FORWARD_PR_MERGED !== ""
+        ? { PM_WEBHOOK_FORWARD_PR_MERGED: bindings.text(process.env.PM_WEBHOOK_FORWARD_PR_MERGED) }
+        : {}),
+      ...(process.env.PM_WEBHOOK_REQUIRE_CI_GREEN !== undefined &&
+      process.env.PM_WEBHOOK_REQUIRE_CI_GREEN !== ""
+        ? { PM_WEBHOOK_REQUIRE_CI_GREEN: bindings.text(process.env.PM_WEBHOOK_REQUIRE_CI_GREEN) }
+        : {}),
+      ...(process.env.PM_WEBHOOK_COOLDOWN_MS !== undefined &&
+      process.env.PM_WEBHOOK_COOLDOWN_MS !== ""
+        ? { PM_WEBHOOK_COOLDOWN_MS: bindings.text(process.env.PM_WEBHOOK_COOLDOWN_MS) }
+        : {}),
     },
   },
 });

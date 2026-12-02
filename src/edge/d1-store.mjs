@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { compactTriageStateSnapshot, computeTriageStateSignature } from "../pm-webhook-filter.mjs";
 
 export const EDGE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS kv_state (
@@ -843,5 +844,56 @@ export class D1BridgeStore {
       activeWatchers: Number(parsed?.activeWatchers || 0),
       projectsCount: Number(parsed?.projectsCount || 0),
     };
+  }
+
+  async saveTriageState(rawTriageState, { minRefreshIntervalMs = 600_000 } = {}) {
+    const compacted = compactTriageStateSnapshot(rawTriageState);
+    if (!compacted) {
+      return null;
+    }
+    await ensureEdgeSchema(this.db);
+    const now = this.nowFn();
+    const nextSig = computeTriageStateSignature(compacted);
+    const existing = await this.db
+      .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = 'viblab_triage_state'")
+      .first();
+    if (existing) {
+      const prev = parseJsonSafe(existing.value_json, null);
+      const prevMs = Number(existing.updated_at || 0);
+      const prevSig = prev ? computeTriageStateSignature(prev) : "";
+      if (
+        prev &&
+        prevSig === nextSig &&
+        minRefreshIntervalMs > 0 &&
+        now >= prevMs &&
+        now - prevMs < minRefreshIntervalMs
+      ) {
+        return prev;
+      }
+    }
+
+    const value = {
+      ...compacted,
+      syncedAt: new Date(now).toISOString(),
+    };
+    await this.db
+      .prepare(
+        `INSERT INTO kv_state (key, value_json, updated_at)
+         VALUES ('viblab_triage_state', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`
+      )
+      .bind(JSON.stringify(value), now)
+      .run();
+    return value;
+  }
+
+  async getTriageState() {
+    await ensureEdgeSchema(this.db);
+    const row = await this.db
+      .prepare("SELECT value_json FROM kv_state WHERE key = 'viblab_triage_state'")
+      .first();
+    return row ? parseJsonSafe(row.value_json, null) : null;
   }
 }

@@ -18,6 +18,10 @@ import {
   verifyLinearWebhook,
   verifySessionCallbackToken,
 } from "../webhook.mjs";
+import {
+  DEFAULT_PM_WEBHOOK_COOLDOWN_MS,
+  evaluatePmWebhookFilter,
+} from "../pm-webhook-filter.mjs";
 import { D1BridgeStore, D1OAuthStateStore, D1TokenStore } from "./d1-store.mjs";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -138,6 +142,14 @@ function resolveEnvConfig(env) {
       url: String(env.PM_WEBHOOK_URL || "").trim(),
       secret: String(env.PM_WEBHOOK_SECRET || "").trim(),
       routes: parsePmWebhookRoutes(env.PM_WEBHOOK_ROUTES),
+      filterEnabled: String(env.PM_WEBHOOK_FILTER_ENABLED || "true").toLowerCase() !== "false",
+      forwardPrMerged: String(env.PM_WEBHOOK_FORWARD_PR_MERGED || "false").toLowerCase() === "true",
+      requireCiGreenForPrOpened:
+        String(env.PM_WEBHOOK_REQUIRE_CI_GREEN || "true").toLowerCase() !== "false",
+      cooldownMs:
+        env.PM_WEBHOOK_COOLDOWN_MS !== undefined && env.PM_WEBHOOK_COOLDOWN_MS !== ""
+          ? Math.max(0, Number(env.PM_WEBHOOK_COOLDOWN_MS) || 0)
+          : DEFAULT_PM_WEBHOOK_COOLDOWN_MS,
     },
   };
 }
@@ -164,6 +176,14 @@ function parsePmWebhookRoutes(raw) {
         )
           .map((s) => String(s || "").trim().toLowerCase())
           .filter(Boolean),
+        projectNames: (Array.isArray(r.projectNames)
+          ? r.projectNames
+          : r.projectName
+            ? [r.projectName]
+            : []
+        )
+          .map((s) => String(s || "").trim().toLowerCase())
+          .filter(Boolean),
         url: String(r.url).trim(),
         secret: String(r.secret).trim(),
       }));
@@ -176,11 +196,15 @@ export function resolvePmWebhookTarget(pmWebhook, event = {}) {
   const routes = Array.isArray(pmWebhook?.routes) ? pmWebhook.routes : [];
   const repo = String(event?.githubRepo || event?.repo || "").trim().toLowerCase();
   const projectKey = String(event?.projectKey || "").trim().toLowerCase();
+  const projectName = String(event?.projectName || "").trim().toLowerCase();
 
   for (const route of routes) {
     const repoHit = Boolean(repo && route.repos.includes(repo));
     const keyHit = Boolean(projectKey && route.projectKeys.includes(projectKey));
-    if (repoHit || keyHit) {
+    const nameHit = Boolean(
+      projectName && Array.isArray(route.projectNames) && route.projectNames.includes(projectName)
+    );
+    if (repoHit || keyHit || nameHit) {
       return { url: route.url, secret: route.secret, routeName: route.name || "route" };
     }
   }
@@ -246,12 +270,14 @@ export function createEdgeWorkerHandler({
       const linearClient = new LinearClient({ tokenManager, fetchImpl });
 
       if (request.method === "GET" && url.pathname === "/health") {
-        const [hasToken, sessionsCount, pendingJobsCount, runnerStatus] = await Promise.all([
-          tokenManager.hasToken(),
-          store.countSessions(),
-          store.countPendingJobs(),
-          store.getRunnerStatus(),
-        ]);
+        const [hasToken, sessionsCount, pendingJobsCount, runnerStatus, triageState] =
+          await Promise.all([
+            tokenManager.hasToken(),
+            store.countSessions(),
+            store.countPendingJobs(),
+            store.getRunnerStatus(),
+            store.getTriageState(),
+          ]);
 
         return Response.json({
           ok: true,
@@ -264,6 +290,12 @@ export function createEdgeWorkerHandler({
             (cfg.pmWebhook.url && cfg.pmWebhook.secret) || cfg.pmWebhook.routes.length > 0
           ),
           pmWebhookRoutesCount: cfg.pmWebhook.routes.length,
+          pmWebhookFilterEnabled: Boolean(cfg.pmWebhook.filterEnabled),
+          triageStateSyncedAt: triageState?.syncedAt || null,
+          triageEntriesCount:
+            triageState?.entries && typeof triageState.entries === "object"
+              ? Object.keys(triageState.entries).length
+              : 0,
           hasToken: Boolean(hasToken),
           sessionsCount,
           pendingJobsCount,
@@ -475,6 +507,7 @@ export function createEdgeWorkerHandler({
             publicBaseUrl,
             callbackSecret: cfg.linear.webhookSecret || cfg.linear.clientSecret,
             fetchImpl,
+            nowFn,
             pmWebhookOptions,
           });
           const maybeAwait = scheduleBackground(ctx, bg);
@@ -498,6 +531,7 @@ export function createEdgeWorkerHandler({
             store,
             linearClient,
             fetchImpl,
+            nowFn,
             ctx,
             pmWebhookOptions,
           });
@@ -524,6 +558,7 @@ export function createEdgeWorkerHandler({
             tokenStore,
             linearClient,
             fetchImpl,
+            nowFn,
             ctx,
             pmWebhookOptions,
           });
@@ -656,6 +691,7 @@ async function processGitHubWebhookOnEdge({
   publicBaseUrl,
   callbackSecret,
   fetchImpl = fetch,
+  nowFn = Date.now,
   pmWebhookOptions = {},
 }) {
   const session = await store.findByPullRequest({
@@ -681,35 +717,106 @@ async function processGitHubWebhookOnEdge({
 
   if (ghEvent.kind === "pr_sync") {
     const isNewPr = session.prUrl !== ghEvent.prUrl;
+    const nextHeadSha = ghEvent.headSha || session.prHeadSha || null;
+    const shaChanged = Boolean(
+      ghEvent.headSha && session.prHeadSha && ghEvent.headSha !== session.prHeadSha
+    );
+    const ciAlreadyGreen = Boolean(
+      nextHeadSha && session.prCiGreenSha === nextHeadSha && !shaChanged
+    );
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
-    await store.upsertSession(agentSessionId, {
+    const updatedSession = await store.upsertSession(agentSessionId, {
       prUrl: ghEvent.prUrl,
       prRepo: ghEvent.repo,
       prNumber: ghEvent.prNumber,
       prBranch: ghEvent.branch || session.prBranch || null,
+      prHeadSha: nextHeadSha,
+      prIsDraft: Boolean(ghEvent.isDraft),
+      prMerged: false,
+      ...(shaChanged ? { prCiState: "pending" } : {}),
       externalUrls,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
-    if (isNewPr) {
+    if (isNewPr || (ghEvent.action === "ready_for_review" && !ghEvent.isDraft)) {
       await notifyPmWebhook({
         cfg,
         fetchImpl,
+        store,
+        session: updatedSession,
+        nowFn,
         ...pmWebhookOptions,
         event: {
           kind: "pr_opened",
           agentSessionId,
           issueIdentifier: session.issueIdentifier || "",
           projectKey: session.projectKey || null,
+          projectName: session.projectName || null,
           githubRepo: ghEvent.repo || session.githubRepo || null,
           repo: ghEvent.repo,
           prNumber: ghEvent.prNumber,
           prUrl: ghEvent.prUrl,
           branch: ghEvent.branch || null,
+          headSha: nextHeadSha,
+          isDraft: Boolean(ghEvent.isDraft),
+          ciState: ciAlreadyGreen ? "ok" : "pending",
+          ciGreen: ciAlreadyGreen,
         },
       });
     }
+    return;
+  }
+
+  if (ghEvent.kind === "ci_success") {
+    const headSha = ghEvent.headSha || session.prHeadSha || null;
+    const updatedSession = await store.upsertSession(agentSessionId, {
+      prCiState: "ok",
+      prCiGreenSha: headSha,
+      ...(headSha && !session.prHeadSha ? { prHeadSha: headSha } : {}),
+    });
+    if (!updatedSession.prUrl || updatedSession.prMerged) {
+      return;
+    }
+    if (updatedSession.status === "active") {
+      logInfo("pm_webhook_skipped", {
+        reason: "session_still_active",
+        detail: "ci_success_deferred_to_agent_response",
+        kind: "pr_ready",
+        agentSessionId,
+        issueIdentifier: updatedSession.issueIdentifier || null,
+        projectKey: updatedSession.projectKey || null,
+        githubRepo: ghEvent.repo || updatedSession.githubRepo || null,
+        prNumber: updatedSession.prNumber || ghEvent.prNumbers?.[0] || null,
+      });
+      return;
+    }
+    await notifyPmWebhook({
+      cfg,
+      fetchImpl,
+      store,
+      session: updatedSession,
+      nowFn,
+      ...pmWebhookOptions,
+      event: {
+        kind: "pr_ready",
+        agentSessionId,
+        issueIdentifier: updatedSession.issueIdentifier || "",
+        projectKey: updatedSession.projectKey || null,
+        projectName: updatedSession.projectName || null,
+        githubRepo: ghEvent.repo || updatedSession.githubRepo || updatedSession.prRepo || null,
+        repo: ghEvent.repo,
+        prNumber: updatedSession.prNumber || ghEvent.prNumbers?.[0] || null,
+        prUrl: updatedSession.prUrl,
+        branch: ghEvent.branch || updatedSession.prBranch || null,
+        headSha,
+        isDraft: Boolean(updatedSession.prIsDraft),
+        ciState: "ok",
+        ciGreen: true,
+        checkName: ghEvent.name,
+        detailsUrl: ghEvent.detailsUrl || null,
+      },
+    });
     return;
   }
 
@@ -717,22 +824,28 @@ async function processGitHubWebhookOnEdge({
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
-    await store.upsertSession(agentSessionId, {
+    const updatedSession = await store.upsertSession(agentSessionId, {
       prUrl: ghEvent.prUrl,
       prRepo: ghEvent.repo,
       prNumber: ghEvent.prNumber,
       prBranch: ghEvent.branch || session.prBranch || null,
+      prIsDraft: false,
+      prMerged: true,
       externalUrls,
     });
     await notifyPmWebhook({
       cfg,
       fetchImpl,
+      store,
+      session: updatedSession,
+      nowFn,
       ...pmWebhookOptions,
       event: {
         kind: "pr_merged",
         agentSessionId,
         issueIdentifier: session.issueIdentifier || "",
         projectKey: session.projectKey || null,
+        projectName: session.projectName || null,
         githubRepo: ghEvent.repo || session.githubRepo || null,
         repo: ghEvent.repo,
         prNumber: ghEvent.prNumber,
@@ -776,21 +889,29 @@ async function processGitHubWebhookOnEdge({
             .join("\n"),
         },
       });
-      await store.upsertSession(agentSessionId, {
+      const updatedSession = await store.upsertSession(agentSessionId, {
         status: "awaiting_clarification",
+        prCiState: "fail",
         lastCiFixSha: ghEvent.headSha || session.lastCiFixSha || null,
       });
       await notifyPmWebhook({
         cfg,
         fetchImpl,
+        store,
+        session: updatedSession,
+        nowFn,
         ...pmWebhookOptions,
         event: {
           kind: "ci_failure_escalated",
           agentSessionId,
           issueIdentifier: session.issueIdentifier || "",
           projectKey: session.projectKey || null,
+          projectName: session.projectName || null,
           githubRepo: ghEvent.repo || session.githubRepo || session.prRepo || null,
+          prNumber: session.prNumber || ghEvent.prNumbers?.[0] || null,
           prUrl: session.prUrl || null,
+          headSha: ghEvent.headSha || session.prHeadSha || null,
+          ciState: "fail",
           checkName: ghEvent.name,
           detailsUrl: ghEvent.detailsUrl || null,
           attempts: prevAttempts,
@@ -803,6 +924,7 @@ async function processGitHubWebhookOnEdge({
     const attempts = prevAttempts + 1;
     await store.upsertSession(agentSessionId, {
       ciFixAttempts: attempts,
+      prCiState: "fail",
       lastCiFixSha: ghEvent.headSha || null,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       status: "queued_followup",
@@ -887,6 +1009,7 @@ async function handleCloudSessionCallback({
   store,
   linearClient,
   fetchImpl = fetch,
+  nowFn = Date.now,
   ctx = null,
   pmWebhookOptions = {},
 }) {
@@ -1025,7 +1148,7 @@ async function handleCloudSessionCallback({
     thought: "active",
     action: "active",
   };
-  await store.upsertSession(agentSessionId, {
+  const updatedSession = await store.upsertSession(agentSessionId, {
     ...sessionPatch,
     status: statusMap[type],
     lastActivityType: type,
@@ -1037,15 +1160,23 @@ async function handleCloudSessionCallback({
       notifyPmWebhook({
         cfg,
         fetchImpl,
+        store,
+        session: updatedSession,
+        nowFn,
         ...pmWebhookOptions,
         event: {
           kind: `agent_${type}`,
           agentSessionId,
-          issueIdentifier: existingSession?.issueIdentifier || "",
-          projectKey: existingSession?.projectKey || null,
+          issueIdentifier: updatedSession?.issueIdentifier || "",
+          projectKey: updatedSession?.projectKey || null,
+          projectName: updatedSession?.projectName || null,
           githubRepo:
-            sessionPatch.prRepo || existingSession?.githubRepo || existingSession?.prRepo || null,
-          prUrl: sessionPatch.prUrl || existingSession?.prUrl || null,
+            sessionPatch.prRepo || updatedSession?.githubRepo || updatedSession?.prRepo || null,
+          prNumber: sessionPatch.prNumber ?? updatedSession?.prNumber ?? null,
+          prUrl: sessionPatch.prUrl || updatedSession?.prUrl || null,
+          headSha: updatedSession?.prHeadSha || null,
+          isDraft: Boolean(updatedSession?.prIsDraft),
+          ciState: updatedSession?.prCiState || null,
           summary: String(content.body || "").slice(0, 600),
         },
       })
@@ -1068,6 +1199,7 @@ async function handleRunnerApi({
   tokenStore,
   linearClient,
   fetchImpl = fetch,
+  nowFn = Date.now,
   ctx = null,
   pmWebhookOptions = {},
 }) {
@@ -1088,6 +1220,10 @@ async function handleRunnerApi({
       activeWatchers: Number(body.activeWatchers || 0),
       projectsCount: Number(body.projectsCount || 0),
     });
+
+    if (body.triageState && typeof body.triageState === "object") {
+      await store.saveTriageState(body.triageState);
+    }
 
     if (Array.isArray(body.activeJobIds) && body.activeJobIds.length > 0) {
       await store.extendJobLeases({
@@ -1200,6 +1336,7 @@ async function handleRunnerApi({
             ? current.externalUrls
             : [];
 
+        let latestSession = current;
         if (body.sessionPatch && typeof body.sessionPatch === "object") {
           const patchToApply = sessionAlreadyTerminal
             ? Object.fromEntries(
@@ -1212,7 +1349,7 @@ async function handleRunnerApi({
             patchToApply.externalUrls = mergeExternalUrls(existingUrls, patchToApply.externalUrls);
           }
           if (Object.keys(patchToApply).length > 0) {
-            await store.upsertSession(agentSessionId, patchToApply);
+            latestSession = await store.upsertSession(agentSessionId, patchToApply);
           }
         }
         if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
@@ -1255,20 +1392,28 @@ async function handleRunnerApi({
               notifyPmWebhook({
                 cfg,
                 fetchImpl,
+                store,
+                session: latestSession,
+                nowFn,
                 ...pmWebhookOptions,
                 event: {
                   kind: `agent_${actType}`,
                   agentSessionId,
                   issueIdentifier:
-                    body.sessionPatch?.issueIdentifier || current?.issueIdentifier || "",
-                  projectKey: body.sessionPatch?.projectKey || current?.projectKey || null,
+                    body.sessionPatch?.issueIdentifier || latestSession?.issueIdentifier || "",
+                  projectKey: body.sessionPatch?.projectKey || latestSession?.projectKey || null,
+                  projectName: body.sessionPatch?.projectName || latestSession?.projectName || null,
                   githubRepo:
                     body.sessionPatch?.githubRepo ||
                     body.sessionPatch?.prRepo ||
-                    current?.githubRepo ||
-                    current?.prRepo ||
+                    latestSession?.githubRepo ||
+                    latestSession?.prRepo ||
                     null,
-                  prUrl: body.sessionPatch?.prUrl || current?.prUrl || null,
+                  prNumber: body.sessionPatch?.prNumber ?? latestSession?.prNumber ?? null,
+                  prUrl: body.sessionPatch?.prUrl || latestSession?.prUrl || null,
+                  headSha: latestSession?.prHeadSha || null,
+                  isDraft: Boolean(latestSession?.prIsDraft),
+                  ciState: latestSession?.prCiState || null,
                   summary: String(body.linearActivity?.content?.body || "").slice(0, 600),
                 },
               })
@@ -1292,8 +1437,9 @@ async function handleRunnerApi({
       );
     }
 
+    let latestSession = current;
     if (body.sessionPatch && typeof body.sessionPatch === "object") {
-      await store.upsertSession(agentSessionId, body.sessionPatch);
+      latestSession = await store.upsertSession(agentSessionId, body.sessionPatch);
     }
     if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
       await safeUpdateSession(linearClient, {
@@ -1316,20 +1462,28 @@ async function handleRunnerApi({
           notifyPmWebhook({
             cfg,
             fetchImpl,
+            store,
+            session: latestSession,
+            nowFn,
             ...pmWebhookOptions,
             event: {
               kind: `agent_${actType}`,
               agentSessionId,
               issueIdentifier:
-                body.sessionPatch?.issueIdentifier || current?.issueIdentifier || "",
-              projectKey: body.sessionPatch?.projectKey || current?.projectKey || null,
+                body.sessionPatch?.issueIdentifier || latestSession?.issueIdentifier || "",
+              projectKey: body.sessionPatch?.projectKey || latestSession?.projectKey || null,
+              projectName: body.sessionPatch?.projectName || latestSession?.projectName || null,
               githubRepo:
                 body.sessionPatch?.githubRepo ||
                 body.sessionPatch?.prRepo ||
-                current?.githubRepo ||
-                current?.prRepo ||
+                latestSession?.githubRepo ||
+                latestSession?.prRepo ||
                 null,
-              prUrl: body.sessionPatch?.prUrl || current?.prUrl || null,
+              prNumber: body.sessionPatch?.prNumber ?? latestSession?.prNumber ?? null,
+              prUrl: body.sessionPatch?.prUrl || latestSession?.prUrl || null,
+              headSha: latestSession?.prHeadSha || null,
+              isDraft: Boolean(latestSession?.prIsDraft),
+              ciState: latestSession?.prCiState || null,
               summary: String(body.activity?.content?.body || "").slice(0, 600),
             },
           })
@@ -1394,6 +1548,10 @@ export async function notifyPmWebhook({
   cfg,
   fetchImpl = fetch,
   event,
+  store = null,
+  session = null,
+  triageState = null,
+  nowFn = Date.now,
   timeoutMs = 8000,
   maxRetries = 1,
   retryDelayMs = 500,
@@ -1402,15 +1560,58 @@ export async function notifyPmWebhook({
   if (!target) return false;
   const { url, secret, routeName } = target;
 
+  let filterDecision = null;
+  if (cfg?.pmWebhook?.filterEnabled !== false) {
+    const effectiveTriageState =
+      triageState !== null && triageState !== undefined
+        ? triageState
+        : typeof store?.getTriageState === "function"
+          ? await store.getTriageState().catch(() => null)
+          : null;
+    const effectiveSession =
+      session ||
+      (typeof store?.getSession === "function" && event?.agentSessionId
+        ? await store.getSession(event.agentSessionId).catch(() => null)
+        : null);
+
+    filterDecision = evaluatePmWebhookFilter({
+      event,
+      session: effectiveSession,
+      triageState: effectiveTriageState,
+      options: cfg?.pmWebhook || {},
+      nowMs: nowFn(),
+    });
+
+    if (!filterDecision.forward) {
+      logInfo("pm_webhook_skipped", {
+        reason: filterDecision.reason,
+        detail: filterDecision.detail || null,
+        matchedTriageKey: filterDecision.matchedTriageKey || null,
+        kind: event?.kind || null,
+        routeName,
+        agentSessionId: event?.agentSessionId || null,
+        issueIdentifier: event?.issueIdentifier || null,
+        projectKey: event?.projectKey || null,
+        githubRepo: event?.githubRepo || event?.repo || null,
+        prNumber: event?.prNumber ?? null,
+      });
+      return false;
+    }
+  }
+
+  const nowMs = nowFn();
   const body = JSON.stringify({
     type: `agy.${event?.kind || "milestone"}`,
     data: {
       source: "agy-linear-bridge",
-      timestamp: new Date().toISOString(),
+      timestamp: new Date(nowMs).toISOString(),
       ...event,
+      ...(filterDecision?.escalated
+        ? { triageEscalated: true, triageReason: filterDecision.reason }
+        : {}),
     },
   });
-  const ts = String(Math.floor(Date.now() / 1000));
+  const ts = String(Math.floor(nowMs / 1000));
   const deliveryId = crypto.randomBytes(16).toString("hex");
   const sig = crypto
     .createHmac("sha256", secret)
@@ -1424,7 +1625,9 @@ export async function notifyPmWebhook({
     issueIdentifier: event?.issueIdentifier || null,
     projectKey: event?.projectKey || null,
     githubRepo: event?.githubRepo || event?.repo || null,
+    prNumber: event?.prNumber ?? null,
     deliveryId,
+    ...(filterDecision?.escalated ? { triageEscalated: true } : {}),
   };
 
   const totalAttempts = Math.max(1, Number(maxRetries || 0) + 1);
@@ -1446,6 +1649,18 @@ export async function notifyPmWebhook({
         ...(signal ? { signal } : {}),
       });
       if (res.ok) {
+        if (
+          typeof store?.upsertSession === "function" &&
+          event?.agentSessionId &&
+          filterDecision?.dedupeState
+        ) {
+          await store
+            .upsertSession(event.agentSessionId, {
+              lastPmNotification: filterDecision.dedupeState,
+            })
+            .catch(() => {});
+        }
+        logInfo("pm_webhook_sent", logMeta);
         return true;
       }
       const bodySnippet =

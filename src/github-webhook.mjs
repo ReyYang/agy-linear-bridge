@@ -195,7 +195,12 @@ export function parseGitHubEvent({
   if (event === "pull_request") {
     const pr = payload.pull_request;
     const isMerged = action === "closed" && pr?.merged === true;
-    if (!["opened", "reopened", "synchronize"].includes(action) && !isMerged) {
+    if (
+      !["opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft"].includes(
+        action
+      ) &&
+      !isMerged
+    ) {
       return null;
     }
     const prNumber = Number(pr?.number);
@@ -205,6 +210,7 @@ export function parseGitHubEvent({
     const branch = String(pr.head?.ref || "").trim();
     const title = String(pr.title || "").trim();
     const prUrl = String(pr.html_url || `https://github.com/${repo}/pull/${prNumber}`).trim();
+    const isDraft = Boolean(pr.draft);
     const issueIdentifiers = Array.from(
       new Set([
         ...extractIssueIdentifiers(`${title}\n${pr.body || ""}`),
@@ -220,6 +226,7 @@ export function parseGitHubEvent({
         prUrl,
         branch,
         title,
+        isDraft: false,
         headSha: String(pr.head?.sha || "").trim(),
         mergeCommitSha: String(pr.merge_commit_sha || "").trim() || null,
         mergedBy: String(pr.merged_by?.login || payload.sender?.login || "").trim() || null,
@@ -228,12 +235,14 @@ export function parseGitHubEvent({
     }
     return {
       kind: "pr_sync",
+      action,
       deliveryId: String(deliveryId || ""),
       repo,
       prNumber,
       prUrl,
       branch,
       title,
+      isDraft,
       headSha: String(pr.head?.sha || "").trim(),
       issueIdentifiers,
     };
@@ -279,7 +288,7 @@ export function parseGitHubEvent({
   if (event === "workflow_run") {
     const wr = payload.workflow_run;
     const conclusion = String(wr?.conclusion || "").trim().toLowerCase();
-    if (action !== "completed" || !repo || !wr || !["failure", "timed_out"].includes(conclusion)) {
+    if (action !== "completed" || !repo || !wr) {
       return null;
     }
     const prNumbers = (Array.isArray(wr.pull_requests) ? wr.pull_requests : [])
@@ -291,19 +300,38 @@ export function parseGitHubEvent({
       .map((s) => s.trim())
       .join("\n")
       .slice(0, 2000);
-    return {
-      kind: "ci_failure",
-      source: "workflow_run",
-      deliveryId: String(deliveryId || ""),
-      repo,
-      name: String(wr.name || payload.workflow?.name || "GitHub Workflow").trim(),
-      conclusion,
-      detailsUrl: String(wr.html_url || "").trim(),
-      headSha: String(wr.head_sha || "").trim(),
-      branch,
-      prNumbers,
-      summary,
-    };
+    if (["failure", "timed_out"].includes(conclusion)) {
+      return {
+        kind: "ci_failure",
+        source: "workflow_run",
+        deliveryId: String(deliveryId || ""),
+        repo,
+        name: String(wr.name || payload.workflow?.name || "GitHub Workflow").trim(),
+        conclusion,
+        detailsUrl: String(wr.html_url || "").trim(),
+        headSha: String(wr.head_sha || "").trim(),
+        branch,
+        prNumbers,
+        summary,
+      };
+    }
+    const wrEvent = String(wr.event || "").trim().toLowerCase();
+    if (conclusion === "success" && (wrEvent === "pull_request" || prNumbers.length > 0)) {
+      return {
+        kind: "ci_success",
+        source: "workflow_run",
+        deliveryId: String(deliveryId || ""),
+        repo,
+        name: String(wr.name || payload.workflow?.name || "GitHub Workflow").trim(),
+        conclusion,
+        detailsUrl: String(wr.html_url || "").trim(),
+        headSha: String(wr.head_sha || "").trim(),
+        branch,
+        prNumbers,
+        summary,
+      };
+    }
+    return null;
   }
 
   if (event === "pull_request_review") {

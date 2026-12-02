@@ -484,7 +484,13 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
 
 test("notifyPmWebhook signs HMAC-SHA256, emits type/data schema, retries 5xx/network once, skips 4xx retry, and isolates errors", async () => {
   const secret = "pm-webhook-test-secret";
-  const cfg = { pmWebhook: { url: "https://signal.example.com/hook", secret } };
+  const cfg = {
+    pmWebhook: {
+      url: "https://signal.example.com/hook",
+      secret,
+      forwardPrMerged: true,
+    },
+  };
 
   // 1) 502 then 200 -> retries once with identical deliveryId and valid HMAC signature
   const attempts = [];
@@ -708,6 +714,7 @@ test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non
   // HTTP response returned BEFORE slow PM webhook resolved!
   assert.equal(completeRes.status, 200);
   assert.equal(pmDeliveries.length, 0);
+  await new Promise((r) => setImmediate(r));
   assert.ok(typeof releaseSlowPm === "function", "expected slow PM webhook to be in-flight");
   releaseSlowPm();
   await flushBg();
@@ -719,21 +726,22 @@ test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non
   assert.equal(pmDeliveries[0].body.data.projectKey, "game-proj");
   assert.equal(pmDeliveries[0].body.data.githubRepo, "acme/game-repo");
 
-  // 3) GitHub PR opened + PR merged -> both delivered via injected fetchImpl
-  const postGh = async (deliveryId, payload) => {
+  // 3) GitHub PR opened (CI pending -> filtered!), CI workflow_run success -> emits pr_ready,
+  //    PR merged -> filtered by default (zero-LLM noise reduction)
+  const postGh = async (deliveryId, payload, eventName = "pull_request", envOverride = pmEnv) => {
     const raw = Buffer.from(JSON.stringify(payload), "utf8");
     const res = await handler(
       new Request("https://bridge.example.com/webhooks/github", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-GitHub-Event": "pull_request",
+          "X-GitHub-Event": eventName,
           "X-GitHub-Delivery": deliveryId,
           "X-Hub-Signature-256": signGitHub("gh-wh-sec", raw),
         },
         body: raw,
       }),
-      pmEnv,
+      envOverride,
       makeCtx()
     );
     await flushBg();
@@ -745,18 +753,46 @@ test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non
     repository: { full_name: "acme/game-repo" },
     pull_request: {
       number: 42,
+      draft: false,
       html_url: "https://github.com/acme/game-repo/pull/42",
       title: "feat(ENG-777): add boss fight",
       head: { ref: "antigravity/eng-777", sha: "sha-open" },
     },
   });
   assert.equal(openRes.status, 200);
+  // Raw pr_opened without CI green is skipped before waking OpenBot
+  assert.equal(pmDeliveries.length, 1);
+
+  // When workflow_run completes green for the PR (and cooldown passed), emits pr_ready!
+  const ciGreenEnv = { ...pmEnv, PM_WEBHOOK_COOLDOWN_MS: "0" };
+  const ciRes = await postGh(
+    "gh-pm-ci-green",
+    {
+      action: "completed",
+      repository: { full_name: "acme/game-repo" },
+      workflow_run: {
+        name: "Verify",
+        event: "pull_request",
+        conclusion: "success",
+        head_branch: "antigravity/eng-777",
+        head_sha: "sha-open",
+        html_url: "https://github.com/acme/game-repo/actions/runs/101",
+        pull_requests: [{ number: 42 }],
+      },
+    },
+    "workflow_run",
+    ciGreenEnv
+  );
+  assert.equal(ciRes.status, 200);
+  assert.equal((await ciRes.json()).kind, "ci_success");
   assert.equal(pmDeliveries.length, 2);
-  assert.equal(pmDeliveries[1].body.type, "agy.pr_opened");
+  assert.equal(pmDeliveries[1].body.type, "agy.pr_ready");
+  assert.equal(pmDeliveries[1].body.data.ciState, "ok");
   assert.equal(pmDeliveries[1].body.data.projectKey, "game-proj");
   assert.equal(pmDeliveries[1].body.data.githubRepo, "acme/game-repo");
 
-  const mergeRes = await postGh("gh-pm-merge", {
+  // Default pr_merged is dropped by zero-LLM filter
+  const mergeResFiltered = await postGh("gh-pm-merge-filtered", {
     action: "closed",
     repository: { full_name: "acme/game-repo" },
     pull_request: {
@@ -769,8 +805,31 @@ test("Edge Worker exposes /health pmWebhookConfigured, dispatches PM webhook non
       head: { ref: "antigravity/eng-777", sha: "sha-open" },
     },
   });
+  assert.equal(mergeResFiltered.status, 200);
+  assert.equal((await mergeResFiltered.json()).kind, "pr_merged");
+  assert.equal(pmDeliveries.length, 2);
+
+  // Explicit opt-in PM_WEBHOOK_FORWARD_PR_MERGED=true still forwards pr_merged cleanly
+  const mergeOptInEnv = { ...pmEnv, PM_WEBHOOK_FORWARD_PR_MERGED: "true" };
+  const mergeRes = await postGh(
+    "gh-pm-merge",
+    {
+      action: "closed",
+      repository: { full_name: "acme/game-repo" },
+      pull_request: {
+        number: 42,
+        merged: true,
+        merge_commit_sha: "merge-sha-42",
+        merged_by: { login: "alice" },
+        html_url: "https://github.com/acme/game-repo/pull/42",
+        title: "feat(ENG-777): add boss fight",
+        head: { ref: "antigravity/eng-777", sha: "sha-open" },
+      },
+    },
+    "pull_request",
+    mergeOptInEnv
+  );
   assert.equal(mergeRes.status, 200);
-  assert.equal((await mergeRes.json()).kind, "pr_merged");
   assert.equal(pmDeliveries.length, 3);
   assert.equal(pmDeliveries[2].body.type, "agy.pr_merged");
   assert.equal(pmDeliveries[2].body.data.agentSessionId, "ase-pm-edge");
@@ -812,7 +871,12 @@ test("notifyPmWebhook routes matching repo/projectKey to specialist PM webhook a
   const ok1 = await notifyPmWebhook({
     cfg,
     fetchImpl: fakeFetch,
-    event: { kind: "pr_opened", githubRepo: "anilpixel/jianghu", issueIdentifier: "PER-1200" },
+    event: {
+      kind: "pr_opened",
+      ciState: "ok",
+      githubRepo: "anilpixel/jianghu",
+      issueIdentifier: "PER-1200",
+    },
   });
   assert.equal(ok1, true);
   assert.equal(deliveries[0].url, "https://signal.openbot.run/v1/webhooks/jianghu-bot");
@@ -838,7 +902,12 @@ test("notifyPmWebhook routes matching repo/projectKey to specialist PM webhook a
   const ok3 = await notifyPmWebhook({
     cfg,
     fetchImpl: fakeFetch,
-    event: { kind: "pr_opened", githubRepo: "anilpixel/food-deck", projectKey: "food-deck" },
+    event: {
+      kind: "pr_opened",
+      ciState: "ok",
+      githubRepo: "anilpixel/food-deck",
+      projectKey: "food-deck",
+    },
   });
   assert.equal(ok3, true);
   assert.equal(deliveries[2].url, "https://signal.openbot.run/v1/webhooks/chief-default");
