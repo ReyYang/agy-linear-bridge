@@ -362,6 +362,14 @@ export function createBridgeServer({
             });
             return;
           }
+          if (existingSession?.status === "complete" || existingSession?.status === "error") {
+            sendJson(res, 409, {
+              ok: false,
+              terminal: true,
+              error: `Session has already reached terminal state (${existingSession.status})`,
+            });
+            return;
+          }
 
           const rawBody = await readRawBody(req);
           let payload;

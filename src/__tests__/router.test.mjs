@@ -173,3 +173,32 @@ test("routeIssue handles rules mode and invalid router output safely", async () 
   assert.equal(rulesNoDefaultNoMatch.remoteProject, null);
   assert.equal(rulesNoDefaultNoMatch.matchedBy, "unmatched");
 });
+
+test("routeIssue forwards --settings useG1Credits=false when disableG1Credits is enabled", async () => {
+  let capturedArgs = null;
+  const decision = await routeIssue({
+    issueContext: { identifier: "OPS-104", title: "Need routing" },
+    projectsConfig: PROJECTS_CONFIG,
+    routerConfig: { mode: "hybrid", model: "gemini-3.8-flash-low" },
+    disableG1Credits: true,
+    execFileImpl: async (_bin, args) => {
+      capturedArgs = args;
+      return {
+        stdout: JSON.stringify({
+          status: "SUCCESS",
+          structured_output: {
+            action: "dispatch",
+            projectKey: "game-client",
+            clarifyingQuestion: null,
+            reason: "Matched",
+          },
+        }),
+      };
+    },
+  });
+
+  assert.equal(decision.action, "dispatch");
+  const idx = capturedArgs.indexOf("--settings");
+  assert.notEqual(idx, -1);
+  assert.equal(capturedArgs[idx + 1], '{"useG1Credits":false}');
+});

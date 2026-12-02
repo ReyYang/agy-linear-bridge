@@ -1538,3 +1538,145 @@ test("Edge worker allows configured review bots, ignores Codex receipts, dedupli
   assert.equal(c3.status, 200);
   assert.equal(await store.countPendingJobs(), 1);
 });
+
+test("Edge Worker enforces GITHUB_MAX_REVIEW_ROUNDS cap and rejects callbacks with 409 after terminal response/error", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const linearActivities = [];
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "lin-cid",
+    LINEAR_CLIENT_SECRET: "lin-csec",
+    LINEAR_WEBHOOK_SECRET: "lin-wh-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-wh-sec",
+    GITHUB_REVIEW_AUTO_RESUME: "true",
+    GITHUB_MAX_REVIEW_ROUNDS: "1",
+    RUNNER_SHARED_SECRET: "run-sec",
+  };
+
+  const linearFetchMock = async (url, init) => {
+    const parsed = JSON.parse(init.body);
+    if (parsed.query?.includes("agentActivityCreate")) {
+      linearActivities.push(parsed.variables.input);
+      return new Response(
+        JSON.stringify({ data: { agentActivityCreate: { success: true, agentActivity: { id: `act-${linearActivities.length}` } } } }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(
+      JSON.stringify({ data: { agentSessionUpdate: { success: true } } }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const handler = createEdgeWorkerHandler({ fetchImpl: linearFetchMock, nowFn: () => nowMs });
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+  const bootRes = await handler(
+    new Request("https://bridge.example.com/api/runner/bootstrap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer run-sec",
+      },
+      body: JSON.stringify({
+        token: {
+          accessToken: "tok",
+          refreshToken: "ref-tok",
+          expiresAt: nowMs + 3_600_000,
+          authMode: "oauth",
+        },
+        sessions: [],
+      }),
+    }),
+    env
+  );
+  assert.equal(bootRes.status, 200);
+  await store.upsertSession("ase-rev-cap", {
+    issueIdentifier: "ENG-888",
+    githubRepo: "acme/app",
+    agyConversationId: "conv-rev-cap",
+    prRepo: "acme/app",
+    prNumber: 88,
+    prBranch: "antigravity/eng-888",
+    status: "complete",
+  });
+
+  // 1) Terminal session callback is rejected with 409
+  const { createSessionCallbackToken } = await import("../webhook.mjs");
+  const cbTok = createSessionCallbackToken({ agentSessionId: "ase-rev-cap", secret: "lin-wh-sec" });
+  const terminalCb = await handler(
+    new Request("https://bridge.example.com/api/sessions/ase-rev-cap/activity", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cbTok}`,
+      },
+      body: JSON.stringify({ type: "thought", body: "Late update after completion" }),
+    }),
+    env
+  );
+  assert.equal(terminalCb.status, 409);
+
+  const postReview = async (deliveryId, reviewId) => {
+    const body = Buffer.from(
+      JSON.stringify({
+        action: "submitted",
+        repository: { full_name: "acme/app" },
+        pull_request: {
+          number: 88,
+          html_url: "https://github.com/acme/app/pull/88",
+          head: { ref: "antigravity/eng-888" },
+        },
+        review: {
+          id: reviewId,
+          state: "changes_requested",
+          body: "Please refine",
+          html_url: `https://github.com/acme/app/pull/88#pullrequestreview-${reviewId}`,
+          user: { login: "alice", type: "User" },
+        },
+      }),
+      "utf8"
+    );
+    return handler(
+      new Request("https://bridge.example.com/webhooks/github", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "pull_request_review",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": signGitHub("gh-wh-sec", body),
+        },
+        body,
+      }),
+      env
+    );
+  };
+
+  // 2) First review resumes (round 1/1)
+  const r1 = await postReview("del-rev-1", 101);
+  assert.equal(r1.status, 200);
+  assert.equal(await store.countPendingJobs(), 1);
+  assert.equal((await store.getSession("ase-rev-cap")).reviewFixAttempts, 1);
+
+  // Callback works again while queued_followup / active!
+  const activeCb = await handler(
+    new Request("https://bridge.example.com/api/sessions/ase-rev-cap/activity", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cbTok}`,
+      },
+      body: JSON.stringify({ type: "thought", body: "Addressing review" }),
+    }),
+    env
+  );
+  assert.equal(activeCb.status, 200);
+
+  // 3) Second distinct review exceeds GITHUB_MAX_REVIEW_ROUNDS=1 -> sends elicitation and does NOT enqueue
+  const r2 = await postReview("del-rev-2", 102);
+  assert.equal(r2.status, 200);
+  assert.equal(await store.countPendingJobs(), 1);
+  assert.equal(linearActivities.at(-1).content.type, "elicitation");
+  assert.match(linearActivities.at(-1).content.body, /maxReviewRounds=1/);
+});

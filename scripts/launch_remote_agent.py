@@ -213,6 +213,12 @@ def main() -> int:
     parser.add_argument("--idle-timeout", type=float, default=180.0, help="Wait timeout when not detaching (s)")
     parser.add_argument("--detach", dest="detach", action="store_true", default=True)
     parser.add_argument("--wait-idle", dest="detach", action="store_false")
+    parser.add_argument(
+        "--disable-g1-credits",
+        action="store_true",
+        default=False,
+        help='Pass --settings \'{"useG1Credits":false}\' to agy to prevent overage charges',
+    )
     args = parser.parse_args()
 
     prompt_text = Path(args.prompt_file).read_text(encoding="utf-8").strip()
@@ -233,6 +239,8 @@ def main() -> int:
         cmd.extend(["--project", args.project])
     if args.mode:
         cmd.extend(["--mode", args.mode])
+    if args.disable_g1_credits:
+        cmd.extend(["--settings", '{"useG1Credits":false}'])
 
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"

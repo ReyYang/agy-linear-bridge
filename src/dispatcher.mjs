@@ -205,6 +205,10 @@ export class EventDispatcher {
     });
 
     this.watcher?.stop(agentSessionId);
+    this.sessionStore.upsert(agentSessionId, {
+      status: sessionCallback ? "active" : "resumed",
+      lastError: null,
+    });
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
@@ -259,6 +263,7 @@ export class EventDispatcher {
       projectsConfig,
       routerConfig: this.config.router,
       agyBin: this.config.launcher.agyBin,
+      disableG1Credits: Boolean(this.config.launcher?.disableG1Credits),
     });
 
     this.logger.log?.(
@@ -324,6 +329,9 @@ export class EventDispatcher {
     }
     if (Number.isFinite(Number(fm.maxCiFixRounds))) {
       workflowPolicy.maxCiFixRounds = Math.max(0, Number(fm.maxCiFixRounds));
+    }
+    if (Number.isFinite(Number(fm.maxReviewRounds))) {
+      workflowPolicy.maxReviewRounds = Math.max(0, Number(fm.maxReviewRounds));
     }
 
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
@@ -569,6 +577,10 @@ export class EventDispatcher {
         });
 
         this.watcher?.stop(agentSessionId);
+        this.sessionStore.upsert(agentSessionId, {
+          status: sessionCallback ? "active" : "resumed",
+          lastError: null,
+        });
         await this._safeSendActivity({
           agentSessionId,
           content: {
@@ -629,6 +641,43 @@ export class EventDispatcher {
           return { handled: false, reason: "duplicate_delivery", agentSessionId };
         }
 
+        const rawMax =
+          latest.workflowPolicy?.maxReviewRounds ??
+          this.config.github?.maxReviewRounds ??
+          3;
+        const maxRounds = Number.isFinite(Number(rawMax)) ? Math.max(0, Number(rawMax)) : 3;
+        const prevAttempts = Number(latest.reviewFixAttempts || 0);
+        const newSeenKeys = [deliveryKey, reviewGroupKey].filter(Boolean);
+        const nextSeen =
+          newSeenKeys.length > 0 ? [...seenList, ...newSeenKeys].slice(-30) : seenList;
+
+        if (prevAttempts >= maxRounds) {
+          await this._safeSendActivity({
+            agentSessionId,
+            content: {
+              type: "elicitation",
+              body: [
+                `⚠️ GitHub PR #${ghEvent.prNumber} review feedback reached the limit after ${prevAttempts} automatic round(s) (\`maxReviewRounds=${maxRounds}\`). Human review required.`,
+                ghEvent.commentUrl || ghEvent.reviewUrl
+                  ? `- Feedback: ${ghEvent.commentUrl || ghEvent.reviewUrl}`
+                  : null,
+                latest.prUrl || ghEvent.prUrl
+                  ? `- Pull Request: ${latest.prUrl || ghEvent.prUrl}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            },
+          });
+          this.sessionStore.upsert(agentSessionId, {
+            status: "awaiting_clarification",
+            lastGithubDeliveryId: deliveryKey || latest.lastGithubDeliveryId || null,
+            seenGithubDeliveries: nextSeen,
+          });
+          return { handled: true, action: "review_limit_reached", agentSessionId };
+        }
+
+        const attempts = prevAttempts + 1;
         const prUrlChanged = !baseUrls.some(
           (u) => String(u?.url || "").toLowerCase() === ghEvent.prUrl.toLowerCase()
         );
@@ -646,11 +695,15 @@ export class EventDispatcher {
         });
 
         this.watcher?.stop(agentSessionId);
+        this.sessionStore.upsert(agentSessionId, {
+          status: sessionCallback ? "active" : "resumed",
+          lastError: null,
+        });
         await this._safeSendActivity({
           agentSessionId,
           content: {
             type: "thought",
-            body: `💬 Received PR #${ghEvent.prNumber} review feedback (@${ghEvent.reviewer}) — resuming cloud session...`,
+            body: `💬 Received PR #${ghEvent.prNumber} review feedback (@${ghEvent.reviewer}) — resuming cloud session (attempt ${attempts}/${maxRounds})...`,
           },
         });
 
@@ -662,9 +715,6 @@ export class EventDispatcher {
         });
 
         const convId = launchResult.conversationId || latest.agyConversationId;
-        const newSeenKeys = [deliveryKey, reviewGroupKey].filter(Boolean);
-        const nextSeen =
-          newSeenKeys.length > 0 ? [...seenList, ...newSeenKeys].slice(-30) : seenList;
 
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
@@ -673,6 +723,7 @@ export class EventDispatcher {
           prRepo: ghEvent.repo,
           prNumber: ghEvent.prNumber,
           ...(branchName ? { prBranch: branchName } : {}),
+          reviewFixAttempts: attempts,
           externalUrls,
           lastGithubDeliveryId: deliveryKey || latest.lastGithubDeliveryId || null,
           seenGithubDeliveries: nextSeen,

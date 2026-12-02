@@ -153,6 +153,7 @@ export async function routeWithLlmAgent({
   agyBin = "agy",
   routerModel = "gemini-3.8-flash-low",
   routerTimeoutMs = 90_000,
+  disableG1Credits = false,
   execFileImpl = execFileAsync,
 }) {
   const prompt = buildRoutingPrompt({ issueContext, promptContext, projectsConfig });
@@ -167,6 +168,9 @@ export async function routeWithLlmAgent({
     "--json-schema",
     ROUTING_JSON_SCHEMA,
   ];
+  if (disableG1Credits) {
+    args.push("--settings", '{"useG1Credits":false}');
+  }
 
   const { stdout } = await execFileImpl(agyBin, args, {
     timeout: routerTimeoutMs,
@@ -238,6 +242,7 @@ export async function routeIssue({
   projectsConfig,
   routerConfig = { mode: "hybrid", model: "gemini-3.8-flash-low", timeoutMs: 90_000 },
   agyBin = "agy",
+  disableG1Credits = false,
   execFileImpl = execFileAsync,
 }) {
   const deterministic = matchProjectDeterministically(issueContext, projectsConfig);
@@ -261,6 +266,7 @@ export async function routeIssue({
         agyBin,
         routerModel: routerConfig.model || "gemini-3.8-flash-low",
         routerTimeoutMs: routerConfig.timeoutMs || 90_000,
+        disableG1Credits: Boolean(disableG1Credits || routerConfig?.disableG1Credits),
         execFileImpl,
       });
     } catch (err) {

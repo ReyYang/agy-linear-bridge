@@ -188,6 +188,17 @@ export function parseObservabilitySampleRate(raw, fallback = 0.2) {
   return Math.min(1, Math.max(0, parsed));
 }
 
+function parseRouterMode(raw) {
+  const normalized = String(raw ?? "").trim().toLowerCase();
+  if (!normalized) {
+    return "hybrid";
+  }
+  if (normalized === "hybrid" || normalized === "rules") {
+    return normalized;
+  }
+  throw new Error(`Invalid ROUTER_MODE "${String(raw)}": expected "hybrid" or "rules"`);
+}
+
 function parsePollIntervalMs(raw, fallback, minMs = 500) {
   if (raw === undefined || raw === null || String(raw).trim() === "") {
     return fallback;
@@ -260,7 +271,7 @@ export function loadConfig(
         Number.isFinite(webhookMaxAgeMs) && webhookMaxAgeMs >= 0 ? webhookMaxAgeMs : 300000,
     },
     router: {
-      mode: env.ROUTER_MODE === "rules" ? "rules" : "hybrid",
+      mode: parseRouterMode(env.ROUTER_MODE),
       model: env.ROUTER_MODEL || "gemini-3.8-flash-low",
       timeoutMs:
         Number.isFinite(routerTimeoutMs) && routerTimeoutMs > 0 ? routerTimeoutMs : 90000,
@@ -269,6 +280,8 @@ export function loadConfig(
       remoteMode: env.AGY_REMOTE_MODE || projectsConfig.defaultMode || "accept-edits",
       maxConcurrentLaunches: Number.isFinite(maxConcurrentLaunches) ? maxConcurrentLaunches : 2,
       detachMode: env.LAUNCH_DETACH_MODE !== "false",
+      disableG1Credits:
+        String(env.AGY_DISABLE_G1_CREDITS || "").trim().toLowerCase() === "true",
       agyBin: env.AGY_BIN || "agy",
       pythonBin: env.PYTHON_BIN || "python3",
     },
@@ -311,6 +324,10 @@ export function loadConfig(
       maxCiFixRounds:
         env.GITHUB_MAX_CI_FIX_ROUNDS !== undefined && env.GITHUB_MAX_CI_FIX_ROUNDS !== ""
           ? Math.max(0, Number(env.GITHUB_MAX_CI_FIX_ROUNDS) || 0)
+          : 3,
+      maxReviewRounds:
+        env.GITHUB_MAX_REVIEW_ROUNDS !== undefined && env.GITHUB_MAX_REVIEW_ROUNDS !== ""
+          ? Math.max(0, Number(env.GITHUB_MAX_REVIEW_ROUNDS) || 0)
           : 3,
       ignoredActors: String(env.GITHUB_IGNORED_ACTORS || "")
         .split(/[,\s]+/)

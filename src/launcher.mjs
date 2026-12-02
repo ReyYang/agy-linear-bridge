@@ -410,6 +410,9 @@ export class RemoteAgentLauncher {
       } else {
         args.push("--wait-idle");
       }
+      if (this.config.launcher?.disableG1Credits) {
+        args.push("--disable-g1-credits");
+      }
 
       try {
         let stdoutText = "";

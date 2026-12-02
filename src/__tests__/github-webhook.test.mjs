@@ -662,3 +662,132 @@ test("parseGitHubEvent supports allowedBotActors, filters Codex receipt reviews,
   assert.equal(realHumanFollowup.kind, "pr_review_comment");
   assert.equal(realHumanFollowup.reviewer, "anilpixel");
 });
+
+test("POST /webhooks/github enforces maxReviewRounds cap and /api/sessions/:id/activity returns 409 after terminal response", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gh-revcap-"));
+  let server;
+  try {
+    const activities = [];
+    const resumes = [];
+    const config = {
+      publicBaseUrl: "https://bridge.example.com",
+      linear: { webhookSecret: "lin-sec" },
+      github: {
+        webhookSecret: "gh-sec",
+        ciAutoFix: true,
+        reviewAutoResume: true,
+        maxCiFixRounds: 3,
+        maxReviewRounds: 1,
+        ignoredActors: [],
+      },
+      router: { mode: "rules" },
+      launcher: { remoteMode: "accept-edits", agyBin: "agy", pythonBin: "python3" },
+      paths: {
+        logsDir: tmpDir,
+        tokensFile: path.join(tmpDir, "tokens.json"),
+        sessionsFile: path.join(tmpDir, "sessions.json"),
+      },
+      projectsConfig: { defaultRemoteProject: "", projects: [] },
+    };
+
+    const sessionStore = new SessionStore(config.paths.sessionsFile);
+    sessionStore.upsert("ase-rev-local", {
+      issueIdentifier: "ENG-303",
+      githubRepo: "acme/backend-app",
+      prRepo: "acme/backend-app",
+      prNumber: 303,
+      prBranch: "antigravity/eng-303",
+      agyConversationId: "conv-303",
+      status: "complete",
+    });
+
+    const created = createBridgeServer({
+      config,
+      linearClient: {
+        async createAgentActivity(payload) {
+          activities.push(payload);
+          return { success: true, agentActivity: { id: `act-${activities.length}` } };
+        },
+        async updateAgentSession() {
+          return { success: true };
+        },
+      },
+      sessionStore,
+      launcher: {
+        async resume(args) {
+          resumes.push(args);
+          return { ok: true, conversationId: args.conversationId };
+        },
+      },
+      watcher: null,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    server = created.server;
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const { createSessionCallbackToken } = await import("../webhook.mjs");
+    const cbTok = createSessionCallbackToken({ agentSessionId: "ase-rev-local", secret: "lin-sec" });
+
+    // Terminal session callback blocked with 409
+    const lateCb = await fetch(`${baseUrl}/api/sessions/ase-rev-local/activity`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cbTok}`,
+      },
+      body: JSON.stringify({ type: "thought", body: "Late message" }),
+    });
+    assert.equal(lateCb.status, 409);
+
+    const postReview = async (deliveryId, reviewId) => {
+      const raw = Buffer.from(
+        JSON.stringify({
+          action: "submitted",
+          repository: { full_name: "acme/backend-app" },
+          pull_request: {
+            number: 303,
+            html_url: "https://github.com/acme/backend-app/pull/303",
+            head: { ref: "antigravity/eng-303" },
+          },
+          review: {
+            id: reviewId,
+            state: "changes_requested",
+            body: "Please update",
+            html_url: `https://github.com/acme/backend-app/pull/303#pullrequestreview-${reviewId}`,
+            user: { login: "alice", type: "User" },
+          },
+        }),
+        "utf8"
+      );
+      return fetch(`${baseUrl}/webhooks/github`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "pull_request_review",
+          "X-GitHub-Delivery": deliveryId,
+          "X-Hub-Signature-256": signGitHub("gh-sec", raw),
+        },
+        body: raw,
+      });
+    };
+
+    assert.equal((await postReview("del-loc-1", 501)).status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(resumes.length, 1);
+    assert.equal(sessionStore.get("ase-rev-local").reviewFixAttempts, 1);
+
+    // Second review hits maxReviewRounds=1 -> elicitation, no resume
+    assert.equal((await postReview("del-loc-2", 502)).status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(resumes.length, 1);
+    assert.equal(activities.at(-1).content.type, "elicitation");
+    assert.match(activities.at(-1).content.body, /maxReviewRounds=1/);
+  } finally {
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

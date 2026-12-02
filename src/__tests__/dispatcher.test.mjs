@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { getProjectsConfig, loadConfig } from "../config.mjs";
 import { EventDispatcher } from "../dispatcher.mjs";
-import { buildDispatchPrompt, buildFollowUpPrompt } from "../launcher.mjs";
+import { buildDispatchPrompt, buildFollowUpPrompt, RemoteAgentLauncher } from "../launcher.mjs";
 import { LinearClient } from "../linear-client.mjs";
 import { createBridgeServer } from "../server.mjs";
 import { SessionStore } from "../store.mjs";
@@ -1095,6 +1095,69 @@ test("EventDispatcher injects WORKFLOW.md body into prompt and applies frontmatt
     assert.equal(resumes.length, 2);
     assert.equal(resumes[1].mode, "auto");
     assert.ok(resumes[1].prompt.includes("--bank backend-app --doc-id wip-ENG-110"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("loadConfig validates ROUTER_MODE strictly and parses AGY_DISABLE_G1_CREDITS and GITHUB_MAX_REVIEW_ROUNDS", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cfg-strict-"));
+  try {
+    fs.mkdirSync(path.join(tmpDir, "config"), { recursive: true });
+    const cfgDefault = loadConfig(tmpDir, {});
+    assert.equal(cfgDefault.router.mode, "hybrid");
+    assert.equal(cfgDefault.launcher.disableG1Credits, false);
+    assert.equal(cfgDefault.github.maxReviewRounds, 3);
+
+    const cfgCustom = loadConfig(tmpDir, {
+      ROUTER_MODE: " rules ",
+      AGY_DISABLE_G1_CREDITS: "true",
+      GITHUB_MAX_REVIEW_ROUNDS: "2",
+    });
+    assert.equal(cfgCustom.router.mode, "rules");
+    assert.equal(cfgCustom.launcher.disableG1Credits, true);
+    assert.equal(cfgCustom.github.maxReviewRounds, 2);
+
+    assert.throws(
+      () => loadConfig(tmpDir, { ROUTER_MODE: "deterministic" }),
+      /Invalid ROUTER_MODE/
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("RemoteAgentLauncher passes --disable-g1-credits when AGY_DISABLE_G1_CREDITS=true", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-launcher-g1-"));
+  try {
+    let capturedArgs = null;
+    const launcher = new RemoteAgentLauncher({
+      config: {
+        launcher: {
+          remoteMode: "accept-edits",
+          maxConcurrentLaunches: 1,
+          detachMode: true,
+          disableG1Credits: true,
+          agyBin: "agy",
+          pythonBin: "python3",
+        },
+        paths: {
+          logsDir: tmpDir,
+          launchScript: "/tmp/fake_launch.py",
+        },
+      },
+      execFileImpl: async (_bin, args) => {
+        capturedArgs = args;
+        return { stdout: JSON.stringify({ ok: true, conversationId: "conv-1" }) };
+      },
+    });
+    const res = await launcher.launchNew({
+      remoteProject: "proj-1",
+      issueIdentifier: "ENG-1",
+      prompt: "Hello",
+    });
+    assert.equal(res.conversationId, "conv-1");
+    assert.ok(capturedArgs.includes("--disable-g1-credits"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -727,6 +727,7 @@ export class EdgeRunner {
       projectsConfig,
       routerConfig: this.config.router,
       agyBin: this.config.launcher.agyBin,
+      disableG1Credits: Boolean(this.config.launcher?.disableG1Credits),
     });
 
     if (decision.action === "elicit") {
@@ -848,6 +849,9 @@ export class EdgeRunner {
     }
     if (Number.isFinite(Number(fm.maxCiFixRounds))) {
       workflowPolicy.maxCiFixRounds = Math.max(0, Number(fm.maxCiFixRounds));
+    }
+    if (Number.isFinite(Number(fm.maxReviewRounds))) {
+      workflowPolicy.maxReviewRounds = Math.max(0, Number(fm.maxReviewRounds));
     }
 
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
