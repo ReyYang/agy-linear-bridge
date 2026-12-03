@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -12,10 +13,96 @@ import {
   RemoteAgentLauncher,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
-import { resolveModelSelection } from "./model-selection.mjs";
+import { parseModelDirective, resolveModelSelection } from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
+
+function getEnvDeniedPathPatterns() {
+  return String(process.env.LOCAL_DENIED_PATH_PATTERNS || "")
+    .split(/[,\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+function tryRealPath(targetPath) {
+  const abs = path.resolve(String(targetPath || "").trim());
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/**
+ * Validate that a local execution directory stays strictly inside configured personal
+ * allowlisted roots and never matches company/forbidden repository patterns.
+ */
+export function assertAllowedLocalCwd(cwd, projectsConfig = null) {
+  const rawCwd = String(cwd || "").trim();
+  if (!rawCwd) {
+    throw new Error("Local execution blocked: missing localCwd");
+  }
+  const resolvedCwd = tryRealPath(rawCwd);
+  const lowerCwd = resolvedCwd.toLowerCase();
+
+  const configuredDenied = Array.isArray(projectsConfig?.deniedPathPatterns)
+    ? projectsConfig.deniedPathPatterns
+    : [];
+  const deniedPatterns = [...getEnvDeniedPathPatterns(), ...configuredDenied]
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean);
+  for (const pat of deniedPatterns) {
+    if (lowerCwd.includes(pat)) {
+      throw new Error(`Local execution blocked: cwd matches restricted pattern "${pat}"`);
+    }
+  }
+
+  const roots = (Array.isArray(projectsConfig?.allowedLocalRoots)
+    ? projectsConfig.allowedLocalRoots
+    : []
+  )
+    .map((r) => String(r || "").trim())
+    .filter(Boolean)
+    .map(tryRealPath);
+
+  if (roots.length === 0) {
+    throw new Error("Local execution blocked: allowedLocalRoots is empty");
+  }
+
+  const withinRoot = roots.some((root) => {
+    const rel = path.relative(root, resolvedCwd);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  });
+  if (!withinRoot) {
+    throw new Error(
+      `Local execution blocked: cwd "${resolvedCwd}" is outside allowedLocalRoots`
+    );
+  }
+  return resolvedCwd;
+}
+
+function parseAgyJsonOutput(stdoutText) {
+  const text = String(stdoutText || "").trim();
+  if (!text) {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].startsWith("{")) {
+        try {
+          return JSON.parse(lines[i]);
+        } catch {
+          // continue scanning backwards
+        }
+      }
+    }
+  }
+  return null;
+}
 
 const ANTIGRAVITY_EXTERNAL_URL = {
   label: "Antigravity Remote",
@@ -177,6 +264,7 @@ export class EdgeRunner {
     provisionProjectFn = null,
     watcher = null,
     fetchImpl = fetch,
+    spawnImpl = spawn,
     logger = console,
     nowFn = Date.now,
     idleAfterMs = IDLE_BACKOFF_AFTER_MS,
@@ -190,6 +278,11 @@ export class EdgeRunner {
     this.runnerSecret = String(config.edge?.runnerSecret || "").trim();
     this.runnerId =
       config.edge?.runnerId || `${os.hostname()}-${process.pid}`;
+    this.targets =
+      Array.isArray(config.edge?.targets) && config.edge.targets.length > 0
+        ? config.edge.targets
+        : ["cloud"];
+    this.spawnImpl = spawnImpl;
     this.pollIntervalMs = resolveRunnerIntervalMs(config.edge?.pollIntervalMs, 10_000);
     this.activePollIntervalMs = resolveRunnerIntervalMs(
       config.edge?.activePollIntervalMs,
@@ -354,13 +447,18 @@ export class EdgeRunner {
     const maxConcurrent = this._maxConcurrentJobs();
     const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
     const activeJobIds = Array.from(this.activeJobs.keys());
-    const requestHydration = Boolean(this._needsHydration && this.config.watcher?.enabled !== false);
+    const requestHydration = Boolean(
+      this._needsHydration &&
+        this.config.watcher?.enabled !== false &&
+        this.targets.includes("cloud")
+    );
 
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
       headers: this._headers(),
       body: JSON.stringify({
         runnerId: this.runnerId,
+        targets: this.targets,
         maxJobs: availableSlots,
         activeJobIds,
         activeWatchers: this.watcher.activeCount(),
@@ -516,7 +614,9 @@ export class EdgeRunner {
 
   async _handleLinearDispatchJob(jobId, agentSessionId, payload, existing) {
     const { event = {}, issueContext = {}, sessionCallback = null } = payload;
+    const projectsConfig = getProjectsConfig(this.config);
     const isFollowUp = Boolean(event.action === "prompted" && existing?.agyConversationId);
+    const labelSnapshot = parseModelDirective({ labels: issueContext?.labels || [] });
 
     if (isFollowUp && existing?.execution === "local") {
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
@@ -563,8 +663,78 @@ export class EdgeRunner {
       return;
     }
 
+    if (isFollowUp && existing?.execution === "local-cli") {
+      const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
+      const matchedProject =
+        projectsConfig.projects.find((p) => p.key === existing.projectKey) ||
+        matchProjectDeterministically(issueContext, projectsConfig)?.project ||
+        null;
+      const comment = event.promptBody
+        ? { body: event.promptBody }
+        : event.comment || null;
+      const prompt = buildFollowUpPrompt({
+        issueIdentifier,
+        branchName: existing.suggestedBranchName || "",
+        comment,
+        promptContext: event.promptContext,
+        guidance: event.guidance,
+        sessionCallback: null,
+      });
+
+      const modelChoice = resolveModelSelection({
+        commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
+        issueLabels: issueContext?.labels || [],
+        project: matchedProject,
+        projectsConfig,
+        launcherConfig: this.config.launcher,
+        existingSession: existing,
+        isResume: true,
+      });
+
+      const localResult = await this._executeLocalCli({
+        project: {
+          ...(matchedProject || {}),
+          localCwd: existing.localCwd || matchedProject?.localCwd || "",
+        },
+        projectsConfig,
+        prompt,
+        conversationId: existing.agyConversationId,
+        mode: existing.resolvedMode || existing.localMode || this.config.launcher.remoteMode,
+        model: modelChoice.model,
+        effort: modelChoice.effort,
+      });
+
+      const convId = localResult.conversationId || existing.agyConversationId;
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          execution: "local-cli",
+          agyConversationId: convId,
+          ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+          ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+          ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+          resolvedLabelModel: labelSnapshot.model || "",
+          resolvedLabelEffort: labelSnapshot.effort || "",
+          status: "complete",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "response",
+            body: localResult.response || "✅ Mac local `agy` follow-up completed.",
+          },
+        },
+      });
+      return;
+    }
+
     if (isFollowUp) {
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
+      const matchedProject =
+        projectsConfig.projects.find((p) => p.key === existing.projectKey) ||
+        matchProjectDeterministically(issueContext, projectsConfig)?.project ||
+        null;
       const comment = event.promptBody
         ? { body: event.promptBody }
         : event.comment || null;
@@ -579,6 +749,9 @@ export class EdgeRunner {
 
       const modelChoice = resolveModelSelection({
         commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
+        issueLabels: issueContext?.labels || [],
+        project: matchedProject,
+        projectsConfig,
         launcherConfig: this.config.launcher,
         existingSession: existing,
         isResume: true,
@@ -599,6 +772,9 @@ export class EdgeRunner {
         agyConversationId: convId,
         ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
         ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+        ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+        resolvedLabelModel: labelSnapshot.model || "",
+        resolvedLabelEffort: labelSnapshot.effort || "",
         ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
         status: sessionCallback ? "active" : "resumed",
         lastError: null,
@@ -640,9 +816,135 @@ export class EdgeRunner {
       return;
     }
 
-    const projectsConfig = getProjectsConfig(this.config);
+    // Dedicated Mac local-cli mode: match only allowlisted local repositories and spawn `agy -p`.
+    if (projectsConfig.defaultExecution === "local-cli") {
+      const matched = matchProjectDeterministically(issueContext, projectsConfig);
+      const matchedEntry = matched?.project || null;
+      if (!matchedEntry) {
+        const choices = projectsConfig.projects
+          .map((p) => `- \`${p.key}\` (${p.name || p.key})`)
+          .join("\n");
+        await this._reportJobComplete(jobId, {
+          status: "completed",
+          agentSessionId,
+          sessionPatch: {
+            issueId: issueContext?.id || event.issue?.id || null,
+            issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+            execution: "local-cli",
+            status: "awaiting_clarification",
+            lastError: null,
+          },
+          linearActivity: {
+            content: {
+              type: "elicitation",
+              body: [
+                "Mac local runner could not unambiguously match a repository for this issue.",
+                choices
+                  ? `Please link an allowlisted Linear project or add one of these labels:\n${choices}`
+                  : "No local allowlisted projects are configured.",
+              ].join("\n\n"),
+            },
+          },
+        });
+        return;
+      }
 
-    // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy.
+      const memoryBank = resolveMemoryBank(matchedEntry);
+      const [workflow, memoryContext] = await Promise.all([
+        this._loadWorkflowSafe(matchedEntry),
+        this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
+      ]);
+      const localFm = workflow?.frontmatter || {};
+      const resolvedLocalMode =
+        (typeof localFm.mode === "string" && localFm.mode.trim()) ||
+        matchedEntry.mode ||
+        projectsConfig.defaultMode ||
+        "accept-edits";
+
+      const modelChoice = resolveModelSelection({
+        commentText: [event.promptBody, event.comment?.body, event.promptContext]
+          .filter(Boolean)
+          .join("\n\n"),
+        issueTitle: issueContext?.title || "",
+        issueDescription: issueContext?.description || "",
+        issueLabels: issueContext?.labels || [],
+        workflowFrontmatter: localFm,
+        project: matchedEntry,
+        projectsConfig,
+        launcherConfig: this.config.launcher,
+        isResume: false,
+      });
+
+      const prompt = buildDispatchPrompt({
+        issueContext,
+        comment: event.promptBody
+          ? { body: event.promptBody }
+          : event.comment || null,
+        promptContext: event.promptContext,
+        guidance: event.guidance,
+        creator: event.creator,
+        project: matchedEntry,
+        workflow,
+        memoryBank,
+        memoryContext,
+        sessionCallback: null,
+      });
+
+      await this.linearProxy
+        .createAgentActivity({
+          agentSessionId,
+          content: {
+            type: "thought",
+            body: `Running **${issueContext?.identifier || "issue"}** on Mac local \`agy\` in **${matchedEntry.name || matchedEntry.key}**...`,
+          },
+          ephemeral: true,
+        })
+        .catch(() => {});
+
+      const localResult = await this._executeLocalCli({
+        project: matchedEntry,
+        projectsConfig,
+        prompt,
+        mode: resolvedLocalMode,
+        model: modelChoice.model,
+        effort: modelChoice.effort,
+      });
+
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          issueId: issueContext?.id || event.issue?.id || null,
+          issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+          projectKey: matchedEntry.key,
+          projectName: matchedEntry.name || matchedEntry.key,
+          execution: "local-cli",
+          githubRepo: matchedEntry.githubRepo || null,
+          localCwd: localResult.cwd,
+          localMode: resolvedLocalMode,
+          resolvedMode: resolvedLocalMode,
+          ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+          ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+          ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+          resolvedLabelModel: labelSnapshot.model || "",
+          resolvedLabelEffort: labelSnapshot.effort || "",
+          ...(memoryBank ? { memoryBank } : {}),
+          agyConversationId: localResult.conversationId || null,
+          matchedBy: matched.matchedBy,
+          status: "complete",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "response",
+            body: localResult.response || "✅ Mac local `agy` execution completed.",
+          },
+        },
+      });
+      return;
+    }
+
+    // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy bridge.
     if (projectsConfig.defaultExecution === "local") {
       const matchedEntry = matchProjectDeterministically(issueContext, projectsConfig)?.project || null;
       const localProject = {
@@ -967,6 +1269,9 @@ export class EdgeRunner {
       resolvedMode,
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
       ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+      ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+      resolvedLabelModel: labelSnapshot.model || "",
+      resolvedLabelEffort: labelSnapshot.effort || "",
       ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
@@ -1118,6 +1423,112 @@ export class EdgeRunner {
       throw new Error(data.error || `Local agy bridge HTTP ${res.status}`);
     }
     return data;
+  }
+
+  async _executeLocalCli({
+    project = {},
+    projectsConfig = null,
+    prompt,
+    conversationId = null,
+    mode = "accept-edits",
+    model = "",
+    effort = "",
+  }) {
+    const validatedCwd = assertAllowedLocalCwd(
+      project.localCwd || project.localPath || projectsConfig?.defaultLocalCwd,
+      projectsConfig
+    );
+    const agyBin = this.config?.launcher?.agyBin || "agy";
+    const timeoutSec = Math.max(
+      30,
+      Number(project.localTimeoutSec || 900)
+    );
+    const args = ["-p", prompt, "--output-format", "json", "--disable-slash-commands"];
+    if (mode) {
+      args.push("--mode", mode);
+    }
+    if (model) {
+      args.push("--model", model);
+    }
+    if (effort) {
+      args.push("--effort", effort);
+    }
+    if (conversationId) {
+      args.push("--conversation", conversationId);
+    }
+    if (this.config?.launcher?.disableG1Credits) {
+      args.push("--settings", '{"useG1Credits":false}');
+    }
+    args.push("--print-timeout", `${Math.round(timeoutSec)}s`);
+
+    return new Promise((resolve, reject) => {
+      const child = this.spawnImpl(agyBin, args, {
+        cwd: validatedCwd,
+        env: {
+          ...process.env,
+          AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {}
+          reject(new Error(`Local agy CLI timed out after ${Math.round(timeoutSec)}s`));
+        }
+      }, (timeoutSec + 30) * 1000);
+
+      child.stdout?.on("data", (chunk) => {
+        stdout += String(chunk);
+      });
+      child.stderr?.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const parsed = parseAgyJsonOutput(stdout);
+        if (code !== 0 && !parsed) {
+          reject(
+            new Error(
+              `Local agy CLI exited with code ${code}: ${(stderr || stdout).trim().slice(0, 300)}`
+            )
+          );
+          return;
+        }
+        if (parsed && parsed.status && String(parsed.status).toUpperCase() !== "SUCCESS") {
+          reject(
+            new Error(
+              parsed.error ||
+                parsed.response ||
+                `Local agy CLI finished with status ${parsed.status}`
+            )
+          );
+          return;
+        }
+        resolve({
+          cwd: validatedCwd,
+          conversationId: parsed?.conversation_id || parsed?.conversationId || conversationId || null,
+          response:
+            typeof parsed?.response === "string"
+              ? parsed.response.trim()
+              : stdout.trim(),
+        });
+      });
+    });
   }
 
   async _handleGitHubFeedbackJob(jobId, agentSessionId, payload, existing) {

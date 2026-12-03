@@ -51,6 +51,85 @@ export function isLinearThreadPlaceholder(text) {
   return /^\s*This thread is for an agent session with\b/i.test(String(text || ""));
 }
 
+function normalizeActor(raw) {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const id = String(raw.id || "").trim() || null;
+  const name = String(raw.name || "").trim() || null;
+  const displayName = String(raw.displayName || "").trim() || null;
+  const email = String(raw.email || "").trim() || null;
+  const app = raw.app === true || raw.isApp === true;
+  const type = String(raw.type || "").trim().toLowerCase() || null;
+  if (!id && !name && !displayName && !email && !app && !type) {
+    return null;
+  }
+  return { id, name, displayName, email, app, type };
+}
+
+/**
+ * Return true when a Linear webhook trigger actor is an automated app/bot rather than a human user.
+ */
+export function isAutomatedActor(actor, knownAppUserIds = []) {
+  if (!actor || typeof actor !== "object") {
+    return false;
+  }
+  if (actor.app === true || actor.isApp === true) {
+    return true;
+  }
+  const actorType = String(actor.type || "").trim().toLowerCase();
+  if (actorType === "app" || actorType === "bot") {
+    return true;
+  }
+  const email = String(actor.email || "").trim().toLowerCase();
+  if (
+    email &&
+    (email.endsWith("@oauthapp.linear.app") || email.endsWith("@linear.linear.app"))
+  ) {
+    return true;
+  }
+  const id = String(actor.id || "").trim();
+  const knownIds = Array.isArray(knownAppUserIds) ? knownAppUserIds.filter(Boolean) : [];
+  if (id && knownIds.includes(id)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Replace live Linear profile mention URLs and XML user tags with plain backticked text
+ * so outgoing bot activities never trigger other installed Linear Apps in a loop.
+ */
+export function sanitizeOutgoingMentions(text) {
+  if (typeof text !== "string" || !text) {
+    return String(text || "");
+  }
+  let out = text.replace(
+    /\[([^\]]+)\]\(https?:\/\/linear\.app\/[^/\s)]+\/profiles\/([A-Za-z0-9._-]+)(?:[?#][^\s)]*)?\)/gi,
+    (_m, label, handle) => {
+      const clean = String(handle || label || "user").replace(/^@+/, "");
+      return `\`@${clean}\``;
+    }
+  );
+  out = out.replace(
+    /<https?:\/\/linear\.app\/[^/\s>]+\/profiles\/([A-Za-z0-9._-]+)(?:[?#][^\s>]*)?>/gi,
+    (_m, handle) => `\`@${String(handle).replace(/^@+/, "")}\``
+  );
+  out = out.replace(
+    /https?:\/\/linear\.app\/[^/\s)]+\/profiles\/([A-Za-z0-9._-]+)(?:[?#][^\s)]*)?/gi,
+    (_m, handle) => `\`@${String(handle).replace(/^@+/, "")}\``
+  );
+  out = out.replace(/<user\b[^>]*>/gi, (tag) => {
+    const labelMatch = tag.match(/\blabel="([^"]+)"/i);
+    if (labelMatch?.[1]) {
+      return `\`@${labelMatch[1].replace(/^@+/, "")}\``;
+    }
+    const idMatch = tag.match(/\bid="([^"]+)"/i);
+    return idMatch?.[1] ? `\`user:${idMatch[1]}\`` : "`@user`";
+  });
+  return out;
+}
+
 /**
  * Parse a Linear webhook payload into a normalized AgentSessionEvent when applicable.
  */
@@ -93,6 +172,16 @@ export function parseAgentSessionEvent(payload) {
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
   const promptBody = activityBody || commentBody;
 
+  const triggerActor = normalizeActor(
+    agentActivity?.creator ||
+      agentActivity?.user ||
+      session.comment?.user ||
+      payload.creator ||
+      (action === "created" ? session.creator : null) ||
+      session.creator ||
+      null
+  );
+
   return {
     type: payload.type || "AgentSessionEvent",
     action,
@@ -105,6 +194,7 @@ export function parseAgentSessionEvent(payload) {
     isStopSignal,
     promptBody,
     creator: session.creator || null,
+    triggerActor,
     promptContext: typeof payload.promptContext === "string" ? payload.promptContext : "",
     guidance: payload.guidance || null,
     appUserId: payload.appUserId || null,

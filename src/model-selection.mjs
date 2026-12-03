@@ -55,6 +55,11 @@ const FAMILY_EFFORT_BASES = new Map([
   ["gemini-neon", { base: "gemini-4-neon", efforts: new Set(["low", "medium", "high", "xhigh"]) }],
 ]);
 
+const RESOLVED_FAMILY_EFFORTS = new Map();
+for (const entry of FAMILY_EFFORT_BASES.values()) {
+  RESOLVED_FAMILY_EFFORTS.set(entry.base.toLowerCase(), entry.efforts);
+}
+
 /**
  * Strip fenced markdown code blocks so usage examples inside issue bodies do not hijack routing.
  */
@@ -108,6 +113,22 @@ export function normalizeModelSpec(rawModel, rawEffort = "") {
 
   if (!MODEL_ID_SAFE_RE.test(spec)) {
     return { model: "", effort };
+  }
+
+  const suffixMatch = spec.match(/^(.+)-(low|medium|high|xhigh)$/i);
+  if (suffixMatch) {
+    const base = suffixMatch[1];
+    const currentSuffix = suffixMatch[2].toLowerCase();
+    const familyEfforts = RESOLVED_FAMILY_EFFORTS.get(base.toLowerCase());
+    if (familyEfforts) {
+      if (effort && familyEfforts.has(effort)) {
+        return { model: `${base}-${effort}`, effort };
+      }
+      if (effort === "max" && familyEfforts.has("xhigh")) {
+        return { model: `${base}-xhigh`, effort };
+      }
+      return { model: spec, effort: effort || currentSuffix };
+    }
   }
 
   return { model: spec, effort };
@@ -184,7 +205,12 @@ export function parseModelDirective({ texts = [], labels = [] } = {}) {
   }
 
   if (!pickedModel || !pickedEffort) {
-    const normalizedLabels = (Array.isArray(labels) ? labels : [])
+    const rawLabelList = Array.isArray(labels)
+      ? labels
+      : Array.isArray(labels?.nodes)
+        ? labels.nodes
+        : [];
+    const normalizedLabels = rawLabelList
       .map((l) => (typeof l === "string" ? l : l?.name || ""))
       .map((s) => s.trim())
       .filter(Boolean);
@@ -247,19 +273,79 @@ export function resolveModelSelection({
   }
 
   if (isResume) {
+    const labelDirective = parseModelDirective({ labels: issueLabels });
+    const prevLabelModel = String(existingSession?.resolvedLabelModel || "").trim();
+    const prevLabelEffort = normalizeEffort(existingSession?.resolvedLabelEffort);
+    const labelModelChanged = Boolean(
+      labelDirective.model && labelDirective.model !== prevLabelModel
+    );
+    const labelModelCleared = Boolean(!labelDirective.model && prevLabelModel);
+    const labelModelUnsetButFresh = Boolean(labelDirective.model && !prevLabelModel);
+    const sessionFromComment = existingSession?.resolvedModelSource === "comment";
+
     const prevModel = String(existingSession?.resolvedModel || "").trim();
     const prevEffort = normalizeEffort(existingSession?.resolvedEffort);
-    const resumeEffort = commentDirective.effort || prevEffort || normalizeEffort(launcherConfig?.defaultEffort);
-    if (prevModel) {
-      const norm = normalizeModelSpec(prevModel, resumeEffort);
+    const cfgModel =
+      (typeof project?.model === "string" && project.model.trim()) ||
+      (typeof projectsConfig?.defaultModel === "string" && projectsConfig.defaultModel.trim()) ||
+      (typeof launcherConfig?.defaultModel === "string" && launcherConfig.defaultModel.trim()) ||
+      "";
+    const cfgEffort =
+      normalizeEffort(project?.effort) ||
+      normalizeEffort(projectsConfig?.defaultEffort) ||
+      normalizeEffort(launcherConfig?.defaultEffort);
+
+    const activeLabelEffort = labelModelCleared
+      ? ""
+      : labelDirective.effort && (labelDirective.effort !== prevLabelEffort || !sessionFromComment)
+        ? labelDirective.effort
+        : "";
+    const resumeEffort =
+      commentDirective.effort ||
+      activeLabelEffort ||
+      (labelModelCleared ? cfgEffort : "") ||
+      prevEffort ||
+      cfgEffort;
+
+    if (
+      labelDirective.model &&
+      (labelModelChanged || labelModelUnsetButFresh || !sessionFromComment)
+    ) {
+      const targetEffort =
+        commentDirective.effort ||
+        (labelDirective.effort || resumeEffort);
+      const norm = normalizeModelSpec(labelDirective.model, targetEffort);
       return {
         model: norm.model,
         effort: norm.effort,
-        source: commentDirective.effort ? "comment-effort+session" : "session",
+        source: "label",
       };
     }
-    if (launcherConfig?.defaultModel) {
-      const norm = normalizeModelSpec(launcherConfig.defaultModel, resumeEffort);
+
+    if (labelModelCleared && cfgModel) {
+      const norm = normalizeModelSpec(cfgModel, resumeEffort);
+      return {
+        model: norm.model,
+        effort: norm.effort,
+        source: "default",
+      };
+    }
+
+    if (prevModel) {
+      const norm = normalizeModelSpec(prevModel, resumeEffort);
+      const source = commentDirective.effort
+        ? "comment-effort+session"
+        : activeLabelEffort && activeLabelEffort !== prevEffort
+          ? "label-effort+session"
+          : "session";
+      return {
+        model: norm.model,
+        effort: norm.effort,
+        source,
+      };
+    }
+    if (cfgModel) {
+      const norm = normalizeModelSpec(cfgModel, resumeEffort);
       return {
         model: norm.model,
         effort: norm.effort,

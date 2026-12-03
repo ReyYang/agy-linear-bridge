@@ -14,7 +14,9 @@ import {
 import { LinearClient } from "../linear-client.mjs";
 import {
   createSessionCallbackToken,
+  isAutomatedActor,
   parseAgentSessionEvent,
+  sanitizeOutgoingMentions,
   verifyLinearWebhook,
   verifySessionCallbackToken,
 } from "../webhook.mjs";
@@ -109,20 +111,36 @@ function resolveEnvConfig(env) {
       ? Math.max(0, Number(rawMaxReviewRounds) || 0)
       : 3;
 
+  const parseScopes = (raw) =>
+    String(raw || "read,write,app:assignable,app:mentionable")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const authMode =
+    env.LINEAR_AUTH_MODE === "client_credentials" ? "client_credentials" : "oauth";
+
   return {
     linear: {
       clientId: String(env.LINEAR_CLIENT_ID || "").trim(),
       clientSecret: String(env.LINEAR_CLIENT_SECRET || "").trim(),
       webhookSecret: String(env.LINEAR_WEBHOOK_SECRET || "").trim(),
-      oauthScopes: String(
-        env.LINEAR_OAUTH_SCOPES || "read,write,app:assignable,app:mentionable"
-      )
-        .split(/[,\s]+/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      authMode: env.LINEAR_AUTH_MODE === "client_credentials" ? "client_credentials" : "oauth",
+      oauthScopes: parseScopes(env.LINEAR_OAUTH_SCOPES),
+      authMode,
       webhookMaxAgeMs: 300_000,
     },
+    macLinear: {
+      clientId: String(env.MAC_LINEAR_CLIENT_ID || "").trim(),
+      clientSecret: String(env.MAC_LINEAR_CLIENT_SECRET || "").trim(),
+      webhookSecret: String(env.MAC_LINEAR_WEBHOOK_SECRET || "").trim(),
+      oauthScopes: parseScopes(env.MAC_LINEAR_OAUTH_SCOPES || env.LINEAR_OAUTH_SCOPES),
+      authMode,
+      webhookMaxAgeMs: 300_000,
+    },
+    knownAppUserIds: String(env.LINEAR_KNOWN_APP_USER_IDS || "")
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
     github: {
       webhookSecret: String(env.GITHUB_WEBHOOK_SECRET || "").trim(),
       ciAutoFix: String(env.GITHUB_CI_AUTO_FIX || "true").toLowerCase() !== "false",
@@ -208,6 +226,89 @@ function buildSessionCallback(publicBaseUrl, secret, agentSessionId) {
   };
 }
 
+function sanitizeActivityContent(content) {
+  if (!content || typeof content !== "object") {
+    return content;
+  }
+  if (typeof content.body !== "string") {
+    return content;
+  }
+  return {
+    ...content,
+    body: sanitizeOutgoingMentions(content.body),
+  };
+}
+
+function createAppRegistry({ cfg, env, fetchImpl, nowFn }) {
+  const buildApp = ({ appKey, target, linearConfig, tokenKey, startPath, callbackPath }) => {
+    const tokenStore = new D1TokenStore(env.DB, { nowFn, key: tokenKey });
+    const tokenManager = new LinearTokenManager({
+      linearConfig,
+      tokenStore,
+      fetchImpl,
+      nowFn,
+    });
+    const linearClient = new LinearClient({ tokenManager, fetchImpl });
+    return {
+      appKey,
+      target,
+      linearConfig,
+      tokenKey,
+      startPath,
+      callbackPath,
+      tokenStore,
+      tokenManager,
+      linearClient,
+      callbackSecret: linearConfig.webhookSecret || linearConfig.clientSecret,
+    };
+  };
+
+  return {
+    cloud: buildApp({
+      appKey: "cloud",
+      target: "cloud",
+      linearConfig: cfg.linear,
+      tokenKey: "linear_oauth_token",
+      startPath: "/oauth/start",
+      callbackPath: "/oauth/callback",
+    }),
+    mac: buildApp({
+      appKey: "mac",
+      target: "mac",
+      linearConfig: cfg.macLinear,
+      tokenKey: "linear_oauth_token:mac",
+      startPath: "/apps/mac/oauth/start",
+      callbackPath: "/apps/mac/oauth/callback",
+    }),
+  };
+}
+
+function resolveAppForSession(apps, session) {
+  const key = String(session?.appKey || session?.target || "cloud").trim().toLowerCase();
+  return apps[key] || apps.cloud;
+}
+
+function parseAppRoute(pathname) {
+  if (pathname === "/oauth/start") return { appKey: "cloud", action: "oauth_start" };
+  if (pathname === "/oauth/callback") return { appKey: "cloud", action: "oauth_callback" };
+  if (pathname === "/webhooks/linear" || pathname === "/oauth/callback/webhooks/linear") {
+    return { appKey: "cloud", action: "webhook_linear" };
+  }
+  const match = pathname.match(/^\/apps\/([^/]+)\/(oauth\/start|oauth\/callback|webhooks\/linear)$/);
+  if (match) {
+    return {
+      appKey: String(match[1]).trim().toLowerCase(),
+      action:
+        match[2] === "oauth/start"
+          ? "oauth_start"
+          : match[2] === "oauth/callback"
+            ? "oauth_callback"
+            : "webhook_linear",
+    };
+  }
+  return null;
+}
+
 function scheduleBackground(ctx, promise) {
   const guarded = Promise.resolve(promise).catch((err) => {
     logError("edge_background_error", {
@@ -240,23 +341,29 @@ export function createEdgeWorkerHandler({
     try {
       const cfg = resolveEnvConfig(env);
       const publicBaseUrl = resolvePublicBaseUrl(env, url);
-      const tokenStore = new D1TokenStore(env.DB, { nowFn });
       const stateStore = new D1OAuthStateStore(env.DB, { nowFn });
       const store = new D1BridgeStore(env.DB, { nowFn });
-      const tokenManager = new LinearTokenManager({
-        linearConfig: cfg.linear,
-        tokenStore,
-        fetchImpl,
-        nowFn,
-      });
-      const linearClient = new LinearClient({ tokenManager, fetchImpl });
+      const apps = createAppRegistry({ cfg, env, fetchImpl, nowFn });
 
       if (request.method === "GET" && url.pathname === "/health") {
-        const [hasToken, sessionsCount, pendingJobsCount, runnerStatus] = await Promise.all([
-          tokenManager.hasToken(),
+        const [
+          hasCloudToken,
+          hasMacToken,
+          sessionsCount,
+          pendingJobsCount,
+          cloudPendingJobs,
+          macPendingJobs,
+          cloudRunnerStatus,
+          macRunnerStatus,
+        ] = await Promise.all([
+          apps.cloud.tokenManager.hasToken(),
+          apps.mac.tokenManager.hasToken(),
           store.countSessions(),
           store.countPendingJobs(),
-          store.getRunnerStatus(),
+          store.countPendingJobs({ target: "cloud" }),
+          store.countPendingJobs({ target: "mac" }),
+          store.getRunnerStatus({ target: "cloud" }),
+          store.getRunnerStatus({ target: "mac" }),
         ]);
 
         return Response.json({
@@ -270,82 +377,113 @@ export function createEdgeWorkerHandler({
             (cfg.pmWebhook.url && cfg.pmWebhook.secret) || cfg.pmWebhook.routes.length > 0
           ),
           pmWebhookRoutesCount: cfg.pmWebhook.routes.length,
-          hasToken: Boolean(hasToken),
+          hasToken: Boolean(hasCloudToken),
           sessionsCount,
           pendingJobsCount,
-          projectsCount: runnerStatus.projectsCount,
-          activeWatchers: runnerStatus.activeWatchers,
-          runnerOnline: runnerStatus.online,
-          runnerLastSeenAt: runnerStatus.lastSeenAt,
-        });
-      }
-
-      if (request.method === "GET" && url.pathname === "/oauth/start") {
-        if (!cfg.linear.clientId || !publicBaseUrl) {
-          return Response.json(
-            {
-              ok: false,
-              error: "LINEAR_CLIENT_ID and PUBLIC_BASE_URL must be configured first",
+          projectsCount: cloudRunnerStatus.projectsCount,
+          activeWatchers: cloudRunnerStatus.activeWatchers,
+          runnerOnline: cloudRunnerStatus.online,
+          runnerLastSeenAt: cloudRunnerStatus.lastSeenAt,
+          apps: {
+            cloud: {
+              authConfigured: Boolean(cfg.linear.clientId && cfg.linear.clientSecret),
+              webhookConfigured: Boolean(cfg.linear.webhookSecret),
+              hasToken: Boolean(hasCloudToken),
+              pendingJobsCount: cloudPendingJobs,
+              runnerOnline: cloudRunnerStatus.online,
+              runnerLastSeenAt: cloudRunnerStatus.lastSeenAt,
+              projectsCount: cloudRunnerStatus.projectsCount,
+              activeWatchers: cloudRunnerStatus.activeWatchers,
             },
-            { status: 500 }
-          );
-        }
-        const state = await stateStore.create({ createdAt: nowFn() });
-        const redirectUri = `${publicBaseUrl}/oauth/callback`;
-        const authUrl = buildAuthorizeUrl({
-          clientId: cfg.linear.clientId,
-          redirectUri,
-          scopes: cfg.linear.oauthScopes,
-          state,
+            mac: {
+              authConfigured: Boolean(cfg.macLinear.clientId && cfg.macLinear.clientSecret),
+              webhookConfigured: Boolean(cfg.macLinear.webhookSecret),
+              hasToken: Boolean(hasMacToken),
+              pendingJobsCount: macPendingJobs,
+              runnerOnline: macRunnerStatus.online,
+              runnerLastSeenAt: macRunnerStatus.lastSeenAt,
+              projectsCount: macRunnerStatus.projectsCount,
+              activeWatchers: macRunnerStatus.activeWatchers,
+            },
+          },
         });
-        return Response.redirect(authUrl, 302);
       }
 
-      if (request.method === "GET" && url.pathname === "/oauth/callback") {
-        const oauthError = url.searchParams.get("error");
-        if (oauthError) {
-          const desc = url.searchParams.get("error_description") || oauthError;
-          return htmlResponse(400, `<h1>Linear Authorization Failed</h1><p>${escapeHtml(desc)}</p>`);
+      const appRoute = parseAppRoute(url.pathname);
+      if (appRoute) {
+        const app = apps[appRoute.appKey];
+        if (!app) {
+          return Response.json({ ok: false, error: `Unknown app "${appRoute.appKey}"` }, { status: 404 });
         }
 
-        const code = url.searchParams.get("code");
-        const state = url.searchParams.get("state");
-        const stateMeta = state ? await stateStore.consume(state) : null;
-        if (!code || !stateMeta) {
-          return htmlResponse(
-            400,
-            "<h1>Invalid or Expired OAuth State</h1><p>Please revisit /oauth/start.</p>"
-          );
-        }
-
-        const redirectUri = `${publicBaseUrl}/oauth/callback`;
-        const tokenResp = await exchangeCodeFn({
-          clientId: cfg.linear.clientId,
-          clientSecret: cfg.linear.clientSecret,
-          redirectUri,
-          code,
-          fetchImpl,
-        });
-        await tokenManager.saveInitialOAuthToken(tokenResp);
-
-        let viewerInfo = null;
-        try {
-          viewerInfo = await linearClient.getViewer();
-        } catch (err) {
-          logError("oauth_viewer_warning", {
-            error: err instanceof Error ? err.message : String(err),
+        if (request.method === "GET" && appRoute.action === "oauth_start") {
+          if (!app.linearConfig.clientId || !publicBaseUrl) {
+            const prefix = app.appKey === "mac" ? "MAC_LINEAR_CLIENT_ID" : "LINEAR_CLIENT_ID";
+            return Response.json(
+              {
+                ok: false,
+                error: `${prefix} and PUBLIC_BASE_URL must be configured first`,
+              },
+              { status: 500 }
+            );
+          }
+          const state = await stateStore.create({ appKey: app.appKey, createdAt: nowFn() });
+          const redirectUri = `${publicBaseUrl}${app.callbackPath}`;
+          const authUrl = buildAuthorizeUrl({
+            clientId: app.linearConfig.clientId,
+            redirectUri,
+            scopes: app.linearConfig.oauthScopes,
+            state,
           });
+          return Response.redirect(authUrl, 302);
         }
 
-        const viewer = viewerInfo?.viewer;
-        const org = viewerInfo?.organization;
-        return htmlResponse(
-          200,
-          `<!doctype html>
+        if (request.method === "GET" && appRoute.action === "oauth_callback") {
+          const oauthError = url.searchParams.get("error");
+          if (oauthError) {
+            const desc = url.searchParams.get("error_description") || oauthError;
+            return htmlResponse(400, `<h1>Linear Authorization Failed</h1><p>${escapeHtml(desc)}</p>`);
+          }
+
+          const code = url.searchParams.get("code");
+          const state = url.searchParams.get("state");
+          const stateMeta = state ? await stateStore.consume(state) : null;
+          if (!code || !stateMeta || (stateMeta.appKey && stateMeta.appKey !== app.appKey)) {
+            return htmlResponse(
+              400,
+              `<h1>Invalid or Expired OAuth State</h1><p>Please revisit ${escapeHtml(app.startPath)}.</p>`
+            );
+          }
+
+          const redirectUri = `${publicBaseUrl}${app.callbackPath}`;
+          const tokenResp = await exchangeCodeFn({
+            clientId: app.linearConfig.clientId,
+            clientSecret: app.linearConfig.clientSecret,
+            redirectUri,
+            code,
+            fetchImpl,
+          });
+          await app.tokenManager.saveInitialOAuthToken(tokenResp);
+
+          let viewerInfo = null;
+          try {
+            viewerInfo = await app.linearClient.getViewer();
+          } catch (err) {
+            logError("oauth_viewer_warning", {
+              appKey: app.appKey,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+
+          const viewer = viewerInfo?.viewer;
+          const org = viewerInfo?.organization;
+          return htmlResponse(
+            200,
+            `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Linear Agent Installed</title></head>
+<head><meta charset="utf-8"><title>Linear Agent Installed (${escapeHtml(app.appKey)})</title></head>
 <body style="font-family: system-ui, sans-serif; max-width: 640px; margin: 48px auto; line-height: 1.6;">
-  <h1>✅ Linear Agent Installed on Cloudflare Edge</h1>
+  <h1>✅ Linear Agent Installed on Cloudflare Edge (<code>${escapeHtml(app.appKey)}</code>)</h1>
   <ul>
     <li><strong>Workspace</strong>: ${escapeHtml(org?.name || org?.urlKey || "unknown")}</li>
     <li><strong>Agent Name</strong>: ${escapeHtml(viewer?.name || "unknown")}</li>
@@ -353,78 +491,97 @@ export function createEdgeWorkerHandler({
     <li><strong>App Actor</strong>: ${escapeHtml(String(viewer?.app ?? "unknown"))}</li>
     <li><strong>User ID</strong>: <code>${escapeHtml(viewer?.id || "unknown")}</code></li>
   </ul>
-  <p>OAuth token saved to Cloudflare D1. Start your outbound runner with <code>npm run runner</code>.</p>
+  <p>OAuth token saved to Cloudflare D1 (<code>${escapeHtml(app.tokenKey)}</code>). Start your outbound runner with target <code>${escapeHtml(app.target)}</code>.</p>
 </body>
 </html>`
-        );
-      }
-
-      if (
-        request.method === "POST" &&
-        (url.pathname === "/webhooks/linear" ||
-          url.pathname === "/oauth/callback/webhooks/linear")
-      ) {
-        const deliveryId = request.headers.get("linear-delivery") || "";
-        const rawBody = await readBoundedBytes(request);
-        let payload;
-        try {
-          payload = JSON.parse(rawBody.toString("utf8"));
-        } catch {
-          return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
-        }
-
-        const verification = verifyLinearWebhook({
-          rawBody,
-          signatureHeader: request.headers.get("linear-signature"),
-          payload,
-          webhookSecret: cfg.linear.webhookSecret,
-          maxAgeMs: cfg.linear.webhookMaxAgeMs,
-          nowMs: nowFn(),
-        });
-
-        if (!verification.ok) {
-          logError("linear_webhook_rejected", {
-            status: verification.status,
-            reason: verification.reason,
-            deliveryId,
-          });
-          return Response.json(
-            { ok: false, error: verification.reason },
-            { status: verification.status }
           );
         }
 
-        if (deliveryId) {
-          const isNew = await store.markDeliverySeen(`linear:${deliveryId}`, "linear");
-          if (!isNew) {
-            return Response.json({ ok: true, accepted: false, duplicate: true });
+        if (request.method === "POST" && appRoute.action === "webhook_linear") {
+          const deliveryId = request.headers.get("linear-delivery") || "";
+          const rawBody = await readBoundedBytes(request);
+          let payload;
+          try {
+            payload = JSON.parse(rawBody.toString("utf8"));
+          } catch {
+            return Response.json({ ok: false, error: "Invalid JSON body" }, { status: 400 });
           }
-        }
 
-        const event = parseAgentSessionEvent(payload);
-        logInfo("linear_webhook_accepted", {
-          accepted: Boolean(event),
-          action: event?.action || null,
-          isStopSignal: Boolean(event?.isStopSignal),
-          agentSessionId: event?.agentSessionId || null,
-          issueIdentifier: event?.issue?.identifier || null,
-        });
-
-        if (event) {
-          const bg = processLinearWebhookOnEdge({
-            event,
-            store,
-            linearClient,
-            publicBaseUrl,
-            callbackSecret: cfg.linear.webhookSecret || cfg.linear.clientSecret,
-            runnerConfigured: Boolean(cfg.runnerSecret),
-            nowFn,
+          const verification = verifyLinearWebhook({
+            rawBody,
+            signatureHeader: request.headers.get("linear-signature"),
+            payload,
+            webhookSecret: app.linearConfig.webhookSecret,
+            maxAgeMs: app.linearConfig.webhookMaxAgeMs,
+            nowMs: nowFn(),
           });
-          const maybeAwait = scheduleBackground(ctx, bg);
-          if (maybeAwait) await maybeAwait;
-        }
 
-        return Response.json({ ok: true, accepted: Boolean(event) });
+          if (!verification.ok) {
+            logError("linear_webhook_rejected", {
+              appKey: app.appKey,
+              status: verification.status,
+              reason: verification.reason,
+              deliveryId,
+            });
+            return Response.json(
+              { ok: false, error: verification.reason },
+              { status: verification.status }
+            );
+          }
+
+          if (deliveryId) {
+            const isNew = await store.markDeliverySeen(
+              `linear:${app.appKey}:${deliveryId}`,
+              `linear:${app.appKey}`
+            );
+            if (!isNew) {
+              return Response.json({ ok: true, accepted: false, duplicate: true });
+            }
+          }
+
+          const event = parseAgentSessionEvent(payload);
+          if (
+            event &&
+            !event.isStopSignal &&
+            isAutomatedActor(event.triggerActor, cfg.knownAppUserIds)
+          ) {
+            logInfo("linear_webhook_ignored_non_human_actor", {
+              appKey: app.appKey,
+              agentSessionId: event.agentSessionId,
+              actorId: event.triggerActor?.id || null,
+              actorEmail: event.triggerActor?.email || null,
+            });
+            return Response.json({
+              ok: true,
+              accepted: false,
+              ignored: "non_human_actor",
+            });
+          }
+
+          logInfo("linear_webhook_accepted", {
+            appKey: app.appKey,
+            accepted: Boolean(event),
+            action: event?.action || null,
+            isStopSignal: Boolean(event?.isStopSignal),
+            agentSessionId: event?.agentSessionId || null,
+            issueIdentifier: event?.issue?.identifier || null,
+          });
+
+          if (event) {
+            const bg = processLinearWebhookOnEdge({
+              event,
+              app,
+              store,
+              publicBaseUrl,
+              runnerConfigured: Boolean(cfg.runnerSecret),
+              nowFn,
+            });
+            const maybeAwait = scheduleBackground(ctx, bg);
+            if (maybeAwait) await maybeAwait;
+          }
+
+          return Response.json({ ok: true, accepted: Boolean(event) });
+        }
       }
 
       if (request.method === "POST" && url.pathname === "/webhooks/github") {
@@ -477,9 +634,8 @@ export function createEdgeWorkerHandler({
             ghEvent,
             cfg,
             store,
-            linearClient,
+            apps,
             publicBaseUrl,
-            callbackSecret: cfg.linear.webhookSecret || cfg.linear.clientSecret,
             fetchImpl,
             pmWebhookOptions,
           });
@@ -502,7 +658,7 @@ export function createEdgeWorkerHandler({
             rawSessionId: activityMatch[1],
             cfg,
             store,
-            linearClient,
+            apps,
             fetchImpl,
             ctx,
             pmWebhookOptions,
@@ -527,8 +683,7 @@ export function createEdgeWorkerHandler({
             url,
             cfg,
             store,
-            tokenStore,
-            linearClient,
+            apps,
             fetchImpl,
             ctx,
             pmWebhookOptions,
@@ -553,20 +708,22 @@ export function createEdgeWorkerHandler({
 
 async function processLinearWebhookOnEdge({
   event,
+  app,
   store,
-  linearClient,
   publicBaseUrl,
-  callbackSecret,
   runnerConfigured,
   nowFn,
 }) {
   const { agentSessionId, action } = event;
+  const { linearClient, callbackSecret, target, appKey } = app;
   const existing = await store.getSession(agentSessionId);
 
   if (event.isStopSignal) {
     await store.cancelPendingJobsForSession(agentSessionId);
     const issueIdentifier = existing?.issueIdentifier || event.issue?.identifier || null;
     await store.upsertSession(agentSessionId, {
+      appKey: existing?.appKey || appKey,
+      target: existing?.target || target,
       issueId: existing?.issueId || event.issue?.id || null,
       issueIdentifier,
       status: "stopped",
@@ -578,6 +735,7 @@ async function processLinearWebhookOnEdge({
       await store.enqueueJob({
         agentSessionId,
         kind: "stop_session",
+        target: existing?.target || target,
         payload: {
           agentSessionId,
           conversationId: existing.agyConversationId,
@@ -601,11 +759,36 @@ async function processLinearWebhookOnEdge({
   }
 
   const issueLabel = event.issue?.identifier || event.issue?.title || agentSessionId;
-  const runnerStatus = await store.getRunnerStatus();
+  const guardKey = String(event.issue?.id || event.issue?.identifier || agentSessionId).trim();
+  const guard = await store.checkAndRecordIssueDispatch({
+    issueKey: guardKey,
+    appKey,
+    windowMs: 600_000,
+    maxDispatches: 6,
+  });
+  if (!guard.allowed) {
+    logError("linear_dispatch_circuit_breaker", {
+      appKey,
+      issueKey: guardKey,
+      agentSessionId,
+      count: guard.count,
+      limit: guard.limit,
+    });
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "response",
+        body: `⚠️ Anti-loop circuit breaker tripped: reached ${guard.limit} dispatches for ${issueLabel} within 10 minutes. Stopping automatic execution.`,
+      },
+    });
+    return;
+  }
 
+  const runnerStatus = await store.getRunnerStatus({ target });
+  const runnerNoun = target === "mac" ? "Mac Runner" : "Runner";
   const ackBody = runnerStatus.online
     ? `Working on ${issueLabel}...`
-    : `Queued on Cloudflare Edge (Runner is currently offline or asleep — ${issueLabel} will launch automatically when Runner reconnects)...`;
+    : `Queued on Cloudflare Edge (${runnerNoun} is currently offline or asleep — ${issueLabel} will launch automatically when ${runnerNoun} reconnects)...`;
 
   await safeCreateActivity(linearClient, {
     agentSessionId,
@@ -615,7 +798,7 @@ async function processLinearWebhookOnEdge({
 
   let issueContext = event.issue || {};
   const isFollowUp = Boolean(action === "prompted" && existing?.agyConversationId);
-  if (!isFollowUp && event.issue?.id) {
+  if (event.issue?.id) {
     try {
       const detailed = await linearClient.getIssueContext(event.issue.id);
       if (detailed) {
@@ -624,6 +807,7 @@ async function processLinearWebhookOnEdge({
     } catch (err) {
       logError("edge_issue_context_warning", {
         issueId: event.issue.id,
+        appKey,
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -633,6 +817,8 @@ async function processLinearWebhookOnEdge({
     String(issueContext?.branchName || existing?.suggestedBranchName || "").trim() || null;
 
   await store.upsertSession(agentSessionId, {
+    appKey,
+    target,
     issueId: issueContext?.id || existing?.issueId || event.issue?.id || null,
     issueIdentifier:
       issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
@@ -646,6 +832,7 @@ async function processLinearWebhookOnEdge({
   await store.enqueueJob({
     agentSessionId,
     kind: "dispatch_linear",
+    target,
     payload: {
       event,
       issueContext,
@@ -658,9 +845,8 @@ async function processGitHubWebhookOnEdge({
   ghEvent,
   cfg,
   store,
-  linearClient,
+  apps,
   publicBaseUrl,
-  callbackSecret,
   fetchImpl = fetch,
   pmWebhookOptions = {},
 }) {
@@ -675,6 +861,8 @@ async function processGitHubWebhookOnEdge({
     return;
   }
 
+  const app = resolveAppForSession(apps, session);
+  const { linearClient, callbackSecret, target } = app;
   const agentSessionId = session.linearSessionId;
   if (session.status === "stopped") {
     return;
@@ -826,6 +1014,7 @@ async function processGitHubWebhookOnEdge({
     await store.enqueueJob({
       agentSessionId,
       kind: "github_feedback",
+      target,
       payload: {
         ghEvent,
         attempts,
@@ -925,6 +1114,7 @@ async function processGitHubWebhookOnEdge({
     await store.enqueueJob({
       agentSessionId,
       kind: "github_feedback",
+      target,
       payload: {
         ghEvent,
         attempts,
@@ -940,7 +1130,7 @@ async function handleCloudSessionCallback({
   rawSessionId,
   cfg,
   store,
-  linearClient,
+  apps,
   fetchImpl = fetch,
   ctx = null,
   pmWebhookOptions = {},
@@ -955,7 +1145,9 @@ async function handleCloudSessionCallback({
     return Response.json({ ok: false, error: "Missing agentSessionId" }, { status: 400 });
   }
 
-  const callbackSecret = cfg.linear.webhookSecret || cfg.linear.clientSecret;
+  const existingSession = await store.getSession(agentSessionId);
+  const app = resolveAppForSession(apps, existingSession);
+  const { linearClient, callbackSecret } = app;
   if (!callbackSecret) {
     return Response.json(
       { ok: false, error: "Callback signing secret is not configured" },
@@ -973,7 +1165,6 @@ async function handleCloudSessionCallback({
     );
   }
 
-  const existingSession = await store.getSession(agentSessionId);
   if (existingSession?.status === "stopped") {
     return Response.json(
       { ok: false, stopped: true, error: "Session has been stopped" },
@@ -1077,9 +1268,10 @@ async function handleCloudSessionCallback({
     });
   }
 
+  const sanitizedContent = sanitizeActivityContent(content);
   const act = await linearClient.createAgentActivity({
     agentSessionId,
-    content,
+    content: sanitizedContent,
     ephemeral: typeof payload.ephemeral === "boolean" ? payload.ephemeral : undefined,
   });
 
@@ -1130,8 +1322,7 @@ async function handleRunnerApi({
   url,
   cfg,
   store,
-  tokenStore,
-  linearClient,
+  apps,
   fetchImpl = fetch,
   ctx = null,
   pmWebhookOptions = {},
@@ -1148,11 +1339,23 @@ async function handleRunnerApi({
 
   if (url.pathname === "/api/runner/poll") {
     const runnerId = String(body.runnerId || "local-runner");
-    await store.recordRunnerHeartbeat({
-      runnerId,
-      activeWatchers: Number(body.activeWatchers || 0),
-      projectsCount: Number(body.projectsCount || 0),
-    });
+    const targets = Array.from(
+      new Set(
+        (Array.isArray(body.targets) && body.targets.length > 0 ? body.targets : ["cloud"])
+          .map((t) => String(t || "").trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    const activeTargets = targets.length > 0 ? targets : ["cloud"];
+
+    for (const tgt of activeTargets) {
+      await store.recordRunnerHeartbeat({
+        runnerId,
+        activeWatchers: Number(body.activeWatchers || 0),
+        projectsCount: Number(body.projectsCount || 0),
+        target: tgt,
+      });
+    }
 
     if (Array.isArray(body.activeJobIds) && body.activeJobIds.length > 0) {
       await store.extendJobLeases({
@@ -1164,6 +1367,7 @@ async function handleRunnerApi({
     const rawJobs = await store.claimJobs({
       runnerId,
       maxJobs: body.maxJobs !== undefined ? Number(body.maxJobs) : 2,
+      targets: activeTargets,
     });
     const jobs = [];
     for (const job of rawJobs) {
@@ -1232,6 +1436,7 @@ async function handleRunnerApi({
     let sessionAlreadyTerminal = false;
     if (agentSessionId) {
       const current = await store.getSession(agentSessionId);
+      const sessionApp = resolveAppForSession(apps, current);
       if (current?.status === "stopped") {
         sessionStopped = true;
         const newConv = body.sessionPatch?.agyConversationId;
@@ -1243,6 +1448,7 @@ async function handleRunnerApi({
           await store.enqueueJob({
             agentSessionId,
             kind: "stop_session",
+            target: current?.target || sessionApp.target,
             payload: {
               agentSessionId,
               conversationId: newConv,
@@ -1302,14 +1508,14 @@ async function handleRunnerApi({
             }
           }
           if (!skipSessionUpdate) {
-            await safeUpdateSession(linearClient, {
+            await safeUpdateSession(sessionApp.linearClient, {
               id: agentSessionId,
               ...updatePayload,
             });
           }
         }
         if (!sessionAlreadyTerminal && body.linearActivity && typeof body.linearActivity === "object") {
-          await safeCreateActivity(linearClient, {
+          await safeCreateActivity(sessionApp.linearClient, {
             agentSessionId,
             ...body.linearActivity,
           });
@@ -1350,6 +1556,7 @@ async function handleRunnerApi({
   if (proxyActMatch) {
     const agentSessionId = decodeURIComponent(proxyActMatch[1]).trim();
     const current = await store.getSession(agentSessionId);
+    const sessionApp = resolveAppForSession(apps, current);
     if (current?.status === "stopped") {
       return Response.json(
         { ok: false, stopped: true, error: "Session has been stopped" },
@@ -1361,16 +1568,16 @@ async function handleRunnerApi({
       await store.upsertSession(agentSessionId, body.sessionPatch);
     }
     if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
-      await safeUpdateSession(linearClient, {
+      await safeUpdateSession(sessionApp.linearClient, {
         id: agentSessionId,
         ...body.sessionUpdate,
       });
     }
     let agentActivityId = null;
     if (body.activity && typeof body.activity === "object") {
-      const act = await linearClient.createAgentActivity({
+      const act = await sessionApp.linearClient.createAgentActivity({
         agentSessionId,
-        content: body.activity.content,
+        content: sanitizeActivityContent(body.activity.content),
         ephemeral: body.activity.ephemeral,
       });
       agentActivityId = act?.agentActivity?.id || null;
@@ -1408,7 +1615,8 @@ async function handleRunnerApi({
   if (url.pathname === "/api/runner/bootstrap") {
     let tokenImported = false;
     if (body.token && typeof body.token === "object" && body.token.accessToken) {
-      await tokenStore.save(body.token);
+      const targetApp = resolveAppForSession(apps, body);
+      await targetApp.tokenStore.save(body.token);
       tokenImported = true;
     }
     let sessionsImported = 0;
@@ -1428,7 +1636,10 @@ async function handleRunnerApi({
 
 async function safeCreateActivity(linearClient, args) {
   try {
-    return await linearClient.createAgentActivity(args);
+    const safeArgs = args?.content
+      ? { ...args, content: sanitizeActivityContent(args.content) }
+      : args;
+    return await linearClient.createAgentActivity(safeArgs);
   } catch (err) {
     logError("edge_create_activity_failed", {
       agentSessionId: args.agentSessionId,

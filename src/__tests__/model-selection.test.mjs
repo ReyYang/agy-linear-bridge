@@ -337,3 +337,125 @@ test("EventDispatcher forwards comment model selection on new launch and follow-
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("normalizeModelSpec rewrites full-model effort and parseModelDirective unwraps GraphQL label nodes", () => {
+  assert.deepEqual(normalizeModelSpec("gemini-4-neon-medium", "high"), {
+    model: "gemini-4-neon-high",
+    effort: "high",
+  });
+
+  assert.deepEqual(
+    parseModelDirective({
+      labels: {
+        nodes: [
+          { id: "lbl-1", name: "model:opus" },
+          { id: "lbl-2", name: "effort:medium" },
+          { id: "lbl-3", name: "Improvement" },
+        ],
+      },
+    }),
+    {
+      model: "claude-opus-5-5-medium",
+      effort: "medium",
+      source: "label",
+    }
+  );
+});
+
+test("resolveModelSelection handles mid-thread label switches, preserves unchanged comment override, and falls back to projectsConfig.defaultModel", () => {
+  const projectsConfig = {
+    defaultModel: "gemini-4-neon-medium",
+    defaultEffort: "medium",
+  };
+  const initialLabel = parseModelDirective({
+    labels: { nodes: [{ name: "model:hydrogen" }, { name: "effort:low" }] },
+  });
+
+  // 1) Label changed mid-thread -> overrides previous session model & effort
+  assert.deepEqual(
+    resolveModelSelection({
+      commentText: "继续排查",
+      issueLabels: { nodes: [{ name: "model:opus" }, { name: "effort:high" }] },
+      projectsConfig,
+      existingSession: {
+        resolvedModel: initialLabel.model,
+        resolvedEffort: initialLabel.effort,
+        resolvedModelSource: "label",
+        resolvedLabelModel: initialLabel.model,
+        resolvedLabelEffort: initialLabel.effort,
+      },
+      isResume: true,
+    }),
+    {
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      source: "label",
+    }
+  );
+
+  // Also verify neon + effort:xhigh label switch
+  assert.deepEqual(
+    resolveModelSelection({
+      commentText: "继续排查",
+      issueLabels: { nodes: [{ name: "model:neon" }, { name: "effort:xhigh" }] },
+      projectsConfig,
+      existingSession: {
+        resolvedModel: initialLabel.model,
+        resolvedEffort: initialLabel.effort,
+        resolvedModelSource: "label",
+        resolvedLabelModel: initialLabel.model,
+        resolvedLabelEffort: initialLabel.effort,
+      },
+      isResume: true,
+    }),
+    {
+      model: "gemini-4-neon-xhigh",
+      effort: "xhigh",
+      source: "label",
+    }
+  );
+
+  // 2) Label unchanged while session had comment override -> preserves comment override
+  assert.deepEqual(
+    resolveModelSelection({
+      commentText: "继续按刚才方案实现",
+      issueLabels: { nodes: [{ name: "model:hydrogen" }, { name: "effort:low" }] },
+      projectsConfig,
+      existingSession: {
+        resolvedModel: "claude-opus-5-5-high",
+        resolvedEffort: "high",
+        resolvedModelSource: "comment",
+        resolvedLabelModel: initialLabel.model,
+        resolvedLabelEffort: initialLabel.effort,
+      },
+      isResume: true,
+    }),
+    {
+      model: "claude-opus-5-5-high",
+      effort: "high",
+      source: "session",
+    }
+  );
+
+  // 3) Previous session used label, and label was removed mid-thread -> falls back to projectsConfig default
+  assert.deepEqual(
+    resolveModelSelection({
+      commentText: "继续",
+      issueLabels: { nodes: [] },
+      projectsConfig,
+      existingSession: {
+        resolvedModel: initialLabel.model,
+        resolvedEffort: initialLabel.effort,
+        resolvedModelSource: "label",
+        resolvedLabelModel: initialLabel.model,
+        resolvedLabelEffort: initialLabel.effort,
+      },
+      isResume: true,
+    }),
+    {
+      model: "gemini-4-neon-medium",
+      effort: "medium",
+      source: "default",
+    }
+  );
+});

@@ -129,6 +129,8 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     return {
       defaultRemoteProject: "",
       defaultMode: "accept-edits",
+      allowedLocalRoots: [],
+      deniedPathPatterns: [],
       projects: [],
     };
   }
@@ -144,6 +146,8 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     defaultLocalBridgeUrl: String(parsed.defaultLocalBridgeUrl || "").trim(),
     defaultLocalCwd: String(parsed.defaultLocalCwd || "").trim(),
     defaultLocalSession: String(parsed.defaultLocalSession || "").trim(),
+    allowedLocalRoots: normalizeList(parsed.allowedLocalRoots),
+    deniedPathPatterns: normalizeList(parsed.deniedPathPatterns),
     projects: projects.map((p) => ({
       key: String(p.key || ""),
       name: String(p.name || p.key || ""),
@@ -221,10 +225,20 @@ export function loadConfig(
   rootDir = path.resolve(import.meta.dirname, ".."),
   env = process.env
 ) {
-  const envFile = path.join(rootDir, ".env");
+  const rawEnvFile = String(env.AGY_BRIDGE_ENV_FILE || "").trim();
+  const envFile = rawEnvFile
+    ? path.isAbsolute(rawEnvFile)
+      ? rawEnvFile
+      : path.resolve(rootDir, rawEnvFile)
+    : path.join(rootDir, ".env");
   loadDotEnv(envFile, env);
 
-  const projectsFile = path.join(rootDir, "config", "projects.json");
+  const rawProjectsFile = String(env.PROJECTS_CONFIG_PATH || "").trim();
+  const projectsFile = rawProjectsFile
+    ? path.isAbsolute(rawProjectsFile)
+      ? rawProjectsFile
+      : path.resolve(rootDir, rawProjectsFile)
+    : path.join(rootDir, "config", "projects.json");
   const projectsExampleFile = path.join(rootDir, "config", "projects.example.json");
   const projectsConfig = loadProjectsConfig(projectsFile, projectsExampleFile);
 
@@ -351,6 +365,13 @@ export function loadConfig(
         .replace(/\/+$/, ""),
       runnerSecret: String(env.RUNNER_SHARED_SECRET || "").trim(),
       runnerId: String(env.RUNNER_ID || "").trim(),
+      targets: (() => {
+        const parsedTargets = String(env.RUNNER_TARGETS || "cloud")
+          .split(/[,\s]+/)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        return parsedTargets.length > 0 ? parsedTargets : ["cloud"];
+      })(),
       pollIntervalMs,
       activePollIntervalMs,
       idlePollIntervalMs,

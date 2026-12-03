@@ -11,6 +11,9 @@ cloudflared-*.json
 dist/
 node_modules/
 config/projects.json
+config/projects.*.json
+!config/projects.example.json
+!config/projects.local-agent.json
 .DS_Store
 __pycache__/
 *.py[cod]

@@ -49,8 +49,13 @@ export default defineConfig({
       LINEAR_CLIENT_SECRET: bindings.secret(),
       LINEAR_WEBHOOK_SECRET: bindings.secret(),
       RUNNER_SHARED_SECRET: bindings.secret(),
-      ...(process.env.GITHUB_WEBHOOK_SECRET
-        ? { GITHUB_WEBHOOK_SECRET: bindings.secret() }
+      GITHUB_WEBHOOK_SECRET: bindings.secret(),
+      ...(process.env.ENABLE_MAC_APP_SECRETS === "true" || process.env.MAC_LINEAR_CLIENT_ID
+        ? {
+            MAC_LINEAR_CLIENT_ID: bindings.secret(),
+            MAC_LINEAR_CLIENT_SECRET: bindings.secret(),
+            MAC_LINEAR_WEBHOOK_SECRET: bindings.secret(),
+          }
         : {}),
       ...(process.env.PM_WEBHOOK_URL
         ? { PM_WEBHOOK_URL: bindings.text(process.env.PM_WEBHOOK_URL) }

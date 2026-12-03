@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import test from "node:test";
-import { EdgeRunner, resolveDefaultLocalBridgeEnvPaths } from "../runner.mjs";
+import {
+  assertAllowedLocalCwd,
+  EdgeRunner,
+  resolveDefaultLocalBridgeEnvPaths,
+} from "../runner.mjs";
 
 test("EdgeRunner executes execution=local projects via local agy bridge and resumes follow-ups", async () => {
   const prevToken = process.env.LOCAL_AGY_BRIDGE_TOKEN;
@@ -395,5 +400,177 @@ test("EdgeRunner execution=local loads WORKFLOW.md from localCwd and never poiso
     fs.rmSync(tmpDir, { recursive: true, force: true });
     if (prevToken === undefined) delete process.env.LOCAL_AGY_BRIDGE_TOKEN;
     else process.env.LOCAL_AGY_BRIDGE_TOKEN = prevToken;
+  }
+});
+
+test("assertAllowedLocalCwd enforces personal allowlist and blocks denied repo patterns", () => {
+  const prevDenied = process.env.LOCAL_DENIED_PATH_PATTERNS;
+  process.env.LOCAL_DENIED_PATH_PATTERNS = "corp-beta";
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-allow-")));
+  const appDir = path.join(tmpRoot, "personal-app");
+  const subDir = path.join(appDir, "Sources");
+  const outsideDir = path.join(tmpRoot, "other");
+  const corpAlphaDir = path.join(appDir, "corp-alpha");
+  const corpBetaDir = path.join(tmpRoot, "corp-beta-repo");
+  const customDenied = path.join(appDir, "secret-corp");
+  fs.mkdirSync(subDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  try {
+    const cfg = {
+      allowedLocalRoots: [appDir],
+      deniedPathPatterns: ["corp-alpha", "secret-corp"],
+    };
+
+    assert.equal(assertAllowedLocalCwd(appDir, cfg), appDir);
+    assert.equal(assertAllowedLocalCwd(subDir, cfg), subDir);
+
+    assert.throws(
+      () => assertAllowedLocalCwd(appDir, { allowedLocalRoots: [] }),
+      /allowedLocalRoots is empty/
+    );
+    assert.throws(
+      () => assertAllowedLocalCwd(outsideDir, cfg),
+      /outside allowedLocalRoots/
+    );
+    assert.throws(
+      () => assertAllowedLocalCwd(corpAlphaDir, cfg),
+      /restricted pattern "corp-alpha"/
+    );
+    assert.throws(
+      () => assertAllowedLocalCwd(corpBetaDir, { allowedLocalRoots: [tmpRoot] }),
+      /restricted pattern "corp-beta"/
+    );
+    assert.throws(
+      () => assertAllowedLocalCwd(customDenied, cfg),
+      /restricted pattern "secret-corp"/
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    if (prevDenied === undefined) delete process.env.LOCAL_DENIED_PATH_PATTERNS;
+    else process.env.LOCAL_DENIED_PATH_PATTERNS = prevDenied;
+  }
+});
+
+test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medium and switches model/effort on follow-up label change", async () => {
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-local-cli-")));
+  const repoDir = path.join(tmpDir, "personal-app");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const spawned = [];
+  const spawnImpl = (bin, args, opts) => {
+    spawned.push({ bin, args, opts });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    queueMicrotask(() => {
+      const payload = {
+        conversation_id: "mac-conv-1",
+        status: "SUCCESS",
+        response: spawned.length === 1 ? "MAC_OK\n" : "MAC_FOLLOWUP_OPUS\n",
+      };
+      child.stdout.emit("data", JSON.stringify(payload));
+      child.emit("close", 0);
+    });
+    return child;
+  };
+
+  const completeCalls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (String(url).includes("/complete")) {
+      completeCalls.push(body);
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    const runner = new EdgeRunner({
+      config: {
+        publicBaseUrl: "https://edge.example.com",
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret", targets: ["mac"] },
+        launcher: { agyBin: "/usr/local/bin/agy", remoteMode: "accept-edits", disableG1Credits: true },
+        router: { mode: "rules" },
+        projectsConfig: {
+          defaultExecution: "local-cli",
+          defaultMode: "accept-edits",
+          defaultModel: "gemini-4-neon-medium",
+          defaultEffort: "medium",
+          allowedLocalRoots: [repoDir],
+          deniedPathPatterns: ["corp-alpha", "corp-beta"],
+          projects: [
+            {
+              key: "personal-app",
+              name: "personal-app",
+              execution: "local-cli",
+              mode: "accept-edits",
+              localCwd: repoDir,
+              linear: { projectNames: ["personal-app"], labels: ["personal-app"] },
+            },
+          ],
+        },
+      },
+      fetchImpl,
+      spawnImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runner._handleLinearDispatchJob(
+      "job-cli-1",
+      "sess-cli-1",
+      {
+        event: { action: "created", promptBody: "Check core module" },
+        issueContext: {
+          id: "iss-eng-6",
+          identifier: "ENG-6",
+          title: "Module check",
+          project: { name: "personal-app" },
+          labels: { nodes: [{ name: "personal-app" }] },
+        },
+      },
+      null
+    );
+
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].bin, "/usr/local/bin/agy");
+    assert.equal(spawned[0].opts.cwd, repoDir);
+    assert.ok(spawned[0].args.includes("--output-format"));
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--output-format") + 1], "json");
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--model") + 1], "gemini-4-neon-medium");
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--effort") + 1], "medium");
+    assert.equal(completeCalls.length, 1);
+    assert.equal(completeCalls[0].linearActivity.content.body, "MAC_OK");
+    assert.equal(completeCalls[0].sessionPatch.agyConversationId, "mac-conv-1");
+
+    // Follow-up with switched labels model:opus + effort:high
+    await runner._handleLinearDispatchJob(
+      "job-cli-2",
+      "sess-cli-1",
+      {
+        event: { action: "prompted", promptBody: "Re-review with opus" },
+        issueContext: {
+          id: "iss-eng-6",
+          identifier: "ENG-6",
+          title: "Module check",
+          project: { name: "personal-app" },
+          labels: { nodes: [{ name: "personal-app" }, { name: "model:opus" }, { name: "effort:high" }] },
+        },
+      },
+      completeCalls[0].sessionPatch
+    );
+
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[1].args[spawned[1].args.indexOf("--model") + 1], "claude-opus-5-5-high");
+    assert.equal(spawned[1].args[spawned[1].args.indexOf("--effort") + 1], "high");
+    assert.equal(spawned[1].args[spawned[1].args.indexOf("--conversation") + 1], "mac-conv-1");
+    assert.equal(completeCalls[1].linearActivity.content.body, "MAC_FOLLOWUP_OPUS");
+    assert.equal(completeCalls[1].sessionPatch.resolvedModel, "claude-opus-5-5-high");
+    assert.equal(completeCalls[1].sessionPatch.resolvedLabelEffort, "high");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createEdgeWorkerHandler, notifyPmWebhook } from "../edge/worker.mjs";
-import { D1BridgeStore } from "../edge/d1-store.mjs";
+import { D1BridgeStore, ensureEdgeSchema } from "../edge/d1-store.mjs";
 import { EdgeRunner } from "../runner.mjs";
 
 /**
@@ -1679,4 +1679,400 @@ test("Edge Worker enforces GITHUB_MAX_REVIEW_ROUNDS cap and rejects callbacks wi
   assert.equal(await store.countPendingJobs(), 1);
   assert.equal(linearActivities.at(-1).content.type, "elicitation");
   assert.match(linearActivities.at(-1).content.body, /maxReviewRounds=1/);
+});
+
+test("ensureEdgeSchema migrates legacy runner_jobs without target column", async () => {
+  const db = createSqliteD1Binding();
+  await db
+    .prepare(
+      `CREATE TABLE runner_jobs (
+        id TEXT PRIMARY KEY,
+        agent_session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        claimed_by TEXT,
+        lease_until INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )`
+    )
+    .run();
+
+  await ensureEdgeSchema(db);
+  const cols = await db.prepare("PRAGMA table_info(runner_jobs)").all();
+  const targetCol = cols.results.find((c) => c.name === "target");
+  assert.ok(targetCol, "expected ALTER TABLE migration to add target column");
+
+  const store = new D1BridgeStore(db);
+  await store.enqueueJob({
+    agentSessionId: "ase-mig-1",
+    kind: "dispatch_linear",
+    target: "mac",
+    payload: { hello: "mac" },
+  });
+  assert.equal(await store.countPendingJobs({ target: "cloud" }), 0);
+  assert.equal(await store.countPendingJobs({ target: "mac" }), 1);
+
+  const cloudClaim = await store.claimJobs({ runnerId: "r-cloud", targets: ["cloud"] });
+  assert.equal(cloudClaim.length, 0);
+  const macClaim = await store.claimJobs({ runnerId: "r-mac", targets: ["mac"] });
+  assert.equal(macClaim.length, 1);
+  assert.equal(macClaim[0].agentSessionId, "ase-mig-1");
+});
+
+test("Edge Worker 3-layer anti-loop guards: drops automated actors, breaks 6-dispatch/10m loops, and sanitizes outgoing mentions", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const nowFn = () => nowMs;
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "lin-cid",
+    LINEAR_CLIENT_SECRET: "lin-csec",
+    LINEAR_WEBHOOK_SECRET: "lin-wh-sec",
+    RUNNER_SHARED_SECRET: "runner-super-secret",
+  };
+  const linearActivities = [];
+  const fetchMock = async (url, init) => {
+    if (String(url) === "https://api.linear.app/graphql") {
+      const { query, variables } = JSON.parse(init.body);
+      if (query.includes("IssueContext")) {
+        return Response.json({
+          data: {
+            issue: {
+              id: variables.id,
+              identifier: "ENG-99",
+              title: "Anti-loop check",
+              labels: { nodes: [] },
+            },
+          },
+        });
+      }
+      if (query.includes("AgentActivityCreate")) {
+        linearActivities.push(variables.input);
+        return Response.json({
+          data: {
+            agentActivityCreate: {
+              success: true,
+              agentActivity: { id: `act-${linearActivities.length}` },
+            },
+          },
+        });
+      }
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const background = [];
+  const edgeHandler = createEdgeWorkerHandler({ fetchImpl: fetchMock, nowFn });
+  const callEdge = async (urlPath, init = {}) => {
+    const res = await edgeHandler(new Request(`https://bridge.example.com${urlPath}`, init), env, {
+      waitUntil(p) {
+        background.push(p);
+      },
+    });
+    while (background.length > 0) {
+      await Promise.all(background.splice(0, background.length));
+    }
+    return res;
+  };
+
+  // Seed Linear OAuth token
+  await callEdge("/api/runner/bootstrap", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer runner-super-secret",
+    },
+    body: JSON.stringify({
+      token: {
+        accessToken: "lin-tok",
+        refreshToken: "lin-ref",
+        expiresAt: nowMs + 3_600_000,
+        authMode: "oauth",
+      },
+    }),
+  });
+
+  // Layer 1: Non-human/app actor webhook is ignored without enqueueing
+  const botPayload = {
+    type: "AgentSessionEvent",
+    action: "created",
+    webhookTimestamp: nowMs - 1_000,
+    agentSession: {
+      id: "ase-bot-1",
+      creator: { id: "bot-1", app: true, email: "codex@oauthapp.linear.app", name: "Codex" },
+      issue: { id: "iss-99", identifier: "ENG-99", title: "Anti-loop check" },
+    },
+  };
+  const botRaw = Buffer.from(JSON.stringify(botPayload), "utf8");
+  const botRes = await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-bot-1",
+      "Linear-Signature": signLinear("lin-wh-sec", botRaw),
+    },
+    body: botRaw,
+  });
+  assert.equal(botRes.status, 200);
+  assert.deepEqual(await botRes.json(), {
+    ok: true,
+    accepted: false,
+    ignored: "non_human_actor",
+  });
+  const store = new D1BridgeStore(db, { nowFn });
+  assert.equal(await store.countPendingJobs(), 0);
+
+  // Layer 2: 6 human dispatches on ENG-99 pass, 7th within 10m trips circuit breaker
+  for (let i = 1; i <= 7; i++) {
+    nowMs += 1_000;
+    const p = {
+      type: "AgentSessionEvent",
+      action: "created",
+      webhookTimestamp: nowMs,
+      agentSession: {
+        id: `ase-loop-${i}`,
+        creator: { id: "human-1", name: "Alice", app: false },
+        issue: { id: "iss-99", identifier: "ENG-99", title: "Anti-loop check" },
+      },
+    };
+    const raw = Buffer.from(JSON.stringify(p), "utf8");
+    const r = await callEdge("/webhooks/linear", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Linear-Delivery": `del-loop-${i}`,
+        "Linear-Signature": signLinear("lin-wh-sec", raw),
+      },
+      body: raw,
+    });
+    assert.equal(r.status, 200);
+  }
+  assert.equal(await store.countPendingJobs(), 6);
+  const breakerAct = linearActivities.find((a) =>
+    a.content?.body?.includes("Anti-loop circuit breaker tripped")
+  );
+  assert.ok(breakerAct, "expected circuit breaker warning activity");
+  assert.match(breakerAct.content.body, /reached 6 dispatches/);
+
+  // Layer 3: Outgoing activity mentions are sanitized before hitting Linear GraphQL
+  const actRes = await callEdge("/api/runner/sessions/ase-loop-1/activity", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer runner-super-secret",
+    },
+    body: JSON.stringify({
+      activity: {
+        content: {
+          type: "response",
+          body: "Done. Ping [Bot](https://linear.app/acme-workspace/profiles/bot) next.",
+        },
+      },
+    }),
+  });
+  assert.equal(actRes.status, 200);
+  const lastAct = linearActivities.at(-1);
+  assert.ok(!lastAct.content.body.includes("linear.app/acme-workspace/profiles/bot"));
+  assert.ok(lastAct.content.body.includes("`@bot`"));
+});
+
+test("Edge Worker multi-app /apps/mac isolation, /health apps.{cloud,mac}, and follow-up getIssueContext refresh", async () => {
+  const db = createSqliteD1Binding();
+  let nowMs = 1_760_000_000_000;
+  const nowFn = () => nowMs;
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cloud-cid",
+    LINEAR_CLIENT_SECRET: "cloud-csec",
+    LINEAR_WEBHOOK_SECRET: "cloud-wh-sec",
+    MAC_LINEAR_CLIENT_ID: "mac-cid",
+    MAC_LINEAR_CLIENT_SECRET: "mac-csec",
+    MAC_LINEAR_WEBHOOK_SECRET: "mac-wh-sec",
+    RUNNER_SHARED_SECRET: "runner-super-secret",
+  };
+
+  let labelSeq = 0;
+  const issueContextCalls = [];
+  const fetchMock = async (url, init) => {
+    if (String(url) === "https://api.linear.app/graphql") {
+      const { query, variables } = JSON.parse(init.body);
+      if (query.includes("IssueContext")) {
+        issueContextCalls.push({ auth: init.headers.Authorization, id: variables.id });
+        labelSeq += 1;
+        const labelNodes =
+          labelSeq === 1
+            ? [{ id: "l1", name: "sample-app" }, { id: "l2", name: "model:neon" }]
+            : [{ id: "l1", name: "sample-app" }, { id: "l3", name: "model:opus" }, { id: "l4", name: "effort:high" }];
+        return Response.json({
+          data: {
+            issue: {
+              id: variables.id,
+              identifier: "ENG-6",
+              title: "Mac task",
+              labels: { nodes: labelNodes },
+            },
+          },
+        });
+      }
+      if (query.includes("AgentActivityCreate")) {
+        return Response.json({
+          data: { agentActivityCreate: { success: true, agentActivity: { id: "act-mac-1" } } },
+        });
+      }
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const background = [];
+  const edgeHandler = createEdgeWorkerHandler({ fetchImpl: fetchMock, nowFn });
+  const callEdge = async (urlPath, init = {}) => {
+    const res = await edgeHandler(new Request(`https://bridge.example.com${urlPath}`, init), env, {
+      waitUntil(p) {
+        background.push(p);
+      },
+    });
+    while (background.length > 0) {
+      await Promise.all(background.splice(0, background.length));
+    }
+    return res;
+  };
+
+  // Seed separate cloud and mac tokens
+  await callEdge("/api/runner/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+    body: JSON.stringify({
+      target: "cloud",
+      token: { accessToken: "cloud-tok", refreshToken: "r1", expiresAt: nowMs + 3_600_000, authMode: "oauth" },
+    }),
+  });
+  await callEdge("/api/runner/bootstrap", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+    body: JSON.stringify({
+      target: "mac",
+      token: { accessToken: "mac-tok", refreshToken: "r2", expiresAt: nowMs + 3_600_000, authMode: "oauth" },
+    }),
+  });
+
+  // 1) Initial webhook sent to /apps/mac/webhooks/linear
+  const createdRaw = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "created",
+      webhookTimestamp: nowMs,
+      agentSession: {
+        id: "ase-mac-1",
+        creator: { id: "h1", name: "Alice", app: false },
+        issue: { id: "iss-eng-6", identifier: "ENG-6", title: "Mac task" },
+      },
+    }),
+    "utf8"
+  );
+  const macWhRes = await callEdge("/apps/mac/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-mac-1",
+      "Linear-Signature": signLinear("mac-wh-sec", createdRaw),
+    },
+    body: createdRaw,
+  });
+  assert.equal(macWhRes.status, 200);
+  assert.deepEqual(await macWhRes.json(), { ok: true, accepted: true });
+
+  // Cloud runner poll gets 0 jobs AND marks cloud runnerOnline=true
+  const cloudPoll = await (
+    await callEdge("/api/runner/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+      body: JSON.stringify({ runnerId: "cloud-runner-1", targets: ["cloud"], waitMs: 0 }),
+    })
+  ).json();
+  assert.equal(cloudPoll.jobs.length, 0);
+
+  const healthBeforeMacPoll = await (await callEdge("/health")).json();
+  assert.equal(healthBeforeMacPoll.apps.cloud.hasToken, true);
+  assert.equal(healthBeforeMacPoll.apps.cloud.pendingJobsCount, 0);
+  assert.equal(healthBeforeMacPoll.apps.cloud.runnerOnline, true);
+  assert.equal(healthBeforeMacPoll.apps.mac.hasToken, true);
+  assert.equal(healthBeforeMacPoll.apps.mac.pendingJobsCount, 1);
+  assert.equal(healthBeforeMacPoll.apps.mac.runnerOnline, false);
+
+  // Mac runner poll claims the mac job and marks mac runnerOnline=true
+  const macPoll = await (
+    await callEdge("/api/runner/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+      body: JSON.stringify({ runnerId: "macbook", targets: ["mac"], waitMs: 0 }),
+    })
+  ).json();
+  assert.equal(macPoll.jobs.length, 1);
+  assert.equal(macPoll.jobs[0].agentSessionId, "ase-mac-1");
+
+  const healthAfterMacPoll = await (await callEdge("/health")).json();
+  assert.equal(healthAfterMacPoll.apps.mac.runnerOnline, true);
+  assert.equal(healthAfterMacPoll.apps.mac.pendingJobsCount, 1);
+
+  // Complete initial mac job with conversationId so follow-up enters isFollowUp=true
+  await callEdge(`/api/runner/jobs/${macPoll.jobs[0].id}/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+    body: JSON.stringify({
+      status: "completed",
+      agentSessionId: "ase-mac-1",
+      sessionPatch: { execution: "local-cli", agyConversationId: "conv-mac-1", status: "complete" },
+    }),
+  });
+
+  const healthAfterMacComplete = await (await callEdge("/health")).json();
+  assert.equal(healthAfterMacComplete.apps.mac.pendingJobsCount, 0);
+
+  // 2) Follow-up prompted webhook must STILL fetch fresh getIssueContext labels!
+  nowMs += 2_000;
+  const followRaw = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      webhookTimestamp: nowMs,
+      agentSession: {
+        id: "ase-mac-1",
+        creator: { id: "h1", name: "Alice", app: false },
+        issue: { id: "iss-eng-6", identifier: "ENG-6", title: "Mac task" },
+      },
+      agentActivity: { content: { type: "prompt", body: "Continue with new label" } },
+    }),
+    "utf8"
+  );
+  const followWh = await callEdge("/apps/mac/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-mac-2",
+      "Linear-Signature": signLinear("mac-wh-sec", followRaw),
+    },
+    body: followRaw,
+  });
+  assert.equal(followWh.status, 200);
+  assert.equal(issueContextCalls.length, 2);
+  assert.equal(issueContextCalls[1].auth, "Bearer mac-tok");
+
+  const followPoll = await (
+    await callEdge("/api/runner/poll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer runner-super-secret" },
+      body: JSON.stringify({ runnerId: "macbook", targets: ["mac"], waitMs: 0 }),
+    })
+  ).json();
+  assert.equal(followPoll.jobs.length, 1);
+  assert.deepEqual(
+    followPoll.jobs[0].payload.issueContext.labels.nodes.map((n) => n.name),
+    ["sample-app", "model:opus", "effort:high"]
+  );
 });

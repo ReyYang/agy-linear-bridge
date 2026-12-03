@@ -41,6 +41,7 @@ export const EDGE_SCHEMA_STATEMENTS = [
     id TEXT PRIMARY KEY,
     agent_session_id TEXT NOT NULL,
     kind TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT 'cloud',
     status TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -58,7 +59,19 @@ export const EDGE_SCHEMA_STATEMENTS = [
     created_at INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_seen_deliveries_created_at ON seen_deliveries(created_at)`,
+  `CREATE TABLE IF NOT EXISTS issue_dispatch_guard (
+    id TEXT PRIMARY KEY,
+    issue_key TEXT NOT NULL,
+    app_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_issue_dispatch_guard ON issue_dispatch_guard(issue_key, created_at)`,
 ];
+
+function normalizeTarget(value, fallback = "cloud") {
+  const clean = String(value || "").trim().toLowerCase();
+  return clean || fallback;
+}
 
 const DEFAULT_DELIVERY_RETENTION_MS = 86_400_000;
 const DEFAULT_DELIVERY_PRUNE_INTERVAL_MS = 600_000;
@@ -88,12 +101,28 @@ export async function ensureEdgeSchema(db) {
   }
   let ready = schemaReadyByDb.get(db);
   if (!ready) {
-    ready = db
-      .batch(EDGE_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)))
-      .catch((err) => {
-        schemaReadyByDb.delete(db);
-        throw err;
-      });
+    ready = (async () => {
+      await db.batch(EDGE_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+      // Safe migration for pre-existing live D1 `runner_jobs` tables lacking `target`.
+      try {
+        await db
+          .prepare("ALTER TABLE runner_jobs ADD COLUMN target TEXT NOT NULL DEFAULT 'cloud'")
+          .run();
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (!/duplicate column|already exists/i.test(msg)) {
+          throw err;
+        }
+      }
+      await db
+        .prepare(
+          "CREATE INDEX IF NOT EXISTS idx_runner_jobs_target ON runner_jobs(target, status, lease_until, created_at)"
+        )
+        .run();
+    })().catch((err) => {
+      schemaReadyByDb.delete(db);
+      throw err;
+    });
     schemaReadyByDb.set(db, ready);
   }
   await ready;
@@ -177,16 +206,17 @@ function rowToSession(row) {
  * D1-backed OAuth token store compatible with `LinearTokenManager`.
  */
 export class D1TokenStore {
-  constructor(db, { nowFn = Date.now } = {}) {
+  constructor(db, { nowFn = Date.now, key = "linear_oauth_token" } = {}) {
     this.db = db;
     this.nowFn = nowFn;
+    this.key = String(key || "linear_oauth_token");
   }
 
   async load() {
     await ensureEdgeSchema(this.db);
     const row = await this.db
       .prepare("SELECT value_json FROM kv_state WHERE key = ?")
-      .bind("linear_oauth_token")
+      .bind(this.key)
       .first();
     return row ? parseJsonSafe(row.value_json, null) : null;
   }
@@ -202,7 +232,7 @@ export class D1TokenStore {
            value_json = excluded.value_json,
            updated_at = excluded.updated_at`
       )
-      .bind("linear_oauth_token", JSON.stringify(tokenData), now)
+      .bind(this.key, JSON.stringify(tokenData), now)
       .run();
     return tokenData;
   }
@@ -211,7 +241,7 @@ export class D1TokenStore {
     await ensureEdgeSchema(this.db);
     await this.db
       .prepare("DELETE FROM kv_state WHERE key = ?")
-      .bind("linear_oauth_token")
+      .bind(this.key)
       .run();
   }
 }
@@ -420,7 +450,9 @@ export class D1BridgeStore {
 
     return (res?.results || [])
       .map(rowToSession)
-      .filter((s) => s && s.agyConversationId && s.execution !== "local")
+      .filter(
+        (s) => s && s.agyConversationId && s.execution !== "local" && s.execution !== "local-cli"
+      )
       .slice(0, safeLimit);
   }
 
@@ -585,20 +617,34 @@ export class D1BridgeStore {
     return changes > 0;
   }
 
-  async enqueueJob({ agentSessionId, kind, payload }) {
+  async enqueueJob({ agentSessionId, kind, payload, target = "cloud" }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
     const id = crypto.randomUUID();
+    const cleanTarget = normalizeTarget(target);
     await this.db
       .prepare(
         `INSERT INTO runner_jobs (
-          id, agent_session_id, kind, status, payload_json, attempts,
+          id, agent_session_id, kind, target, status, payload_json, attempts,
           claimed_by, lease_until, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, 'pending', ?, 0, NULL, NULL, NULL, ?, ?)`
+        ) VALUES (?, ?, ?, ?, 'pending', ?, 0, NULL, NULL, NULL, ?, ?)`
       )
-      .bind(id, String(agentSessionId), String(kind), JSON.stringify(payload ?? {}), now, now)
+      .bind(
+        id,
+        String(agentSessionId),
+        String(kind),
+        cleanTarget,
+        JSON.stringify(payload ?? {}),
+        now,
+        now
+      )
       .run();
-    return { id, agentSessionId: String(agentSessionId), kind: String(kind) };
+    return {
+      id,
+      agentSessionId: String(agentSessionId),
+      kind: String(kind),
+      target: cleanTarget,
+    };
   }
 
   async cancelPendingJobsForSession(agentSessionId) {
@@ -626,6 +672,7 @@ export class D1BridgeStore {
       id: row.id,
       agentSessionId: row.agent_session_id,
       kind: row.kind,
+      target: row.target || "cloud",
       status: row.status,
       attempts: Number(row.attempts || 0),
       claimedBy: row.claimed_by || null,
@@ -637,15 +684,24 @@ export class D1BridgeStore {
     };
   }
 
-  async claimJobs({ runnerId, maxJobs = 2, leaseMs = 300_000 }) {
+  async claimJobs({ runnerId, maxJobs = 2, leaseMs = 300_000, targets = ["cloud"] }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
+    const targetList = Array.from(
+      new Set(
+        (Array.isArray(targets) && targets.length > 0 ? targets : ["cloud"])
+          .map((t) => normalizeTarget(t))
+          .filter(Boolean)
+      )
+    );
+    const targetPlaceholders = targetList.map(() => "?").join(", ");
     const parsedMax = Number(maxJobs);
     const stopOnly = Number.isFinite(parsedMax) && parsedMax <= 0;
     const limit = stopOnly ? 10 : Math.max(1, Math.min(10, parsedMax || 2));
     const whereClause = stopOnly
-      ? "kind = 'stop_session' AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))"
-      : `(status = 'pending' OR (status = 'claimed' AND lease_until < ?))
+      ? `target IN (${targetPlaceholders}) AND kind = 'stop_session' AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))`
+      : `target IN (${targetPlaceholders})
+         AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))
          AND (
            kind = 'stop_session'
            OR NOT EXISTS (
@@ -657,7 +713,9 @@ export class D1BridgeStore {
                AND active.id != runner_jobs.id
            )
          )`;
-    const bindArgs = stopOnly ? [now, limit * 2] : [now, now, limit * 2];
+    const bindArgs = stopOnly
+      ? [...targetList, now, limit * 2]
+      : [...targetList, now, now, limit * 2];
     const candidatesRes = await this.db
       .prepare(
         `SELECT * FROM runner_jobs
@@ -710,6 +768,7 @@ export class D1BridgeStore {
           id: row.id,
           agentSessionId: row.agent_session_id,
           kind: row.kind,
+          target: row.target || "cloud",
           attempts: Number(row.attempts || 0) + 1,
           payload: parseJsonSafe(row.payload_json, {}),
           createdAt: row.created_at,
@@ -759,8 +818,53 @@ export class D1BridgeStore {
       .run();
   }
 
-  async countPendingJobs() {
+  async checkAndRecordIssueDispatch({
+    issueKey,
+    appKey = "cloud",
+    windowMs = 600_000,
+    maxDispatches = 6,
+  }) {
+    const cleanIssue = String(issueKey || "").trim();
+    if (!cleanIssue) {
+      return { allowed: true, count: 0, limit: maxDispatches };
+    }
     await ensureEdgeSchema(this.db);
+    const now = this.nowFn();
+    const cutoff = now - Math.max(10_000, Number(windowMs) || 600_000);
+    await this.db
+      .prepare("DELETE FROM issue_dispatch_guard WHERE created_at < ?")
+      .bind(cutoff)
+      .run();
+    const row = await this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM issue_dispatch_guard WHERE issue_key = ? AND created_at >= ?"
+      )
+      .bind(cleanIssue, cutoff)
+      .first();
+    const count = Number(row?.cnt || 0);
+    if (count >= maxDispatches) {
+      return { allowed: false, count, limit: maxDispatches };
+    }
+    await this.db
+      .prepare(
+        "INSERT INTO issue_dispatch_guard (id, issue_key, app_key, created_at) VALUES (?, ?, ?, ?)"
+      )
+      .bind(crypto.randomUUID(), cleanIssue, normalizeTarget(appKey), now)
+      .run();
+    return { allowed: true, count: count + 1, limit: maxDispatches };
+  }
+
+  async countPendingJobs({ target = null } = {}) {
+    await ensureEdgeSchema(this.db);
+    if (target) {
+      const row = await this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM runner_jobs WHERE target = ? AND status IN ('pending', 'claimed')"
+        )
+        .bind(normalizeTarget(target))
+        .first();
+      return Number(row?.cnt || 0);
+    }
     const row = await this.db
       .prepare(
         "SELECT COUNT(*) AS cnt FROM runner_jobs WHERE status IN ('pending', 'claimed')"
@@ -774,16 +878,20 @@ export class D1BridgeStore {
     activeWatchers = 0,
     projectsCount = 0,
     minIntervalMs = 60_000,
+    target = "cloud",
   }) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
+    const cleanTarget = normalizeTarget(target);
+    const hbKey = cleanTarget === "cloud" ? "runner_heartbeat" : `runner_heartbeat:${cleanTarget}`;
     const normalizedRunnerId = String(runnerId || "runner");
     const normalizedWatchers = Number(activeWatchers || 0);
     const normalizedProjects = Number(projectsCount || 0);
 
     if (minIntervalMs > 0) {
       const existing = await this.db
-        .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = 'runner_heartbeat'")
+        .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = ?")
+        .bind(hbKey)
         .first();
       if (existing) {
         const prev = parseJsonSafe(existing.value_json, null);
@@ -801,32 +909,44 @@ export class D1BridgeStore {
 
     const value = {
       runnerId: normalizedRunnerId,
+      target: cleanTarget,
       lastSeenAt: new Date(now).toISOString(),
       lastSeenMs: now,
       activeWatchers: normalizedWatchers,
       projectsCount: normalizedProjects,
     };
-    await this.db
-      .prepare(
-        `INSERT INTO kv_state (key, value_json, updated_at)
-         VALUES ('runner_heartbeat', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           value_json = excluded.value_json,
-           updated_at = excluded.updated_at`
-      )
-      .bind(JSON.stringify(value), now)
-      .run();
+    const upsertSql =
+      cleanTarget === "cloud"
+        ? `INSERT INTO kv_state (key, value_json, updated_at)
+           VALUES ('runner_heartbeat', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`
+        : `INSERT INTO kv_state (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at`;
+    const stmt =
+      cleanTarget === "cloud"
+        ? this.db.prepare(upsertSql).bind(JSON.stringify(value), now)
+        : this.db.prepare(upsertSql).bind(hbKey, JSON.stringify(value), now);
+    await stmt.run();
     return value;
   }
 
-  async getRunnerStatus({ maxAgeMs = 180_000 } = {}) {
+  async getRunnerStatus({ maxAgeMs = 180_000, target = "cloud" } = {}) {
     await ensureEdgeSchema(this.db);
+    const cleanTarget = normalizeTarget(target);
+    const hbKey = cleanTarget === "cloud" ? "runner_heartbeat" : `runner_heartbeat:${cleanTarget}`;
     const row = await this.db
-      .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = 'runner_heartbeat'")
+      .prepare("SELECT value_json, updated_at FROM kv_state WHERE key = ?")
+      .bind(hbKey)
       .first();
     if (!row) {
       return {
         online: false,
+        target: cleanTarget,
         runnerId: null,
         lastSeenAt: null,
         activeWatchers: 0,
@@ -838,6 +958,7 @@ export class D1BridgeStore {
     const online = lastMs > 0 && this.nowFn() - lastMs <= maxAgeMs;
     return {
       online,
+      target: cleanTarget,
       runnerId: parsed?.runnerId || null,
       lastSeenAt: parsed?.lastSeenAt || null,
       activeWatchers: Number(parsed?.activeWatchers || 0),
