@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { ensureProjectProvisioned } from "./auto-provision.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import {
   buildDispatchPrompt,
@@ -172,6 +173,7 @@ export class EdgeRunner {
     workflowLoader = null,
     memoryClient = null,
     routeIssueFn = routeIssue,
+    provisionProjectFn = null,
     watcher = null,
     fetchImpl = fetch,
     logger = console,
@@ -216,6 +218,7 @@ export class EdgeRunner {
     this._isDefaultFetch = fetchImpl === fetch;
     this.fetchImpl = (...args) => fetchImpl(...args);
     this.routeIssueFn = routeIssueFn;
+    this.provisionProjectFn = provisionProjectFn;
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
     this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
     this.sessionMirror = new RunnerSessionMirror();
@@ -719,12 +722,54 @@ export class EdgeRunner {
       return;
     }
 
+    let effectiveProjectsConfig = projectsConfig;
+    const provisionRes = await ensureProjectProvisioned({
+      issueContext,
+      projectsConfig: effectiveProjectsConfig,
+      config: this.config,
+      provisionFn: this.provisionProjectFn,
+      logger: this.logger,
+      sendThought: async (body) => {
+        await this.linearProxy
+          .createAgentActivity({
+            agentSessionId,
+            content: { type: "thought", body },
+            ephemeral: true,
+          })
+          .catch(() => {});
+      },
+    });
+
+    if (provisionRes.status === "elicit") {
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+        sessionPatch: {
+          issueId: issueContext?.id || event.issue?.id || null,
+          issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+          status: "awaiting_clarification",
+          lastError: null,
+        },
+        linearActivity: {
+          content: {
+            type: "elicitation",
+            body: provisionRes.clarifyingQuestion,
+          },
+        },
+      });
+      return;
+    }
+
+    if (provisionRes.projectsConfig) {
+      effectiveProjectsConfig = provisionRes.projectsConfig;
+    }
+
     const decision = await this.routeIssueFn({
       issueContext,
       promptContext: [event.promptContext, event.comment?.body, event.promptBody]
         .filter(Boolean)
         .join("\n\n"),
-      projectsConfig,
+      projectsConfig: effectiveProjectsConfig,
       routerConfig: this.config.router,
       agyBin: this.config.launcher.agyBin,
       disableG1Credits: Boolean(this.config.launcher?.disableG1Credits),
@@ -827,7 +872,7 @@ export class EdgeRunner {
     const remoteProject =
       decision.remoteProject ||
       decision.project?.remoteProject ||
-      projectsConfig.defaultRemoteProject;
+      effectiveProjectsConfig.defaultRemoteProject;
 
     if (!remoteProject) {
       throw new Error(

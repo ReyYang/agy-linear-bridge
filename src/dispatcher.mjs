@@ -1,3 +1,4 @@
+import { ensureProjectProvisioned } from "./auto-provision.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import { buildReviewGroupKey, mergeExternalUrls } from "./github-webhook.mjs";
 import {
@@ -31,6 +32,7 @@ export class EventDispatcher {
     workflowLoader = null,
     memoryClient = null,
     routeIssueFn = routeIssue,
+    provisionProjectFn = null,
     logger = console,
   }) {
     this.config = config;
@@ -41,6 +43,7 @@ export class EventDispatcher {
     this.workflowLoader = workflowLoader || new WorkflowLoader({ config, logger });
     this.memoryClient = memoryClient || new HindsightMemoryClient({ config, logger });
     this.routeIssueFn = routeIssueFn;
+    this.provisionProjectFn = provisionProjectFn;
     this.logger = logger;
     this.queue = new KeyedQueue();
     this.stopRequested = new Set();
@@ -253,8 +256,45 @@ export class EventDispatcher {
 
   async _handleNewOrClarifiedDispatch(event) {
     const { agentSessionId } = event;
-    const projectsConfig = getProjectsConfig(this.config);
+    let projectsConfig = getProjectsConfig(this.config);
     const issueContext = await this._resolveIssueContext(event);
+
+    const provisionRes = await ensureProjectProvisioned({
+      issueContext,
+      projectsConfig,
+      config: this.config,
+      provisionFn: this.provisionProjectFn,
+      logger: this.logger,
+      sendThought: async (body) => {
+        await this._safeSendActivity({
+          agentSessionId,
+          content: { type: "thought", body },
+          ephemeral: true,
+        });
+      },
+    });
+
+    if (provisionRes.status === "elicit") {
+      this.sessionStore.upsert(agentSessionId, {
+        issueId: issueContext?.id || event.issue?.id || null,
+        issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+        status: "awaiting_clarification",
+        lastError: null,
+      });
+      await this._safeSendActivity({
+        agentSessionId,
+        content: {
+          type: "elicitation",
+          body: provisionRes.clarifyingQuestion,
+        },
+      });
+      return;
+    }
+
+    if (provisionRes.projectsConfig) {
+      projectsConfig = provisionRes.projectsConfig;
+    }
+
     const decision = await this.routeIssueFn({
       issueContext,
       promptContext: [event.promptContext, event.promptBody, event.comment?.body]

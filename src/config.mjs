@@ -295,6 +295,7 @@ export function loadConfig(
       launchScript: path.join(rootDir, "scripts", "launch_remote_agent.py"),
       watchScript: path.join(rootDir, "scripts", "watch_remote_agent.py"),
       cancelScript: path.join(rootDir, "scripts", "cancel_remote_agent.py"),
+      provisionScript: path.join(rootDir, "scripts", "provision_remote_projects.py"),
     },
     watcher: {
       enabled: env.WATCHER_ENABLED !== "false",
