@@ -314,19 +314,23 @@ export class RemoteAgentLauncher {
     this.semaphore = new Semaphore(config.launcher.maxConcurrentLaunches);
   }
 
-  async launchNew({ remoteProject, mode, issueIdentifier, prompt }) {
+  async launchNew({ remoteProject, mode, model = "", effort = "", issueIdentifier, prompt }) {
     return this._runLauncher({
       remoteProject,
       mode: mode || this.config.launcher.remoteMode,
+      model,
+      effort,
       tag: issueIdentifier || "dispatch",
       prompt,
     });
   }
 
-  async resume({ conversationId, mode, issueIdentifier, prompt }) {
+  async resume({ conversationId, mode, model = "", effort = "", issueIdentifier, prompt }) {
     return this._runLauncher({
       conversationId,
       mode: mode || this.config.launcher.remoteMode,
+      model,
+      effort,
       tag: issueIdentifier || "resume",
       prompt,
     });
@@ -374,7 +378,7 @@ export class RemoteAgentLauncher {
     }
   }
 
-  async _runLauncher({ remoteProject = "", conversationId = "", mode, tag, prompt }) {
+  async _runLauncher({ remoteProject = "", conversationId = "", mode, model = "", effort = "", tag, prompt }) {
     return this.semaphore.run(async () => {
       const logsDir = this.config.paths.logsDir;
       fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
@@ -398,6 +402,12 @@ export class RemoteAgentLauncher {
 
       if (mode) {
         args.push("--mode", mode);
+      }
+      if (model) {
+        args.push("--model", model);
+      }
+      if (effort) {
+        args.push("--effort", effort);
       }
       if (conversationId) {
         args.push("--conversation", conversationId);

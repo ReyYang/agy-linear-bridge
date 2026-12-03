@@ -12,6 +12,7 @@ import {
   RemoteAgentLauncher,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
+import { resolveModelSelection } from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
@@ -576,10 +577,19 @@ export class EdgeRunner {
         sessionCallback,
       });
 
+      const modelChoice = resolveModelSelection({
+        commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
+        launcherConfig: this.config.launcher,
+        existingSession: existing,
+        isResume: true,
+      });
+
       this.watcher.stop(agentSessionId);
       const launchResult = await this.launcher.resume({
         conversationId: existing.agyConversationId,
         mode: existing.resolvedMode || this.config.launcher.remoteMode,
+        ...(modelChoice.model ? { model: modelChoice.model } : {}),
+        ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
         issueIdentifier: issueIdentifier || agentSessionId,
         prompt,
       });
@@ -587,6 +597,8 @@ export class EdgeRunner {
       const convId = launchResult.conversationId || existing.agyConversationId;
       const sessionPatch = {
         agyConversationId: convId,
+        ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+        ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
         ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
         status: sessionCallback ? "active" : "resumed",
         lastError: null,
@@ -920,9 +932,25 @@ export class EdgeRunner {
       decision.project?.mode ||
       this.config.launcher.remoteMode;
 
+    const modelChoice = resolveModelSelection({
+      commentText: [event.promptBody, event.comment?.body, event.promptContext]
+        .filter(Boolean)
+        .join("\n\n"),
+      issueTitle: issueContext?.title || "",
+      issueDescription: issueContext?.description || "",
+      issueLabels: issueContext?.labels || [],
+      workflowFrontmatter: fm,
+      project: decision.project,
+      projectsConfig: effectiveProjectsConfig,
+      launcherConfig: this.config.launcher,
+      isResume: false,
+    });
+
     const launchResult = await this.launcher.launchNew({
       remoteProject,
       mode: resolvedMode,
+      ...(modelChoice.model ? { model: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
       issueIdentifier: issueContext?.identifier || agentSessionId,
       prompt,
     });
@@ -937,6 +965,8 @@ export class EdgeRunner {
       remoteProject,
       githubRepo: decision.project?.githubRepo || null,
       resolvedMode,
+      ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
       ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
@@ -1112,9 +1142,16 @@ export class EdgeRunner {
     });
 
     this.watcher.stop(agentSessionId);
+    const feedbackModel = resolveModelSelection({
+      launcherConfig: this.config.launcher,
+      existingSession: existing,
+      isResume: true,
+    });
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
+      ...(feedbackModel.model ? { model: feedbackModel.model } : {}),
+      ...(feedbackModel.effort ? { effort: feedbackModel.effort } : {}),
       issueIdentifier: existing.issueIdentifier || agentSessionId,
       prompt,
     });

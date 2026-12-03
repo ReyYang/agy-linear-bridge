@@ -138,6 +138,8 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
   return {
     defaultRemoteProject: String(parsed.defaultRemoteProject || ""),
     defaultMode: String(parsed.defaultMode || "accept-edits"),
+    defaultModel: String(parsed.defaultModel || "").trim(),
+    defaultEffort: String(parsed.defaultEffort || "").trim(),
     defaultExecution: parsed.defaultExecution ? String(parsed.defaultExecution).trim() : "remote",
     defaultLocalBridgeUrl: String(parsed.defaultLocalBridgeUrl || "").trim(),
     defaultLocalCwd: String(parsed.defaultLocalCwd || "").trim(),
@@ -153,6 +155,8 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       localTimeoutSec: p.localTimeoutSec ? Number(p.localTimeoutSec) : undefined,
       remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
       mode: p.mode ? String(p.mode) : undefined,
+      model: p.model ? String(p.model).trim() : undefined,
+      effort: p.effort ? String(p.effort).trim() : undefined,
       githubRepo: String(p.githubRepo || "").trim(),
       memoryBank: String(p.memoryBank || "").trim(),
       workflowPath: String(p.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md",
@@ -278,6 +282,8 @@ export function loadConfig(
     },
     launcher: {
       remoteMode: env.AGY_REMOTE_MODE || projectsConfig.defaultMode || "accept-edits",
+      defaultModel: String(env.AGY_DEFAULT_MODEL || projectsConfig.defaultModel || "").trim(),
+      defaultEffort: String(env.AGY_DEFAULT_EFFORT || projectsConfig.defaultEffort || "").trim(),
       maxConcurrentLaunches: Number.isFinite(maxConcurrentLaunches) ? maxConcurrentLaunches : 2,
       detachMode: env.LAUNCH_DETACH_MODE !== "false",
       disableG1Credits:
