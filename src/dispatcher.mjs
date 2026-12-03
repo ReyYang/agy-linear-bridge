@@ -6,6 +6,7 @@ import {
   buildGitHubFeedbackPrompt,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
+import { resolveModelSelection } from "./model-selection.mjs";
 import { routeIssue } from "./router.mjs";
 import { KeyedQueue } from "./store.mjs";
 import { createSessionCallbackToken } from "./webhook.mjs";
@@ -204,10 +205,19 @@ export class EventDispatcher {
       sessionCallback,
     });
 
+    const modelChoice = resolveModelSelection({
+      commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
+      launcherConfig: this.config.launcher,
+      existingSession: existing,
+      isResume: true,
+    });
+
     this.watcher?.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
+      ...(modelChoice.model ? { model: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
       issueIdentifier: issueIdentifier || agentSessionId,
       prompt,
     });
@@ -218,6 +228,8 @@ export class EventDispatcher {
     );
     this.sessionStore.upsert(agentSessionId, {
       agyConversationId: convId,
+      ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
       status: sessionCallback ? "active" : "resumed",
       lastError: null,
@@ -363,16 +375,32 @@ export class EventDispatcher {
       decision.project?.mode ||
       this.config.launcher.remoteMode;
 
+    const modelChoice = resolveModelSelection({
+      commentText: [event.promptBody, event.comment?.body, event.promptContext]
+        .filter(Boolean)
+        .join("\n\n"),
+      issueTitle: issueContext?.title || "",
+      issueDescription: issueContext?.description || "",
+      issueLabels: issueContext?.labels || [],
+      workflowFrontmatter: fm,
+      project: decision.project,
+      projectsConfig,
+      launcherConfig: this.config.launcher,
+      isResume: false,
+    });
+
     const launchResult = await this.launcher.launchNew({
       remoteProject,
       mode: resolvedMode,
+      ...(modelChoice.model ? { model: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
       issueIdentifier: issueContext?.identifier || agentSessionId,
       prompt,
     });
 
     const convId = launchResult.conversationId || null;
     this.logger.log?.(
-      `[dispatcher] Launched remote session agentSession=${agentSessionId} issue=${issueContext?.identifier || event.issue?.identifier || "-"} agyConversation=${convId || "-"} aceUvm=${launchResult.aceUvmId || "-"} resolvedRemoteProject=${launchResult.resolvedRemoteProjectName || "-"}`
+      `[dispatcher] Launched remote session agentSession=${agentSessionId} issue=${issueContext?.identifier || event.issue?.identifier || "-"} agyConversation=${convId || "-"} aceUvm=${launchResult.aceUvmId || "-"} resolvedRemoteProject=${launchResult.resolvedRemoteProjectName || "-"} model=${modelChoice.model || "default"}`
     );
 
     const initialExternalUrls = [ANTIGRAVITY_EXTERNAL_URL];
@@ -398,6 +426,8 @@ export class EventDispatcher {
         remoteProject,
         githubRepo: decision.project?.githubRepo || null,
         resolvedMode,
+        ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+        ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
         ...(memoryBank ? { memoryBank } : {}),
         ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
         ...(suggestedBranchName ? { suggestedBranchName } : {}),
@@ -422,6 +452,8 @@ export class EventDispatcher {
       remoteProject,
       githubRepo: decision.project?.githubRepo || null,
       resolvedMode,
+      ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
       ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
@@ -580,6 +612,8 @@ export class EventDispatcher {
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
+          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
+          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });
@@ -657,6 +691,8 @@ export class EventDispatcher {
         const launchResult = await this.launcher.resume({
           conversationId: latest.agyConversationId,
           mode: latest.resolvedMode || this.config.launcher.remoteMode,
+          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
+          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
           issueIdentifier: latest.issueIdentifier || agentSessionId,
           prompt,
         });

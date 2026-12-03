@@ -206,6 +206,8 @@ def main() -> int:
     parser.add_argument("--project", default="", help="Remote project ID or name for new session")
     parser.add_argument("--conversation", default="", help="Existing remote conversation ID to resume")
     parser.add_argument("--mode", default="accept-edits", help="Agent execution mode")
+    parser.add_argument("--model", default="", help="Optional model ID for agy session")
+    parser.add_argument("--effort", default="", help="Optional reasoning effort (low|medium|high|xhigh|max)")
     parser.add_argument("--prompt-file", required=True, help="UTF-8 prompt text file")
     parser.add_argument("--log-file", required=True, help="Per-dispatch CLI log file path")
     parser.add_argument("--ready-timeout", type=float, default=45.0, help="Cloud readiness timeout (s)")
@@ -233,6 +235,10 @@ def main() -> int:
         cmd.extend(["--project", args.project])
     if args.mode:
         cmd.extend(["--mode", args.mode])
+    if args.model:
+        cmd.extend(["--model", args.model])
+    if args.effort:
+        cmd.extend(["--effort", args.effort])
 
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
