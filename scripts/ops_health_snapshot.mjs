@@ -8,7 +8,8 @@
  *   gh auth status, XHigh effort, projects.json counts, disk/RAM, kit-revisions.jsonl).
  * - Pushes sanitized non-secret JSON to local viblab-dash (`POST http://127.0.0.1:8099/api/ops-health`)
  *   authenticated via `/etc/viblab-ops/push.token` (`X-Ops-Token`).
- * - Emits deduplicated alerts via `/usr/local/bin/wx-notify` (15m crit / 60m warn cooldown + RESOLVED)
+ * - Emits deduplicated alerts via `/usr/local/bin/wx-notify` (15m crit / 60m warn cooldown + RESOLVED,
+ *   with 2-consecutive-failure debounce on external transient HTTP probes)
  *   and optionally wakes OpenBot `执行助理` webhook ONLY on brand-new `crit` anomalies.
  */
 
@@ -40,6 +41,33 @@ export const DEFAULT_DASH_PUSH_URL = "http://127.0.0.1:8099/api/ops-health";
 export const PARITY_TTL_MS = 6 * 60 * 60 * 1000;
 export const CRIT_COOLDOWN_MS = 15 * 60 * 1000;
 export const WARN_COOLDOWN_MS = 60 * 60 * 1000;
+export const EXTERNAL_PROBE_DEBOUNCE_THRESHOLD = 2;
+
+/**
+ * External transient HTTP probes that require consecutive failures
+ * (streak >= EXTERNAL_PROBE_DEBOUNCE_THRESHOLD) before notifying WeChat / OpenBot.
+ * Security-critical alerts like `hindsight-access-bypass` (HTTP 200) are intentionally
+ * excluded so they always alert immediately.
+ */
+export function isDebouncedExternalProbeKey(dedupeKey) {
+  const key = String(dedupeKey || "");
+  return (
+    key === "hindsight-ui-external" ||
+    key.startsWith("worker-down:") ||
+    key === "hindsight-api-down"
+  );
+}
+
+function readStreakCount(entry) {
+  if (typeof entry === "number" && Number.isFinite(entry) && entry > 0) {
+    return Math.floor(entry);
+  }
+  if (entry && typeof entry === "object") {
+    const count = Number(entry.count);
+    if (Number.isFinite(count) && count > 0) return Math.floor(count);
+  }
+  return 0;
+}
 
 export const DEFAULT_WORKERS = [
   { id: "edge-ezios", label: "Edge Ezios", name: "agy-linear-bridge", url: "https://agy-linear.viblab.dev/health" },
@@ -667,28 +695,68 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
 }
 
 /**
- * Pure alert deduplication, cooldown, and RESOLVED state transition engine.
+ * Pure alert deduplication, external-probe debounce, cooldown, and RESOLVED state transition engine.
+ *
+ * External transient probes matching `debouncedKeyMatcher` require `debounceThreshold`
+ * consecutive failing runs before entering `activeAlerts` / `toNotify` / `newCrits`.
+ * Single transient failures are tracked in `nextFailureStreaks` and returned in `debounced`
+ * so `/api/ops-health` and logs still observe them without disturbing WeChat; once a probe
+ * recovers, its streak entry is immediately cleared.
  */
 export function computeAlertNotifications({
   anomalies,
   prevActiveAlerts = {},
+  prevFailureStreaks = {},
   nowMs = Date.now(),
   critCooldownMs = CRIT_COOLDOWN_MS,
   warnCooldownMs = WARN_COOLDOWN_MS,
+  debounceThreshold = EXTERNAL_PROBE_DEBOUNCE_THRESHOLD,
+  debouncedKeyMatcher = isDebouncedExternalProbeKey,
 }) {
+  const threshold = Math.max(1, Math.floor(Number(debounceThreshold) || 1));
   const nextActiveAlerts = {};
+  const nextFailureStreaks = {};
   const toNotify = [];
   const newCrits = [];
   const resolved = [];
+  const debounced = [];
 
   const currentKeys = new Set();
   for (const a of anomalies) {
     currentKeys.add(a.dedupeKey);
     const prev = prevActiveAlerts[a.dedupeKey];
+    const isDebouncedKey = Boolean(debouncedKeyMatcher?.(a.dedupeKey));
+    let streak = 1;
+
+    if (isDebouncedKey) {
+      const prevStreakEntry = prevFailureStreaks?.[a.dedupeKey];
+      const prevCount = readStreakCount(prevStreakEntry);
+      const baseCount = prev && prevCount < threshold ? threshold : prevCount;
+      streak = baseCount + 1;
+      const firstFailedAt =
+        prevStreakEntry && typeof prevStreakEntry === "object" && Number.isFinite(Number(prevStreakEntry.firstFailedAt))
+          ? Number(prevStreakEntry.firstFailedAt)
+          : prev && Number.isFinite(Number(prev.firstSeenAt))
+            ? Number(prev.firstSeenAt)
+            : nowMs;
+      nextFailureStreaks[a.dedupeKey] = {
+        count: streak,
+        firstFailedAt,
+        lastFailedAt: nowMs,
+        lastSummary: a.summary,
+      };
+
+      if (!prev && streak < threshold) {
+        debounced.push({ ...a, streak, threshold });
+        continue;
+      }
+    }
+
     const cooldown = a.severity === "crit" ? critCooldownMs : warnCooldownMs;
+    const streakMeta = isDebouncedKey ? { debounced: true, streak } : {};
     if (!prev) {
-      toNotify.push({ ...a, isNew: true });
-      if (a.severity === "crit") newCrits.push(a);
+      toNotify.push({ ...a, ...streakMeta, isNew: true });
+      if (a.severity === "crit") newCrits.push({ ...a, ...streakMeta });
       nextActiveAlerts[a.dedupeKey] = {
         firstSeenAt: nowMs,
         lastNotifiedAt: nowMs,
@@ -699,8 +767,8 @@ export function computeAlertNotifications({
       const upgradedToCrit = prev.severity !== "crit" && a.severity === "crit";
       const due = upgradedToCrit || nowMs - Number(prev.lastNotifiedAt || 0) >= cooldown;
       if (due) {
-        toNotify.push({ ...a, isNew: upgradedToCrit });
-        if (upgradedToCrit) newCrits.push(a);
+        toNotify.push({ ...a, ...streakMeta, isNew: upgradedToCrit });
+        if (upgradedToCrit) newCrits.push({ ...a, ...streakMeta });
       }
       nextActiveAlerts[a.dedupeKey] = {
         firstSeenAt: Number(prev.firstSeenAt || nowMs),
@@ -721,7 +789,7 @@ export function computeAlertNotifications({
     }
   }
 
-  return { nextActiveAlerts, toNotify, newCrits, resolved };
+  return { nextActiveAlerts, nextFailureStreaks, toNotify, newCrits, resolved, debounced };
 }
 
 export async function pushSnapshotToDash({
@@ -823,9 +891,10 @@ export async function runOpsHealthCollector({
   fetchImpl = fetch,
   runCmd = defaultRunCmd,
   nowMs = Date.now(),
+  debounceThreshold = EXTERNAL_PROBE_DEBOUNCE_THRESHOLD,
 } = {}) {
   const collectedAt = new Date(nowMs).toISOString();
-  const prevState = readJsonSafe(stateFile, { activeAlerts: {}, parityCache: null });
+  const prevState = readJsonSafe(stateFile, { activeAlerts: {}, failureStreaks: {}, parityCache: null });
 
   const [workers, services, hindsightUi, hindsightApi, host] = await Promise.all([
     Promise.all(DEFAULT_WORKERS.map((w) => probeWorker(w, fetchImpl))),
@@ -858,11 +927,14 @@ export async function runOpsHealthCollector({
     collectedAt,
   });
 
-  const { nextActiveAlerts, toNotify, newCrits, resolved } = computeAlertNotifications({
-    anomalies: snapshot.anomalies,
-    prevActiveAlerts: prevState?.activeAlerts || {},
-    nowMs,
-  });
+  const { nextActiveAlerts, nextFailureStreaks, toNotify, newCrits, resolved, debounced } =
+    computeAlertNotifications({
+      anomalies: snapshot.anomalies,
+      prevActiveAlerts: prevState?.activeAlerts || {},
+      prevFailureStreaks: prevState?.failureStreaks || {},
+      nowMs,
+      debounceThreshold,
+    });
 
   let pushResult = { ok: true, skipped: true };
   if (!noPush) {
@@ -876,7 +948,8 @@ export async function runOpsHealthCollector({
       const tag = toNotify.some((a) => a.severity === "crit") ? "🚨 [OPS CRIT]" : "⚠️ [OPS WARN]";
       lines.push(`${tag} VibLab 调度栈巡检异常 (${toNotify.length})`);
       for (const a of toNotify) {
-        lines.push(`- [${a.severity.toUpperCase()}] ${a.summary}`);
+        const streakSuffix = a.debounced && a.streak >= 2 ? ` [连续失败 ${a.streak} 次]` : "";
+        lines.push(`- [${a.severity.toUpperCase()}] ${a.summary}${streakSuffix}`);
       }
     }
     if (resolved.length > 0) {
@@ -899,6 +972,7 @@ export async function runOpsHealthCollector({
       updatedAt: collectedAt,
       parityCache: parity,
       activeAlerts: nextActiveAlerts,
+      failureStreaks: nextFailureStreaks,
       lastPushOk: pushResult.ok,
     });
   } catch (err) {
@@ -914,6 +988,8 @@ export async function runOpsHealthCollector({
       notified: toNotify.length,
       newCrits: newCrits.length,
       resolved: resolved.length,
+      debounced: debounced.length,
+      debouncedKeys: debounced.map((d) => `${d.dedupeKey} (${d.streak}/${d.threshold})`),
     },
   };
 }
