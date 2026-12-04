@@ -323,7 +323,7 @@ export function loadConfig(
       statusThrottleMs: Number(env.WATCHER_STATUS_THROTTLE_MS || 12_000),
       actionThrottleMs: Number(env.WATCHER_ACTION_THROTTLE_MS || 15_000),
       keepaliveMs: Number(env.WATCHER_KEEPALIVE_MS || 900_000),
-      idleGraceMs: Number(env.WATCHER_IDLE_GRACE_MS || 5_000),
+      idleGraceMs: Number(env.WATCHER_IDLE_GRACE_MS || 10_000),
       maxConcurrent: Math.max(1, Number(env.WATCHER_MAX_CONCURRENT || 4)),
       maxDurationSec: Math.max(60, Number(env.WATCHER_MAX_DURATION_SEC || 7_200)),
     },

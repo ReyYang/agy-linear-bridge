@@ -1,10 +1,19 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
+
+function computeTextHash(text) {
+  const normalized = String(text || "").trim();
+  if (!normalized) {
+    return "";
+  }
+  return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
 
 /**
  * Watches active remote Antigravity conversations in read-only mode and forwards
- * live status thoughts, tool actions, PR links, and keepalives to Linear.
- * Session completion is left entirely to Antigravity Remote's own callback.
+ * live status thoughts, tool actions, PR links, keepalives, and verbatim idle
+ * completion responses to Linear.
  */
 export class RemoteStreamWatcher {
   constructor({
@@ -39,12 +48,19 @@ export class RemoteStreamWatcher {
       statusThrottleMs: Number.isFinite(w.statusThrottleMs) ? w.statusThrottleMs : 12_000,
       actionThrottleMs: Number.isFinite(w.actionThrottleMs) ? w.actionThrottleMs : 15_000,
       keepaliveMs: Number.isFinite(w.keepaliveMs) ? w.keepaliveMs : 900_000,
+      idleGraceMs: Number.isFinite(w.idleGraceMs) ? Math.max(1_000, w.idleGraceMs) : 10_000,
       maxConcurrent: Math.max(1, Number(w.maxConcurrent || 4)),
       maxDurationSec: Math.max(60, Number(w.maxDurationSec || 7_200)),
     };
   }
 
-  start({ agentSessionId, conversationId, issueIdentifier = "", isResume = false }) {
+  start({
+    agentSessionId,
+    conversationId,
+    issueIdentifier = "",
+    isResume = false,
+    previousTextHash = "",
+  }) {
     const settings = this._watcherSettings();
     if (!settings.enabled || !agentSessionId || !conversationId) {
       return false;
@@ -70,6 +86,14 @@ export class RemoteStreamWatcher {
       return false;
     }
 
+    const existing = this.sessionStore?.get?.(agentSessionId) || null;
+    const resolvedPrevHash =
+      (typeof previousTextHash === "string" && previousTextHash.trim()) ||
+      (typeof existing?.lastMirroredTextHash === "string"
+        ? existing.lastMirroredTextHash.trim()
+        : "");
+    const idleConfirmSec = Math.max(1, Math.round(settings.idleGraceMs / 1000));
+
     const args = [
       watchScript,
       "--agy-bin",
@@ -80,9 +104,14 @@ export class RemoteStreamWatcher {
       cwd,
       "--max-seconds",
       String(settings.maxDurationSec),
+      "--idle-confirm-seconds",
+      String(idleConfirmSec),
     ];
     if (isResume) {
       args.push("--resume");
+    }
+    if (resolvedPrevHash) {
+      args.push("--previous-text-hash", resolvedPrevHash);
     }
 
     const child = this.spawnImpl(pythonBin, args, {
@@ -104,6 +133,7 @@ export class RemoteStreamWatcher {
       keepaliveTimer: null,
       killTimer: null,
       stopped: false,
+      completing: false,
     };
 
     entry.keepaliveTimer = setInterval(() => {
@@ -243,7 +273,48 @@ export class RemoteStreamWatcher {
     }
 
     if (event === "idle") {
-      // Session completion is owned by Antigravity Remote's own callback; ignore TUI idle heuristics.
+      if (entry.completing || !this._isSessionActive(agentSessionId)) {
+        return;
+      }
+      const finalText = typeof msg.finalText === "string" ? msg.finalText.trim() : "";
+      if (!finalText) {
+        return;
+      }
+      entry.completing = true;
+      if (entry.actionTimer) {
+        clearTimeout(entry.actionTimer);
+        entry.actionTimer = null;
+      }
+      entry.pendingActions.length = 0;
+
+      const resolvedHash =
+        (typeof msg.finalTextHash === "string" && msg.finalTextHash.trim()) ||
+        computeTextHash(finalText);
+
+      try {
+        await this._syncPrUrlsFromText(agentSessionId, finalText);
+        if (!this._isSessionActive(agentSessionId)) {
+          return;
+        }
+        const sent = await this._safeSendActivity({
+          agentSessionId,
+          content: {
+            type: "response",
+            body: finalText,
+          },
+          ephemeral: false,
+        });
+        if (sent) {
+          this.sessionStore?.upsert?.(agentSessionId, {
+            status: "complete",
+            lastActivityType: "response",
+            completionSource: "watcher",
+            ...(resolvedHash ? { lastMirroredTextHash: resolvedHash } : {}),
+          });
+        }
+      } finally {
+        this.stop(agentSessionId);
+      }
       return;
     }
 
@@ -392,6 +463,8 @@ export class RemoteStreamWatcher {
           agentSessionId: session.linearSessionId,
           conversationId: session.agyConversationId,
           issueIdentifier: session.issueIdentifier || "",
+          isResume: Boolean(session.lastMirroredTextHash),
+          previousTextHash: session.lastMirroredTextHash || "",
         })
       ) {
         started += 1;
@@ -450,11 +523,16 @@ export class RemoteStreamWatcher {
 
   async _safeSendActivity(args) {
     try {
-      await this.linearClient.createAgentActivity(args);
+      const out = await this.linearClient.createAgentActivity(args);
+      if (out && (out.ok === false || out.success === false)) {
+        return false;
+      }
+      return true;
     } catch (err) {
       this.logger.warn?.(
         `[watcher] Failed to create agent activity for ${args.agentSessionId}: ${err.message}`
       );
+      return false;
     }
   }
 }

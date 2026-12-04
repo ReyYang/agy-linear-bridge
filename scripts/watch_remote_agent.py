@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import signal
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -27,6 +29,7 @@ ACTION_LINE_RE = re.compile(
     r"^[●○]\s+(Used|Ran|Explored|Edited|Created|Updated|Deleted|Running|Searched|Read|Wrote)\s+(.+)$"
 )
 THOUGHT_FOR_RE = re.compile(r"^[○▸]\s+Thought for\s+(.+)$")
+WORKED_FOR_RE = re.compile(r"^(?:[●○▸]\s+)?Worked for\s+(?:<\s*)?\d+\s*\w*.*$", re.IGNORECASE)
 MORE_ACTIONS_RE = re.compile(r"…\s*(\d+\s+more actions[^…]*?)\s*…")
 CTRL_O_SUFFIX_RE = re.compile(r"\s*\(ctrl\+o to expand\)\s*$", re.IGNORECASE)
 LOADING_CONV_RE = re.compile(r"^Loading conversation\b", re.IGNORECASE)
@@ -78,6 +81,61 @@ def _find_screen_split(lines: list[str]) -> tuple[list[str], list[str]]:
     return lines, []
 
 
+MAX_FINAL_TEXT_CHARS = 12000
+FINAL_TEXT_HEAD_CHARS = 11800
+FINAL_TEXT_TRUNCATION_SUFFIX = "\n\n...(truncated; full output in Antigravity Remote)"
+
+
+def compute_text_hash(text: str) -> str:
+    """Return a SHA-256 hex digest of normalized assistant text, or '' when empty."""
+    normalized = (text or "").strip()
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def should_emit_idle(
+    *,
+    is_idle: bool,
+    final_text: str,
+    saw_running: bool,
+    is_resume: bool,
+    elapsed_since_attached: float,
+    idle_stable_seconds: float,
+    previous_text_hash: str = "",
+    final_text_hash: str = "",
+    idle_confirm_seconds: float = 10.0,
+    resume_grace_seconds: float = 45.0,
+) -> bool:
+    """Decide whether an idle TUI frame represents a genuinely finished turn."""
+    stripped = (final_text or "").strip()
+    if not is_idle or not stripped:
+        return False
+    if idle_stable_seconds < idle_confirm_seconds:
+        return False
+
+    effective_hash = final_text_hash or compute_text_hash(stripped)
+    if not saw_running and previous_text_hash and effective_hash == previous_text_hash:
+        # Stale previous-turn text is still sitting on screen before the resumed turn starts.
+        return False
+    if is_resume and not saw_running and elapsed_since_attached < resume_grace_seconds:
+        # Give a cold uVM resume grace time to spin up and show a running indicator.
+        return False
+    return True
+
+
+def _trim_outer_blank_lines(lines: list[str]) -> list[str]:
+    """Strip outer blank terminal grid rows while preserving internal paragraph breaks."""
+    rstripped = [line.rstrip() if line else "" for line in lines]
+    start = 0
+    end = len(rstripped)
+    while start < end and not rstripped[start].strip():
+        start += 1
+    while end > start and not rstripped[end - 1].strip():
+        end -= 1
+    return rstripped[start:end]
+
+
 def _extract_final_text(content_lines: list[str]) -> str:
     """Collect the final assistant response text below the last thought/tool marker."""
     last_marker = -1
@@ -87,32 +145,42 @@ def _extract_final_text(content_lines: list[str]) -> str:
             THOUGHT_FOR_RE.match(s)
             or ACTION_LINE_RE.match(s)
             or MORE_ACTIONS_RE.search(s)
+            or WORKED_FOR_RE.match(s)
             or s.startswith("▸ Thought")
             or s.startswith("○ Thought")
         ):
             last_marker = idx
 
     tail = content_lines[last_marker + 1 :] if last_marker >= 0 else []
-    cleaned: list[str] = []
+    kept: list[str] = []
     for raw in tail:
         s = raw.strip()
         if not s:
+            if kept and kept[-1] != "":
+                kept.append("")
             continue
-        if s.startswith("└ Tip:") or DIVIDER_RE.match(s):
+        if (
+            s.startswith("└ Tip:")
+            or DIVIDER_RE.match(s)
+            or SPINNER_LINE_RE.match(s)
+            or RUNNING_TASK_RE.match(s)
+            or WORKED_FOR_RE.match(s)
+        ):
             continue
-        if SPINNER_LINE_RE.match(s) or RUNNING_TASK_RE.match(s):
-            continue
-        cleaned.append(raw.strip())
+        kept.append(raw.rstrip())
 
-    joined = "\n".join(cleaned).strip()
-    if len(joined) > 3000:
-        return joined[-3000:]
+    while kept and kept[-1] == "":
+        kept.pop()
+
+    joined = textwrap.dedent("\n".join(kept)).strip()
+    if len(joined) > MAX_FINAL_TEXT_CHARS:
+        return joined[:FINAL_TEXT_HEAD_CHARS].rstrip() + FINAL_TEXT_TRUNCATION_SUFFIX
     return joined
 
 
 def extract_snapshot(lines: list[str]) -> dict:
     """Parse a rendered TUI frame into structured running state, actions, and final output."""
-    normalized = [line.rstrip() for line in lines if line and line.strip()]
+    normalized = _trim_outer_blank_lines(lines)
     content_lines, footer_lines = _find_screen_split(normalized)
 
     has_esc_cancel = any("esc to cancel" in l.lower() for l in footer_lines)
@@ -199,6 +267,7 @@ def extract_snapshot(lines: list[str]) -> dict:
 
     status_text = " ".join(status_parts).strip()[:240]
     final_text = _extract_final_text(content_lines) if is_idle else ""
+    final_text_hash = compute_text_hash(final_text)
 
     return {
         "isRunning": is_running,
@@ -207,6 +276,7 @@ def extract_snapshot(lines: list[str]) -> dict:
         "runningTask": running_task,
         "actions": actions,
         "finalText": final_text,
+        "finalTextHash": final_text_hash,
     }
 
 
@@ -225,6 +295,9 @@ def main() -> int:
     parser.add_argument("--poll-interval", type=float, default=2.0)
     parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--max-seconds", type=float, default=7200.0)
+    parser.add_argument("--previous-text-hash", default="")
+    parser.add_argument("--idle-confirm-seconds", type=float, default=10.0)
+    parser.add_argument("--resume-grace-seconds", type=float, default=45.0)
     args = parser.parse_args()
 
     stop_requested = False
@@ -245,8 +318,8 @@ def main() -> int:
             agy_bin=args.agy_bin,
             cwd=args.cwd,
             extra_args=extra_args,
-            rows=60,
-            cols=140,
+            rows=240,
+            cols=160,
         ) as sess:
             sess.wait_log(
                 rf"Streaming conversation {re.escape(args.conversation)}", timeout=45.0
@@ -289,6 +362,11 @@ def main() -> int:
 
             attached_at = time.monotonic()
             last_status = initial["statusText"] if initial["isRunning"] else ""
+            saw_running = bool(initial["isRunning"])
+            idle_since: float | None = (
+                attached_at if (initial["isIdle"] and initial["finalText"]) else None
+            )
+            last_idle_hash = initial["finalTextHash"] if idle_since is not None else ""
 
             while not stop_requested:
                 now = time.monotonic()
@@ -311,6 +389,7 @@ def main() -> int:
                     return 0
 
                 snap = extract_snapshot(sess.term.lines())
+                now_after = time.monotonic()
                 for item in snap["actions"]:
                     key = (item["action"], item["parameter"])
                     if key not in seen_actions:
@@ -332,6 +411,42 @@ def main() -> int:
                             "running": True,
                         }
                     )
+
+                if snap["isRunning"]:
+                    saw_running = True
+                    idle_since = None
+                    last_idle_hash = ""
+                elif snap["isIdle"] and snap["finalText"]:
+                    snap_hash = snap["finalTextHash"]
+                    if idle_since is None or snap_hash != last_idle_hash:
+                        idle_since = now_after
+                        last_idle_hash = snap_hash
+                    idle_stable = max(0.0, now_after - idle_since)
+                    if should_emit_idle(
+                        is_idle=snap["isIdle"],
+                        final_text=snap["finalText"],
+                        saw_running=saw_running,
+                        is_resume=bool(args.resume),
+                        elapsed_since_attached=max(0.0, now_after - attached_at),
+                        idle_stable_seconds=idle_stable,
+                        previous_text_hash=args.previous_text_hash,
+                        final_text_hash=snap_hash,
+                        idle_confirm_seconds=args.idle_confirm_seconds,
+                        resume_grace_seconds=args.resume_grace_seconds,
+                    ):
+                        _emit(
+                            {
+                                "event": "idle",
+                                "conversationId": args.conversation,
+                                "finalText": snap["finalText"],
+                                "finalTextHash": snap_hash,
+                                "sawRunning": saw_running,
+                            }
+                        )
+                        return 0
+                else:
+                    idle_since = None
+                    last_idle_hash = ""
     except Exception as exc:
         _emit(
             {

@@ -199,6 +199,8 @@ export class EventDispatcher {
     const comment = event.promptBody
       ? { body: event.promptBody }
       : event.comment || null;
+    const watcherMirrorsCompletion =
+      this.config?.watcher?.enabled !== false && Boolean(this.watcher);
     const prompt = buildFollowUpPrompt({
       issueIdentifier,
       branchName: existing.suggestedBranchName || "",
@@ -206,6 +208,7 @@ export class EventDispatcher {
       promptContext: event.promptContext,
       guidance: event.guidance,
       sessionCallback,
+      watcherMirrorsCompletion,
     });
 
     const modelChoice = resolveModelSelection({
@@ -262,6 +265,7 @@ export class EventDispatcher {
         conversationId: convId,
         issueIdentifier,
         isResume: true,
+        previousTextHash: existing.lastMirroredTextHash || "",
       });
     }
   }
@@ -388,6 +392,8 @@ export class EventDispatcher {
 
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
     const sessionCallback = this._buildSessionCallback(agentSessionId);
+    const watcherMirrorsCompletion =
+      this.config?.watcher?.enabled !== false && Boolean(this.watcher);
     const prompt = buildDispatchPrompt({
       issueContext,
       comment: event.promptBody
@@ -401,6 +407,7 @@ export class EventDispatcher {
       memoryBank,
       memoryContext,
       sessionCallback,
+      watcherMirrorsCompletion,
     });
 
     if (this.stopRequested.has(agentSessionId)) {
@@ -640,12 +647,15 @@ export class EventDispatcher {
         const attempts = prevAttempts + 1;
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
         const sessionCallback = this._buildSessionCallback(agentSessionId);
+        const watcherMirrorsCompletion =
+          this.config?.watcher?.enabled !== false && Boolean(this.watcher);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
           memoryBank: latest.memoryBank || "",
           sessionCallback,
+          watcherMirrorsCompletion,
         });
 
         this.watcher?.stop(agentSessionId);
@@ -687,6 +697,7 @@ export class EventDispatcher {
             conversationId: convId,
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
+            previousTextHash: latest.lastMirroredTextHash || "",
           });
         }
         return { handled: true, action: "ci_resumed", agentSessionId };
@@ -760,12 +771,15 @@ export class EventDispatcher {
         ]);
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
         const sessionCallback = this._buildSessionCallback(agentSessionId);
+        const watcherMirrorsCompletion =
+          this.config?.watcher?.enabled !== false && Boolean(this.watcher);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
           memoryBank: latest.memoryBank || "",
           sessionCallback,
+          watcherMirrorsCompletion,
         });
 
         this.watcher?.stop(agentSessionId);
@@ -820,6 +834,7 @@ export class EventDispatcher {
             conversationId: convId,
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
+            previousTextHash: latest.lastMirroredTextHash || "",
           });
         }
         return { handled: true, action: "review_resumed", agentSessionId };

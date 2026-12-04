@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadConfig } from "../config.mjs";
 import { SessionStore } from "../store.mjs";
 import { RemoteStreamWatcher } from "../watcher.mjs";
 
@@ -286,7 +287,7 @@ test("RemoteStreamWatcher throttles status/actions, deduplicates actions, never 
       parameter: "2 files (runtime.ts, outbound.ts)",
     });
 
-    // Any stray idle event must NEVER emit a fallback response or mark session complete
+    // Empty idle event must NEVER emit a response or mark session complete
     await watcher.handleWatcherEvent("sess-1", {
       event: "idle",
       finalText: "",
@@ -317,10 +318,224 @@ test("RemoteStreamWatcher throttles status/actions, deduplicates actions, never 
   }
 });
 
-test("watch_remote_agent.py never emits idle completion heuristic", () => {
-  const src = fs.readFileSync(WATCH_SCRIPT, "utf8");
-  assert.ok(!src.includes('"event": "idle"'));
-  assert.ok(!src.includes("should_emit_idle"));
+test("watch_remote_agent.py should_emit_idle covers all 5 idle/grace/anti-stale cases", () => {
+  const py = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('w', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "h1 = mod.compute_text_hash('Turn 1 reply')",
+    "h2 = mod.compute_text_hash('Turn 2 new reply')",
+    "results = {",
+    "  'not_idle': mod.should_emit_idle(is_idle=False, final_text='Done', saw_running=True, is_resume=False, elapsed_since_attached=30, idle_stable_seconds=15, final_text_hash=h1),",
+    "  'empty_text': mod.should_emit_idle(is_idle=True, final_text='   ', saw_running=True, is_resume=False, elapsed_since_attached=30, idle_stable_seconds=15),",
+    "  'unstable_idle': mod.should_emit_idle(is_idle=True, final_text='Done', saw_running=True, is_resume=False, elapsed_since_attached=30, idle_stable_seconds=9.5, final_text_hash=h1, idle_confirm_seconds=10.0),",
+    "  'stale_hash_blocked': mod.should_emit_idle(is_idle=True, final_text='Turn 1 reply', saw_running=False, is_resume=True, elapsed_since_attached=120, idle_stable_seconds=30, previous_text_hash=h1, final_text_hash=h1),",
+    "  'resume_grace_blocked': mod.should_emit_idle(is_idle=True, final_text='Fast text', saw_running=False, is_resume=True, elapsed_since_attached=20, idle_stable_seconds=15, previous_text_hash=h1, final_text_hash=h2, resume_grace_seconds=45.0),",
+    "  'ready_after_running': mod.should_emit_idle(is_idle=True, final_text='Turn 2 new reply', saw_running=True, is_resume=True, elapsed_since_attached=18, idle_stable_seconds=10.0, previous_text_hash=h1, final_text_hash=h2),",
+    "  'ready_same_text_after_running': mod.should_emit_idle(is_idle=True, final_text='Turn 1 reply', saw_running=True, is_resume=True, elapsed_since_attached=25, idle_stable_seconds=12.0, previous_text_hash=h1, final_text_hash=h1),",
+    "  'ready_resume_past_grace_new_hash': mod.should_emit_idle(is_idle=True, final_text='Turn 2 new reply', saw_running=False, is_resume=True, elapsed_since_attached=50, idle_stable_seconds=12.0, previous_text_hash=h1, final_text_hash=h2, resume_grace_seconds=45.0),",
+    "  'ready_turn1_fast_idle': mod.should_emit_idle(is_idle=True, final_text='Turn 2 new reply', saw_running=False, is_resume=False, elapsed_since_attached=12, idle_stable_seconds=10.0, final_text_hash=h2),",
+    "}",
+    "print(json.dumps(results))",
+  ].join("\n");
+  const out = JSON.parse(execFileSync("python3", ["-c", py, WATCH_SCRIPT], { encoding: "utf8" }));
+  assert.equal(out.not_idle, false);
+  assert.equal(out.empty_text, false);
+  assert.equal(out.unstable_idle, false);
+  assert.equal(out.stale_hash_blocked, false);
+  assert.equal(out.resume_grace_blocked, false);
+  assert.equal(out.ready_after_running, true);
+  assert.equal(out.ready_same_text_after_running, true);
+  assert.equal(out.ready_resume_past_grace_new_hash, true);
+  assert.equal(out.ready_turn1_fast_idle, true);
+});
+
+test("watch_remote_agent.py preserves Markdown indentation, paragraph spacing, Worked for marker, and keeps head up to 12000 chars", () => {
+  const formattedFrame = [
+    "  Worked for <1s",
+    "  Summary of changes:",
+    "",
+    "  - Top bullet",
+    "    - Nested detail",
+    "",
+    "  ```js",
+    "  if (ok) {",
+    "    return 42;",
+    "  }",
+    "  ```",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · backend-app",
+  ];
+  const snap = parseSnapshotWithPython(formattedFrame);
+  assert.equal(snap.isIdle, true);
+  assert.ok(snap.finalTextHash && snap.finalTextHash.length === 64);
+  assert.equal(
+    snap.finalText,
+    [
+      "Summary of changes:",
+      "",
+      "- Top bullet",
+      "  - Nested detail",
+      "",
+      "```js",
+      "if (ok) {",
+      "  return 42;",
+      "}",
+      "```",
+    ].join("\n")
+  );
+
+  const longStart = "HEAD_MARKER_" + "A".repeat(12050);
+  const longEnd = "_TAIL_DROPPED";
+  const longFrame = [
+    "Worked for 23 seconds",
+    `  ${longStart}${longEnd}`,
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · backend-app",
+  ];
+  const longSnap = parseSnapshotWithPython(longFrame);
+  assert.ok(longSnap.finalText.startsWith("HEAD_MARKER_"));
+  assert.ok(!longSnap.finalText.includes("_TAIL_DROPPED"));
+  assert.ok(longSnap.finalText.includes("...(truncated; full output in Antigravity Remote)"));
+  assert.ok(longSnap.finalText.length <= 12000);
+});
+
+test("RemoteStreamWatcher mirrors verbatim idle response, attaches PRs, passes resume hashes, and guards terminal rejections", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-watcher-idle-"));
+  try {
+    const defaultCfg = loadConfig(tmpDir, {});
+    assert.equal(defaultCfg.watcher.idleGraceMs, 10_000);
+
+    const spawned = [];
+    const activities = [];
+    const sessionUpdates = [];
+    const sessionStore = new SessionStore(path.join(tmpDir, "sessions.json"));
+
+    sessionStore.upsert("sess-mirror", {
+      agyConversationId: "conv-mirror-1",
+      issueIdentifier: "ENG-201",
+      status: "active",
+    });
+
+    const watcher = new RemoteStreamWatcher({
+      config: {
+        rootDir: tmpDir,
+        launcher: { pythonBin: "python3", agyBin: "agy" },
+        paths: { watchScript: WATCH_SCRIPT },
+        watcher: { enabled: true, idleGraceMs: 10_000 },
+      },
+      linearClient: {
+        async createAgentActivity(payload) {
+          activities.push(payload);
+          return { success: true, agentActivity: { id: `act-${activities.length}` } };
+        },
+        async updateAgentSession(payload) {
+          sessionUpdates.push(payload);
+          return { success: true };
+        },
+      },
+      sessionStore,
+      spawnImpl: (bin, args) => {
+        const child = makeFakeChild();
+        spawned.push({ bin, args, child });
+        return child;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+
+    watcher.start({
+      agentSessionId: "sess-mirror",
+      conversationId: "conv-mirror-1",
+      issueIdentifier: "ENG-201",
+    });
+    assert.ok(spawned[0].args.includes("--idle-confirm-seconds"));
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--idle-confirm-seconds") + 1], "10");
+    assert.ok(!spawned[0].args.includes("--previous-text-hash"));
+
+    const verbatimText = "已完成修复：\n\n- PR: https://github.com/acme/backend-app/pull/777\n- 单测全绿";
+    await watcher.handleWatcherEvent("sess-mirror", {
+      event: "idle",
+      finalText: verbatimText,
+      finalTextHash: "abc123hash",
+      sawRunning: true,
+    });
+
+    assert.equal(activities.length, 1);
+    assert.equal(activities[0].ephemeral, false);
+    assert.deepEqual(activities[0].content, { type: "response", body: verbatimText });
+    assert.equal(sessionUpdates.length, 1);
+    assert.deepEqual(sessionUpdates[0].externalUrls, [
+      { label: "Antigravity Remote", url: "https://antigravity.google.com" },
+      { label: "PR #777", url: "https://github.com/acme/backend-app/pull/777" },
+    ]);
+    const completed = sessionStore.get("sess-mirror");
+    assert.equal(completed.status, "complete");
+    assert.equal(completed.lastActivityType, "response");
+    assert.equal(completed.completionSource, "watcher");
+    assert.equal(completed.lastMirroredTextHash, "abc123hash");
+    assert.equal(watcher.activeCount(), 0);
+
+    // Follow-up resume automatically forwards --resume and --previous-text-hash from sessionStore
+    sessionStore.upsert("sess-mirror", { status: "active" });
+    watcher.start({
+      agentSessionId: "sess-mirror",
+      conversationId: "conv-mirror-1",
+      issueIdentifier: "ENG-201",
+      isResume: true,
+    });
+    assert.ok(spawned[1].args.includes("--resume"));
+    assert.ok(spawned[1].args.includes("--previous-text-hash"));
+    assert.equal(
+      spawned[1].args[spawned[1].args.indexOf("--previous-text-hash") + 1],
+      "abc123hash"
+    );
+
+    // Edge 409 terminal rejection ({ success: false }) must not overwrite store as completionSource: "watcher"
+    const rejectingWatcher = new RemoteStreamWatcher({
+      config: {
+        rootDir: tmpDir,
+        launcher: { pythonBin: "python3", agyBin: "agy" },
+        paths: { watchScript: WATCH_SCRIPT },
+        watcher: { enabled: true },
+      },
+      linearClient: {
+        async createAgentActivity() {
+          return { success: false, terminal: true };
+        },
+        async updateAgentSession() {
+          return { success: true };
+        },
+      },
+      sessionStore,
+      spawnImpl: () => makeFakeChild(),
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    sessionStore.upsert("sess-race", {
+      agyConversationId: "conv-race",
+      status: "active",
+      completionSource: "callback",
+    });
+    rejectingWatcher.start({
+      agentSessionId: "sess-race",
+      conversationId: "conv-race",
+      issueIdentifier: "ENG-202",
+    });
+    await rejectingWatcher.handleWatcherEvent("sess-race", {
+      event: "idle",
+      finalText: "Race idle text",
+      finalTextHash: "racehash",
+    });
+    assert.equal(sessionStore.get("sess-race").completionSource, "callback");
+    assert.equal(sessionStore.get("sess-race").status, "active");
+    assert.equal(rejectingWatcher.activeCount(), 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("RemoteStreamWatcher extracts PR URLs from actions, preserving Antigravity Remote and deduplicating updates", async () => {

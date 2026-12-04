@@ -5,6 +5,7 @@ import test from "node:test";
 import { createEdgeWorkerHandler, notifyPmWebhook } from "../edge/worker.mjs";
 import { D1BridgeStore, ensureEdgeSchema } from "../edge/d1-store.mjs";
 import { EdgeRunner } from "../runner.mjs";
+import { createSessionCallbackToken } from "../webhook.mjs";
 
 /**
  * Minimal Cloudflare D1-compatible adapter backed by Node's built-in `node:sqlite` (`DatabaseSync`).
@@ -348,10 +349,9 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
     launches[0].prompt,
     /Suggested branch name: antigravity\/eng-500-optimize-worker-queue/
   );
-  assert.match(
-    launches[0].prompt,
-    /https:\/\/bridge\.example\.com\/api\/sessions\/ase-edge-1\/activity/
-  );
+  assert.match(launches[0].prompt, /## Linear Sync/);
+  assert.ok(!launches[0].prompt.includes("Authorization: Bearer"));
+  assert.ok(!launches[0].prompt.includes("curl -fsS"));
   assert.equal(watcherStarts.length, 1);
   assert.equal(watcherStarts[0].conversationId, "conv-edge-500");
 
@@ -368,10 +368,11 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
   });
   assert.match(linearActivities.at(-1).content.body, /Running vitest/);
 
-  // 4) Laptop closes lid again! Cloud ACE uVM finishes and posts callback directly to Cloudflare Edge!
-  const cbMatch = launches[0].prompt.match(/Authorization: Bearer ([0-9a-f]+)/);
-  assert.ok(cbMatch);
-  const callbackToken = cbMatch[1];
+  // 4) Backward-compatible cloud callback still works even though prompt stays clean!
+  const callbackToken = createSessionCallbackToken({
+    agentSessionId: "ase-edge-1",
+    secret: "lin-wh-sec",
+  });
 
   const cloudCbRes = await callEdge("/api/sessions/ase-edge-1/activity", {
     method: "POST",
@@ -394,6 +395,18 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
   // Next Runner poll learns session completed on edge and stops local watcher
   await runnerRef.pollOnce();
   assert.ok(watcherStops.includes("ase-edge-1"));
+
+  // Duplicate runner proxy `response` after terminal session hits 409 without double-posting to Linear
+  const activityCountBeforeDup = linearActivities.length;
+  const dupWatcherResp = await runnerRef.linearProxy.createAgentActivity({
+    agentSessionId: "ase-edge-1",
+    content: { type: "response", body: "Duplicate watcher mirror" },
+    ephemeral: false,
+  });
+  assert.equal(dupWatcherResp.success, false);
+  assert.equal(dupWatcherResp.terminal, true);
+  assert.equal(linearActivities.length, activityCountBeforeDup);
+  assert.equal(runnerRef.sessionMirror.get("ase-edge-1").status, "complete");
 
   // 5) GitHub CI fails -> Edge enqueues github_feedback -> Runner resumes -> second failure hits maxCiFixRounds=1 on Edge!
   const postGitHub = async (eventName, deliveryId, payload) => {
@@ -1102,6 +1115,7 @@ test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent,
   await store.upsertSession("sess-cloud-2", {
     agyConversationId: "conv-c2",
     issueIdentifier: "JH-2",
+    lastMirroredTextHash: "hash-cloud-2",
     status: "active",
   });
 
@@ -1181,6 +1195,7 @@ test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent,
   await runner.pollOnce();
   assert.equal(pollBodies[0].hydrateActiveSessions, true);
   assert.deepEqual(Array.from(activeWatcherMap.keys()), ["sess-cloud-2"]);
+  assert.equal(activeWatcherMap.get("sess-cloud-2").previousTextHash, "hash-cloud-2");
   assert.equal(runner.sessionMirror.get("sess-cloud-1"), null, "unwatched session must not leak into sessionMirror");
 
   // Second poll omits hydrateActiveSessions and reports only actually watched session
@@ -1217,13 +1232,18 @@ test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent,
   const origLaunch = runner.launcher.launchNew;
   runner.launcher.launchNew = async (args) => {
     const out = await origLaunch(args);
-    const cbMatch = args.prompt.match(/Authorization: Bearer ([0-9a-f]+)/);
+    assert.ok(args.prompt.includes("## Linear Sync"));
+    assert.ok(!args.prompt.includes("Authorization: Bearer"));
+    const cbToken = createSessionCallbackToken({
+      agentSessionId: "ase-mode-guard",
+      secret: "lin-sec",
+    });
     nowMs += 500;
     await callEdge("/api/sessions/ase-mode-guard/activity", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${cbMatch[1]}`,
+        Authorization: `Bearer ${cbToken}`,
       },
       body: JSON.stringify({
         type: "elicitation",
@@ -2103,6 +2123,7 @@ test("Edge worker isolates hydrateActiveSessions by runner targets and skips loc
     appKey: "mac",
     execution: "remote",
     agyConversationId: "conv-mac-rem-1",
+    lastMirroredTextHash: "hash-mac-rem-1",
     prRepo: "octocat-demo/sample-app",
     prNumber: 12,
     status: "active",
@@ -2148,6 +2169,7 @@ test("Edge worker isolates hydrateActiveSessions by runner targets and skips loc
     macRes.activeSessions.map((s) => s.linearSessionId),
     ["sess-mac-remote"]
   );
+  assert.equal(macRes.activeSessions[0].lastMirroredTextHash, "hash-mac-rem-1");
 
   // GitHub review webhook on local-cli session must NOT enqueue cloud github_feedback resume
   const ghReviewPayload = Buffer.from(

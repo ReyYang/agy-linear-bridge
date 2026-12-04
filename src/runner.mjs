@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -235,8 +236,19 @@ export class EdgeLinearProxy {
       }
     );
     if (res.status === 409) {
-      this.sessionMirror?.upsert(agentSessionId, { status: "stopped" });
-      return { ok: false, stopped: true };
+      let errData = null;
+      try {
+        errData = await res.json();
+      } catch {
+        errData = null;
+      }
+      const nextStatus = errData?.terminal ? errData.status || "complete" : "stopped";
+      this.sessionMirror?.upsert(agentSessionId, { status: nextStatus });
+      return {
+        ok: false,
+        stopped: Boolean(errData?.stopped || !errData?.terminal),
+        terminal: Boolean(errData?.terminal),
+      };
     }
     if (!res.ok) {
       const txt = await res.text().catch(() => "");
@@ -246,9 +258,18 @@ export class EdgeLinearProxy {
   }
 
   async createAgentActivity({ agentSessionId, content, ephemeral }) {
+    const mirroredTextHash =
+      content?.type === "response" && typeof content.body === "string" && content.body.trim()
+        ? createHash("sha256").update(content.body.trim(), "utf8").digest("hex")
+        : "";
     const sessionPatch =
       content?.type === "response"
-        ? { status: "complete", lastActivityType: "watcher_fallback_response" }
+        ? {
+            status: "complete",
+            lastActivityType: "response",
+            completionSource: "watcher",
+            ...(mirroredTextHash ? { lastMirroredTextHash: mirroredTextHash } : {}),
+          }
         : undefined;
     const out = await this._postSessionUpdate(agentSessionId, {
       activity: { content, ephemeral },
@@ -256,6 +277,8 @@ export class EdgeLinearProxy {
     });
     return {
       success: Boolean(out?.ok),
+      ...(out?.stopped ? { stopped: true } : {}),
+      ...(out?.terminal ? { terminal: true } : {}),
       agentActivity: out?.agentActivityId ? { id: out.agentActivityId } : null,
     };
   }
@@ -421,6 +444,7 @@ export class EdgeRunner {
         conversationId: convId,
         issueIdentifier: sess.issueIdentifier || "",
         isResume: true,
+        previousTextHash: sess.lastMirroredTextHash || "",
       });
       if (started === false) {
         if (!hadExisting) {
@@ -769,6 +793,7 @@ export class EdgeRunner {
         promptContext: event.promptContext,
         guidance: event.guidance,
         sessionCallback,
+        watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
       });
 
       const modelChoice = resolveModelSelection({
@@ -836,6 +861,7 @@ export class EdgeRunner {
           conversationId: convId,
           issueIdentifier,
           isResume: true,
+          previousTextHash: existing.lastMirroredTextHash || "",
         });
       }
       return;
@@ -1336,6 +1362,7 @@ export class EdgeRunner {
       memoryBank,
       memoryContext,
       sessionCallback,
+      watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
     });
 
     const resolvedMode =
@@ -1668,6 +1695,7 @@ export class EdgeRunner {
       feedback: ghEvent,
       memoryBank: existing.memoryBank || "",
       sessionCallback,
+      watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
     });
 
     this.watcher.stop(agentSessionId);
@@ -1712,6 +1740,7 @@ export class EdgeRunner {
         conversationId: convId,
         issueIdentifier: existing.issueIdentifier || "",
         isResume: true,
+        previousTextHash: existing.lastMirroredTextHash || "",
       });
     }
   }

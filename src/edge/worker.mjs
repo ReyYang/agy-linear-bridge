@@ -1290,6 +1290,7 @@ async function handleCloudSessionCallback({
     ...sessionPatch,
     status: statusMap[type],
     lastActivityType: type,
+    ...(type === "response" ? { completionSource: "callback" } : {}),
   });
 
   if (type === "response" || type === "error" || type === "elicitation") {
@@ -1414,6 +1415,8 @@ async function handleRunnerApi({
         ...(Array.isArray(s.externalUrls) ? { externalUrls: s.externalUrls } : {}),
         ...(s.resolvedMode ? { resolvedMode: s.resolvedMode } : {}),
         ...(s.memoryBank ? { memoryBank: s.memoryBank } : {}),
+        ...(s.lastMirroredTextHash ? { lastMirroredTextHash: s.lastMirroredTextHash } : {}),
+        ...(s.completionSource ? { completionSource: s.completionSource } : {}),
         status: s.status,
         updatedAt: s.updatedAt,
       }));
@@ -1568,6 +1571,20 @@ async function handleRunnerApi({
     if (current?.status === "stopped") {
       return Response.json(
         { ok: false, stopped: true, error: "Session has been stopped" },
+        { status: 409 }
+      );
+    }
+    if (
+      body.activity?.content?.type === "response" &&
+      (current?.status === "complete" || current?.status === "error")
+    ) {
+      return Response.json(
+        {
+          ok: false,
+          terminal: true,
+          status: current.status,
+          error: `Session has already reached terminal state (${current.status})`,
+        },
         { status: 409 }
       );
     }

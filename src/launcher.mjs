@@ -28,9 +28,16 @@ class Semaphore {
   }
 }
 
-function buildSessionCallbackInstructions(sessionCallback) {
+function buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompletion = true } = {}) {
   if (!sessionCallback?.callbackUrl || !sessionCallback?.callbackToken) {
     return [];
+  }
+  if (watcherMirrorsCompletion) {
+    return [
+      "",
+      "## Linear Sync",
+      "- Your final message in this session is mirrored verbatim to Linear when the turn finishes; end directly with a clear, concise final reply and PR link (if opened).",
+    ];
   }
   const { agentSessionId, callbackUrl, callbackToken } = sessionCallback;
   return [
@@ -56,8 +63,8 @@ function buildSessionCallbackInstructions(sessionCallback) {
   ];
 }
 
-function buildCompactCallbackReminder(sessionCallback) {
-  if (!sessionCallback?.callbackUrl || !sessionCallback?.callbackToken) {
+function buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion = true } = {}) {
+  if (watcherMirrorsCompletion || !sessionCallback?.callbackUrl || !sessionCallback?.callbackToken) {
     return [];
   }
   return [
@@ -159,6 +166,7 @@ export function buildDispatchPrompt({
   memoryBank = "",
   memoryContext = null,
   sessionCallback = null,
+  watcherMirrorsCompletion = true,
 }) {
   const identifier = issueContext?.identifier || "UNKNOWN-ISSUE";
   const branchName = String(issueContext?.branchName || "").trim();
@@ -193,9 +201,12 @@ export function buildDispatchPrompt({
     ? `\n<memory_context bank="${escapeXmlAttr(bankAttr)}" prefetched="true" project_initialized="${memoryContext?.projectInitialized ? "true" : "false"}">\n${prefetchedMarkdown}\n</memory_context>`
     : null;
 
+  const memoryDonePhase = watcherMirrorsCompletion
+    ? "delivering your final reply"
+    : "sending your final `response` callback (or blocking `elicitation`)";
   const memoryGuideline = prefetchedMarkdown
-    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
-    : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before sending your final \`response\` callback (or blocking \`elicitation\`), retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`;
+    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
+    : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`;
 
   const lines = [
     `Work on Linear issue ${identifier}:`,
@@ -227,9 +238,11 @@ export function buildDispatchPrompt({
       ? "2. **Autonomous Execution & Verification**: Complete the issue autonomously inside this cloud Remote Project; when changing code, follow the Repository Workflow Policy above and run required checks before opening a PR."
       : "2. **Autonomous Execution & Verification**: Complete the issue autonomously inside this cloud Remote Project; if a root `WORKFLOW.md` exists in the repository, read and follow its verification gates before opening a PR.",
     `3. **Linear CLI**: If configured in the remote environment (\`/home/antigravity/.gemini/bin/linear\`), you can inspect issue relations/comments, update workflow states (\`In Progress\` / \`In Review\`), or add comments via \`linear issue comment add ${identifier}\`.`,
-    "4. **Unattended Run**: Do not wait for interactive local terminal prompts; drive the task to completion or send an explicit `elicitation` callback if blocked on human input.",
+    watcherMirrorsCompletion
+      ? "4. **Unattended Run**: Do not wait for interactive local terminal prompts; drive the task to completion and clearly state any blocking human decision in your final reply."
+      : "4. **Unattended Run**: Do not wait for interactive local terminal prompts; drive the task to completion or send an explicit `elicitation` callback if blocked on human input.",
     memoryGuideline,
-    ...buildSessionCallbackInstructions(sessionCallback),
+    ...buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompletion }),
   ];
 
   return lines.filter((line) => line !== null).join("\n");
@@ -240,6 +253,7 @@ export function buildFollowUpPrompt({
   comment,
   promptContext,
   sessionCallback = null,
+  watcherMirrorsCompletion = true,
 }) {
   const rawCommentBody = String(comment?.body || "").trim();
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
@@ -250,7 +264,13 @@ export function buildFollowUpPrompt({
     rawPromptContext ||
     `Continue working on ${cleanIdentifier || "this task"}.`;
 
-  return [basePrompt, ...buildCompactCallbackReminder(sessionCallback)].join("\n");
+  if (watcherMirrorsCompletion) {
+    return basePrompt;
+  }
+  return [
+    basePrompt,
+    ...buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion }),
+  ].join("\n");
 }
 
 export function buildGitHubFeedbackPrompt({
@@ -259,6 +279,7 @@ export function buildGitHubFeedbackPrompt({
   feedback,
   memoryBank = "",
   sessionCallback = null,
+  watcherMirrorsCompletion = true,
 }) {
   const cleanIdentifier = String(issueIdentifier || "").trim() || "UNKNOWN-ISSUE";
   const cleanBranch = String(branchName || feedback?.branch || "").trim();
@@ -297,9 +318,9 @@ export function buildGitHubFeedbackPrompt({
 
   lines.push(
     "",
-    `> Memory: If this CI fix / PR review uncovers a non-obvious root cause or standing convention, retain it before final \`response\` via \`hindsight-mem retain${bankFlag} --doc-id wip-${cleanIdentifier} --context <bugfix|conventions|wip> "<concise summary>"\` (never store secrets).`
+    `> Memory: If this CI fix / PR review uncovers a non-obvious root cause or standing convention, retain it before ${watcherMirrorsCompletion ? "finishing" : "final `response`"} via \`hindsight-mem retain${bankFlag} --doc-id wip-${cleanIdentifier} --context <bugfix|conventions|wip> "<concise summary>"\` (never store secrets).`
   );
-  lines.push(...buildCompactCallbackReminder(sessionCallback));
+  lines.push(...buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion }));
 
   return lines.filter((line) => line !== null).join("\n");
 }

@@ -706,12 +706,15 @@ test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote /
     assert.equal(launches.length, 1);
     assert.equal(launches[0].remoteProject, "remote-uuid-personal-app");
     assert.equal(launches[0].model, "gemini-4-neon-medium");
+    assert.match(launches[0].prompt, /## Linear Sync/);
+    assert.ok(!launches[0].prompt.includes("Authorization: Bearer"));
+    assert.ok(!launches[0].prompt.includes("curl -fsS"));
     assert.equal(completeCalls[0].sessionPatch.execution, "remote");
     assert.equal(completeCalls[0].sessionPatch.agyConversationId, "mac-ace-conv-1");
     assert.equal(watches.length, 1);
     assert.equal(watches[0].conversationId, "mac-ace-conv-1");
 
-    // 2) Follow-up on the remote session uses launcher.resume with execution=remote preserved
+    // 2) Follow-up on the remote session uses launcher.resume with execution=remote preserved and pure prompt
     await runner._handleLinearDispatchJob(
       "job-rem-2",
       "sess-rem-1",
@@ -728,12 +731,14 @@ test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote /
           callbackToken: "cb-tok-1",
         },
       },
-      completeCalls[0].sessionPatch
+      { ...completeCalls[0].sessionPatch, lastMirroredTextHash: "prev-turn-hash" }
     );
 
     assert.equal(resumes.length, 1);
     assert.equal(resumes[0].conversationId, "mac-ace-conv-1");
     assert.equal(resumes[0].model, "claude-opus-5-5-high");
+    assert.equal(resumes[0].prompt, "Also add unit test");
+    assert.equal(watches.at(-1).previousTextHash, "prev-turn-hash");
     assert.equal(completeCalls[1].sessionPatch.execution, "remote");
 
     // 3) allowRemote=false refuses cloud Remote Agent cleanly with elicitation

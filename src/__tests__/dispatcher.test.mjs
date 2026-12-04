@@ -5,7 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { getProjectsConfig, loadConfig } from "../config.mjs";
 import { EventDispatcher } from "../dispatcher.mjs";
-import { buildDispatchPrompt, buildFollowUpPrompt, RemoteAgentLauncher } from "../launcher.mjs";
+import {
+  buildDispatchPrompt,
+  buildFollowUpPrompt,
+  buildGitHubFeedbackPrompt,
+  RemoteAgentLauncher,
+} from "../launcher.mjs";
 import { LinearClient } from "../linear-client.mjs";
 import { createBridgeServer } from "../server.mjs";
 import { SessionStore } from "../store.mjs";
@@ -1158,6 +1163,133 @@ test("RemoteAgentLauncher passes --disable-g1-credits when AGY_DISABLE_G1_CREDIT
     });
     assert.equal(res.conversationId, "conv-1");
     assert.ok(capturedArgs.includes("--disable-g1-credits"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("EventDispatcher simplifies prompts when watcher mirrors completion and preserves legacy callbacks when disabled", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dispatcher-mirror-"));
+  try {
+    const config = {
+      ...makeBaseConfig(tmpDir),
+      publicBaseUrl: "https://bridge.example.com",
+      linear: { webhookSecret: "wh-sec" },
+      watcher: { enabled: true },
+    };
+    const linearClient = {
+      async getIssueContext(id) {
+        return {
+          id,
+          identifier: "ENG-700",
+          title: "Clean mirror prompt",
+          project: { id: "lin-proj-1", slugId: "slug-backend-01", name: "Backend App" },
+          labels: { nodes: [] },
+        };
+      },
+      async createAgentActivity() {
+        return { success: true };
+      },
+      async updateAgentSession() {
+        return { success: true };
+      },
+    };
+    const launches = [];
+    const resumes = [];
+    const watcherStarts = [];
+    const launcher = {
+      async launchNew(args) {
+        launches.push(args);
+        return { ok: true, conversationId: "conv-clean-1", logFile: "/tmp/c1.log" };
+      },
+      async resume(args) {
+        resumes.push(args);
+        return { ok: true, conversationId: args.conversationId, logFile: "/tmp/r1.log" };
+      },
+    };
+    const mockWatcher = {
+      start(args) {
+        watcherStarts.push(args);
+        return true;
+      },
+      stop() {},
+    };
+    const sessionStore = new SessionStore(path.join(tmpDir, "sessions.json"));
+    const dispatcher = new EventDispatcher({
+      config,
+      linearClient,
+      sessionStore,
+      launcher,
+      watcher: mockWatcher,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+
+    await dispatcher.enqueue({
+      type: "AgentSessionEvent",
+      action: "created",
+      agentSessionId: "ase-clean-1",
+      issue: { id: "iss-700", identifier: "ENG-700" },
+    });
+
+    assert.equal(launches.length, 1);
+    assert.ok(launches[0].prompt.includes("## Linear Sync"));
+    assert.ok(!launches[0].prompt.includes("Authorization: Bearer"));
+    assert.ok(!launches[0].prompt.includes("curl -fsS"));
+    assert.equal(watcherStarts.length, 1);
+
+    // Simulate watcher storing mirrored text hash, then follow-up resume
+    sessionStore.upsert("ase-clean-1", { lastMirroredTextHash: "hash-prev-1" });
+    await dispatcher.enqueue({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSessionId: "ase-clean-1",
+      issue: { id: "iss-700", identifier: "ENG-700" },
+      promptBody: "你现在在干嘛？",
+    });
+
+    assert.equal(resumes.length, 1);
+    assert.equal(resumes[0].prompt, "你现在在干嘛？");
+    assert.equal(watcherStarts.length, 2);
+    assert.equal(watcherStarts[1].previousTextHash, "hash-prev-1");
+
+    // Clean vs legacy GitHub feedback prompt
+    const cleanGhPrompt = buildGitHubFeedbackPrompt({
+      issueIdentifier: "ENG-700",
+      branchName: "eng-700-clean",
+      feedback: { kind: "ci_failure", repo: "acme/app", name: "test", conclusion: "failure" },
+      sessionCallback: {
+        agentSessionId: "ase-clean-1",
+        callbackUrl: "https://bridge.example.com/api/sessions/ase-clean-1/activity",
+        callbackToken: "tok-123",
+      },
+      watcherMirrorsCompletion: true,
+    });
+    assert.ok(!cleanGhPrompt.includes("Authorization: Bearer"));
+
+    const legacyGhPrompt = buildGitHubFeedbackPrompt({
+      issueIdentifier: "ENG-700",
+      branchName: "eng-700-clean",
+      feedback: { kind: "ci_failure", repo: "acme/app", name: "test", conclusion: "failure" },
+      sessionCallback: {
+        agentSessionId: "ase-clean-1",
+        callbackUrl: "https://bridge.example.com/api/sessions/ase-clean-1/activity",
+        callbackToken: "tok-123",
+      },
+      watcherMirrorsCompletion: false,
+    });
+    assert.ok(legacyGhPrompt.includes("Authorization: Bearer tok-123"));
+
+    // Legacy fallback when watcher.enabled === false even if watcher object is passed
+    config.watcher.enabled = false;
+    await dispatcher.enqueue({
+      type: "AgentSessionEvent",
+      action: "created",
+      agentSessionId: "ase-legacy-1",
+      issue: { id: "iss-701", identifier: "ENG-701" },
+    });
+    assert.equal(launches.length, 2);
+    assert.ok(launches[1].prompt.includes("## Linear Agent Session Callback Protocol"));
+    assert.ok(launches[1].prompt.includes("Authorization: Bearer"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
