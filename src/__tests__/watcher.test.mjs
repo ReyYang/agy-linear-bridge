@@ -599,3 +599,152 @@ test("RemoteStreamWatcher extracts PR URLs from actions, preserving Antigravity 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("launch_remote_agent.py resume confirmation guards cold uVM wake, fatal errors, and --effort suppression", () => {
+  const launchScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "launch_remote_agent.py"
+  );
+  const py = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('l', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "out = {",
+    "  'cold_wait_3s': mod.evaluate_resume_confirmation(post_send_log='Cloud summaries: 0 updated', post_send_pty='', elapsed_since_send=3.5, uvm_elapsed=None),",
+    "  'cold_uvm_early': mod.evaluate_resume_confirmation(post_send_log='cloudproxy: starting on ACE uVM dbx1', post_send_pty='', elapsed_since_send=4.0, uvm_elapsed=4.0, post_uvm_log=''),",
+    "  'cold_uvm_ready': mod.evaluate_resume_confirmation(post_send_log='cloudproxy: starting on ACE uVM dbx1', post_send_pty='', elapsed_since_send=8.5, uvm_elapsed=8.2, post_uvm_log=''),",
+    "  'warm_summary_1': mod.evaluate_resume_confirmation(post_send_log='Cloud summaries: 1 updated', post_send_pty='', elapsed_since_send=3.2, uvm_elapsed=None),",
+    "  'warm_spinner': mod.evaluate_resume_confirmation(post_send_log='', post_send_pty='esc to cancel', elapsed_since_send=3.2, uvm_elapsed=None),",
+    "  'grace_expired': mod.evaluate_resume_confirmation(post_send_log='', post_send_pty='', elapsed_since_send=45.5, uvm_elapsed=None, resume_confirm_timeout=45.0),",
+    "  'fatal_canceled': mod.evaluate_resume_confirmation(post_send_log='cloudproxy: warming up the uVM failed: context canceled', post_send_pty='', elapsed_since_send=6.0, uvm_elapsed=None),",
+    "  'fatal_wake': mod.find_cloud_fatal_error('language server: uVM failed to wake'),",
+    "  'ignore_no_uvm': mod.find_cloud_fatal_error('cloudproxy: failed because no uvm ahead'),",
+    "  'effort_suffixed': mod.should_pass_effort_flag('gemini-4-neon-high', 'high'),",
+    "  'effort_unsuffixed': mod.should_pass_effort_flag('gemini-pro-orchestrator', 'high'),",
+    "}",
+    "print(json.dumps(out))",
+  ].join("\n");
+
+  const res = JSON.parse(
+    execFileSync("python3", ["-c", py, launchScript], { encoding: "utf8" })
+  );
+  assert.deepEqual(res.cold_wait_3s, [false, null]);
+  assert.deepEqual(res.cold_uvm_early, [false, null]);
+  assert.deepEqual(res.cold_uvm_ready, [true, null]);
+  assert.deepEqual(res.warm_summary_1, [true, null]);
+  assert.deepEqual(res.warm_spinner, [true, null]);
+  assert.deepEqual(res.grace_expired, [true, null]);
+  assert.equal(res.fatal_canceled[0], false);
+  assert.match(res.fatal_canceled[1], /context canceled/);
+  assert.match(res.fatal_wake, /uVM failed to wake/);
+  assert.equal(res.ignore_no_uvm, null);
+  assert.equal(res.effort_suffixed, false);
+  assert.equal(res.effort_unsuffixed, true);
+});
+
+test("watch_remote_agent.py extracts no-marker direct replies, MiniTerm.raw_lines preserves blank rows, and RemoteStreamWatcher logs diagnostics", async () => {
+  const directReplyFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.24",
+    "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+    "    Gemini 4 Neon (High) workspace",
+    "> 设计稿在哪里？",
+    "第一段：目前还没提交 Figma 链接。",
+    "",
+    "第二段：代码接口已经准备好了。",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts   remote · yubai · Gemini 4 Neon · high",
+  ];
+  const directSnap = parseSnapshotWithPython(directReplyFrame);
+  assert.equal(directSnap.isRunning, false);
+  assert.equal(directSnap.isIdle, true);
+  assert.equal(directSnap.hasShortcuts, true);
+  assert.match(directSnap.footerPreview, /\? for shortcuts/);
+  assert.equal(
+    directSnap.finalText,
+    "第一段：目前还没提交 Figma 链接。\n\n第二段：代码接口已经准备好了。"
+  );
+
+  // Verify MiniTerm.raw_lines keeps internal blank paragraph lines
+  const provScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "provision_remote_projects.py"
+  );
+  const pyTerm = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('p', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "t = mod.MiniTerm(rows=6, cols=40)",
+    "t.feed('Line 1\\r\\n\\r\\nLine 2\\r\\n')",
+    "print(json.dumps(t.raw_lines()[:4]))",
+  ].join("\n");
+  const rawLines = JSON.parse(
+    execFileSync("python3", ["-c", pyTerm, provScript], { encoding: "utf8" })
+  );
+  assert.deepEqual(rawLines, ["Line 1", "", "Line 2", ""]);
+
+  // Verify RemoteStreamWatcher logs diagnostic events without sending Linear activities or stopping
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-watcher-diag-"));
+  try {
+    const warnings = [];
+    const activities = [];
+    const sessionStore = new SessionStore(path.join(tmpDir, "sessions.json"));
+    sessionStore.upsert("sess-diag", {
+      agyConversationId: "conv-diag-1",
+      issueIdentifier: "YHU-7",
+      status: "active",
+    });
+    const watcher = new RemoteStreamWatcher({
+      config: {
+        rootDir: tmpDir,
+        launcher: { pythonBin: "python3", agyBin: "agy" },
+        paths: { watchScript: WATCH_SCRIPT },
+        watcher: { enabled: true },
+      },
+      linearClient: {
+        async createAgentActivity(payload) {
+          activities.push(payload);
+          return { success: true };
+        },
+        async updateAgentSession() {
+          return { success: true };
+        },
+      },
+      sessionStore,
+      spawnImpl: () => makeFakeChild(),
+      logger: {
+        log() {},
+        warn(msg) {
+          warnings.push(msg);
+        },
+        error() {},
+      },
+    });
+    watcher.start({ agentSessionId: "sess-diag", conversationId: "conv-diag-1", issueIdentifier: "YHU-7" });
+    await watcher.handleWatcherEvent("sess-diag", {
+      event: "diagnostic",
+      elapsedSeconds: 92.1,
+      isRunning: false,
+      isIdle: false,
+      finalTextLen: 0,
+      hasShortcuts: true,
+      footerPreview: "? for shortcuts",
+    });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /Diagnostic session=sess-diag/);
+    assert.equal(activities.length, 0);
+    assert.equal(watcher.activeCount(), 1);
+    watcher.stopAll();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

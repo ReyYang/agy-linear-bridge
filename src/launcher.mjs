@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { shouldPassEffortFlag } from "./model-selection.mjs";
 import { isLinearThreadPlaceholder } from "./webhook.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -427,7 +428,7 @@ export class RemoteAgentLauncher {
       if (model) {
         args.push("--model", model);
       }
-      if (effort) {
+      if (shouldPassEffortFlag(model, effort)) {
         args.push("--effort", effort);
       }
       if (conversationId) {

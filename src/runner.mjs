@@ -18,6 +18,7 @@ import {
   parseModelDirective,
   resolveExecutionSelection,
   resolveModelSelection,
+  shouldPassEffortFlag,
 } from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
@@ -1587,7 +1588,7 @@ export class EdgeRunner {
     if (model) {
       args.push("--model", model);
     }
-    if (effort) {
+    if (shouldPassEffortFlag(model, effort)) {
       args.push("--effort", effort);
     }
     if (conversationId) {
@@ -1601,6 +1602,7 @@ export class EdgeRunner {
     return new Promise((resolve, reject) => {
       const child = this.spawnImpl(agyBin, args, {
         cwd: validatedCwd,
+        detached: true,
         env: {
           ...process.env,
           AGY_CLI_DISABLE_AUTO_UPDATE: "1",
@@ -1610,12 +1612,38 @@ export class EdgeRunner {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      let killTimer = null;
+      const clearTimers = () => {
+        clearTimeout(timer);
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+      };
+      const killLocalGroup = (signal) => {
+        const pid = Number(child?.pid);
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(-pid, signal);
+            return;
+          } catch {
+            // Fall back to direct child signaling when process group already exited or on mocks
+          }
+        }
+        try {
+          child.kill?.(signal);
+        } catch {}
+      };
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true;
-          try {
-            child.kill("SIGTERM");
-          } catch {}
+          killLocalGroup("SIGTERM");
+          killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              killLocalGroup("SIGKILL");
+            }
+          }, 3_000);
+          killTimer.unref?.();
           reject(new Error(`Local agy CLI timed out after ${Math.round(timeoutSec)}s`));
         }
       }, (timeoutSec + 30) * 1000);
@@ -1629,14 +1657,17 @@ export class EdgeRunner {
       child.on("error", (err) => {
         if (!settled) {
           settled = true;
-          clearTimeout(timer);
+          clearTimers();
           reject(err);
         }
       });
       child.on("close", (code) => {
-        if (settled) return;
+        if (settled) {
+          clearTimers();
+          return;
+        }
         settled = true;
-        clearTimeout(timer);
+        clearTimers();
         const parsed = parseAgyJsonOutput(stdout);
         if (code !== 0 && !parsed) {
           reject(

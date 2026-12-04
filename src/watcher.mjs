@@ -329,6 +329,14 @@ export class RemoteStreamWatcher {
     if (event === "timeout") {
       this.logger.warn?.(`[watcher] Max watch duration reached session=${agentSessionId}`);
       this.stop(agentSessionId);
+      return;
+    }
+
+    if (event === "diagnostic") {
+      const footer = JSON.stringify(String(msg.footerPreview || "").slice(0, 120));
+      this.logger.warn?.(
+        `[watcher] Diagnostic session=${agentSessionId} conv=${entry.conversationId} elapsed=${msg.elapsedSeconds}s running=${Boolean(msg.isRunning)} idle=${Boolean(msg.isIdle)} textLen=${Number(msg.finalTextLen || 0)} shortcuts=${Boolean(msg.hasShortcuts)} footer=${footer}`
+      );
     }
   }
 

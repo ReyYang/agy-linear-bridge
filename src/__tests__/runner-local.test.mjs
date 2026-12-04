@@ -542,10 +542,11 @@ test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medi
     assert.ok(spawned[0].args.includes("--output-format"));
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--output-format") + 1], "json");
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--model") + 1], "gemini-4-neon-medium");
-    assert.equal(spawned[0].args[spawned[0].args.indexOf("--effort") + 1], "medium");
+    assert.equal(spawned[0].args.includes("--effort"), false);
     assert.equal(completeCalls.length, 1);
     assert.equal(completeCalls[0].linearActivity.content.body, "MAC_OK");
     assert.equal(completeCalls[0].sessionPatch.agyConversationId, "mac-conv-1");
+    assert.equal(completeCalls[0].sessionPatch.resolvedEffort, "medium");
 
     // Follow-up with switched labels model:opus + effort:high
     await runner._handleLinearDispatchJob(
@@ -566,7 +567,7 @@ test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medi
 
     assert.equal(spawned.length, 2);
     assert.equal(spawned[1].args[spawned[1].args.indexOf("--model") + 1], "claude-opus-5-5-high");
-    assert.equal(spawned[1].args[spawned[1].args.indexOf("--effort") + 1], "high");
+    assert.equal(spawned[1].args.includes("--effort"), false);
     assert.equal(spawned[1].args[spawned[1].args.indexOf("--conversation") + 1], "mac-conv-1");
     assert.equal(completeCalls[1].linearActivity.content.body, "MAC_FOLLOWUP_OPUS");
     assert.equal(completeCalls[1].sessionPatch.resolvedModel, "claude-opus-5-5-high");

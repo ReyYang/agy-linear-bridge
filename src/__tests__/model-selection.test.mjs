@@ -191,7 +191,7 @@ test("loadConfig reads AGY_DEFAULT_MODEL / AGY_DEFAULT_EFFORT and per-project mo
   }
 });
 
-test("RemoteAgentLauncher passes --model, --effort, and --disable-g1-credits to launch_remote_agent.py", async () => {
+test("RemoteAgentLauncher passes --model, --disable-g1-credits, and conditional --effort to launch_remote_agent.py", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-launcher-model-"));
   try {
     const calls = [];
@@ -232,10 +232,24 @@ test("RemoteAgentLauncher passes --model, --effort, and --disable-g1-credits to 
     });
 
     assert.equal(calls.length, 1);
-    const args = calls[0].args;
-    assert.ok(args.includes("--disable-g1-credits"));
-    assert.equal(args[args.indexOf("--model") + 1], "claude-opus-5-5-high");
-    assert.equal(args[args.indexOf("--effort") + 1], "high");
+    const args1 = calls[0].args;
+    assert.ok(args1.includes("--disable-g1-credits"));
+    assert.equal(args1[args1.indexOf("--model") + 1], "claude-opus-5-5-high");
+    assert.equal(args1.includes("--effort"), false);
+
+    await launcher.launchNew({
+      remoteProject: "proj-yubai",
+      mode: "accept-edits",
+      model: "gemini-pro-orchestrator",
+      effort: "high",
+      issueIdentifier: "YHU-11",
+      prompt: "Check PR 2",
+    });
+
+    assert.equal(calls.length, 2);
+    const args2 = calls[1].args;
+    assert.equal(args2[args2.indexOf("--model") + 1], "gemini-pro-orchestrator");
+    assert.equal(args2[args2.indexOf("--effort") + 1], "high");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

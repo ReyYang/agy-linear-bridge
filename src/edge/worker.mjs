@@ -2144,9 +2144,6 @@ async function handleRunnerApi({
       );
     }
 
-    if (body.sessionPatch && typeof body.sessionPatch === "object") {
-      await store.upsertSession(agentSessionId, body.sessionPatch);
-    }
     if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
       await safeUpdateSession(sessionApp.linearClient, {
         id: agentSessionId,
@@ -2161,6 +2158,11 @@ async function handleRunnerApi({
         ephemeral: body.activity.ephemeral,
       });
       agentActivityId = act?.agentActivity?.id || null;
+    }
+    if (body.sessionPatch && typeof body.sessionPatch === "object") {
+      await store.upsertSession(agentSessionId, body.sessionPatch);
+    }
+    if (body.activity && typeof body.activity === "object") {
       const actType = body.activity?.content?.type;
       if (actType === "response") {
         scheduleBackground(

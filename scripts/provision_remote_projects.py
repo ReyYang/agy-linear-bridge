@@ -146,6 +146,10 @@ class MiniTerm:
             if line.strip()
         ]
 
+    def raw_lines(self) -> list[str]:
+        """Return all grid rows preserving internal blank lines for paragraph reconstruction."""
+        return ["".join(row).rstrip() for row in self.grid]
+
     def render(self) -> str:
         return "\n".join(self.lines())
 

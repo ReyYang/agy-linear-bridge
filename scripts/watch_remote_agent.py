@@ -34,6 +34,7 @@ MORE_ACTIONS_RE = re.compile(r"…\s*(\d+\s+more actions[^…]*?)\s*…")
 CTRL_O_SUFFIX_RE = re.compile(r"\s*\(ctrl\+o to expand\)\s*$", re.IGNORECASE)
 LOADING_CONV_RE = re.compile(r"^Loading conversation\b", re.IGNORECASE)
 STARTUP_BANNER_SPINNER_RE = re.compile(r"^Signing in\b", re.IGNORECASE)
+PROMPT_ECHO_RE = re.compile(r"^(?:❯|›|>)\s+\S")
 
 
 def _clean_spinner_text(raw: str) -> str:
@@ -46,6 +47,29 @@ def _is_startup_banner_spinner(line: str) -> bool:
     if not m:
         return False
     return bool(STARTUP_BANNER_SPINNER_RE.match(_clean_spinner_text(m.group(1))))
+
+
+def _is_banner_or_chrome_line(s: str) -> bool:
+    return bool(
+        s.startswith(
+            (
+                "▄",
+                "▀",
+                "█",
+                "Welcome to the Antigravity CLI",
+                "Antigravity CLI ",
+                "└ Tip:",
+            )
+        )
+        or s.lower().endswith("workspace")
+        or "(google ai" in s.lower()
+        or _is_startup_banner_spinner(s)
+        or DIVIDER_RE.match(s)
+        or SPINNER_LINE_RE.match(s)
+        or RUNNING_TASK_RE.match(s)
+        or WORKED_FOR_RE.match(s)
+        or s in (">", "❯", "›")
+    )
 
 
 def _find_screen_split(lines: list[str]) -> tuple[list[str], list[str]]:
@@ -137,7 +161,7 @@ def _trim_outer_blank_lines(lines: list[str]) -> list[str]:
 
 
 def _extract_final_text(content_lines: list[str]) -> str:
-    """Collect the final assistant response text below the last thought/tool marker."""
+    """Collect the final assistant response text, falling back past prompt echoes when no marker is visible."""
     last_marker = -1
     for idx, raw in enumerate(content_lines):
         s = raw.strip()
@@ -151,7 +175,15 @@ def _extract_final_text(content_lines: list[str]) -> str:
         ):
             last_marker = idx
 
-    tail = content_lines[last_marker + 1 :] if last_marker >= 0 else []
+    if last_marker >= 0:
+        tail = content_lines[last_marker + 1 :]
+    else:
+        last_prompt = -1
+        for idx, raw in enumerate(content_lines):
+            if PROMPT_ECHO_RE.match(raw.strip()):
+                last_prompt = idx
+        tail = content_lines[last_prompt + 1 :] if last_prompt >= 0 else content_lines
+
     kept: list[str] = []
     for raw in tail:
         s = raw.strip()
@@ -159,13 +191,7 @@ def _extract_final_text(content_lines: list[str]) -> str:
             if kept and kept[-1] != "":
                 kept.append("")
             continue
-        if (
-            s.startswith("└ Tip:")
-            or DIVIDER_RE.match(s)
-            or SPINNER_LINE_RE.match(s)
-            or RUNNING_TASK_RE.match(s)
-            or WORKED_FOR_RE.match(s)
-        ):
+        if _is_banner_or_chrome_line(s):
             continue
         kept.append(raw.rstrip())
 
@@ -237,12 +263,7 @@ def extract_snapshot(lines: list[str]) -> dict:
         or latest_thought
         or latest_more_actions
         or any(
-            not (
-                l.strip().startswith(("▄", "▀", "Welcome to the Antigravity CLI", "Antigravity CLI "))
-                or l.strip().lower().endswith("workspace")
-                or "(google ai" in l.strip().lower()
-                or _is_startup_banner_spinner(l)
-            )
+            not _is_banner_or_chrome_line(l.strip())
             for l in content_lines
             if l.strip()
         )
@@ -268,10 +289,17 @@ def extract_snapshot(lines: list[str]) -> dict:
     status_text = " ".join(status_parts).strip()[:240]
     final_text = _extract_final_text(content_lines) if is_idle else ""
     final_text_hash = compute_text_hash(final_text)
+    footer_preview = " | ".join(
+        l.strip()
+        for l in footer_lines
+        if l.strip() and not DIVIDER_RE.match(l.strip()) and l.strip() not in (">", "❯", "›")
+    )[:160]
 
     return {
         "isRunning": is_running,
         "isIdle": is_idle,
+        "hasShortcuts": has_shortcuts,
+        "footerPreview": footer_preview,
         "statusText": status_text,
         "runningTask": running_task,
         "actions": actions,
@@ -328,7 +356,7 @@ def main() -> int:
             if stop_requested:
                 return 0
 
-            initial = extract_snapshot(sess.term.lines())
+            initial = extract_snapshot(sess.term.raw_lines())
             _emit(
                 {
                     "event": "attached",
@@ -363,6 +391,7 @@ def main() -> int:
             attached_at = time.monotonic()
             last_status = initial["statusText"] if initial["isRunning"] else ""
             saw_running = bool(initial["isRunning"])
+            last_diagnostic_at: float | None = None
             idle_since: float | None = (
                 attached_at if (initial["isIdle"] and initial["finalText"]) else None
             )
@@ -388,7 +417,7 @@ def main() -> int:
                 if stop_requested:
                     return 0
 
-                snap = extract_snapshot(sess.term.lines())
+                snap = extract_snapshot(sess.term.raw_lines())
                 now_after = time.monotonic()
                 for item in snap["actions"]:
                     key = (item["action"], item["parameter"])
@@ -447,6 +476,26 @@ def main() -> int:
                 else:
                     idle_since = None
                     last_idle_hash = ""
+
+                elapsed_attached = max(0.0, now_after - attached_at)
+                if (
+                    not saw_running
+                    and elapsed_attached >= 90.0
+                    and (last_diagnostic_at is None or (now_after - last_diagnostic_at) >= 300.0)
+                ):
+                    last_diagnostic_at = now_after
+                    _emit(
+                        {
+                            "event": "diagnostic",
+                            "conversationId": args.conversation,
+                            "elapsedSeconds": round(elapsed_attached, 1),
+                            "isRunning": snap["isRunning"],
+                            "isIdle": snap["isIdle"],
+                            "finalTextLen": len(snap["finalText"]),
+                            "hasShortcuts": snap["hasShortcuts"],
+                            "footerPreview": snap["footerPreview"],
+                        }
+                    )
     except Exception as exc:
         _emit(
             {

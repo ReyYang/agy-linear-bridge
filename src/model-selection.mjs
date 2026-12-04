@@ -78,6 +78,20 @@ export function normalizeEffort(raw) {
 }
 
 /**
+ * Return true only when `effort` is valid and `model` does not bake effort into its suffix.
+ */
+export function shouldPassEffortFlag(model, effort) {
+  if (!normalizeEffort(effort)) {
+    return false;
+  }
+  const cleanModel = String(model || "").trim();
+  if (cleanModel && /-(?:low|medium|high|xhigh)$/i.test(cleanModel)) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Resolve a model shorthand alias or full model ID, applying `effort` to family shorthands when compatible.
  */
 export function normalizeModelSpec(rawModel, rawEffort = "") {

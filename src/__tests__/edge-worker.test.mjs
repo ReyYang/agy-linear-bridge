@@ -2208,3 +2208,73 @@ test("Edge worker isolates hydrateActiveSessions by runner targets and skips loc
   const macJobsAfterGh = await pollAs(["mac"], "r-mac");
   assert.equal(macJobsAfterGh.jobs.length, 0);
 });
+
+test("POST /api/runner/sessions/:id/activity preserves active status in D1 when Linear activity creation fails", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = 1_760_500_000_000;
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "whsec",
+    GITHUB_WEBHOOK_SECRET: "ghsec",
+    RUNNER_SHARED_SECRET: "runner-sec",
+  };
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+  await ensureEdgeSchema(db);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
+    .bind(
+      "linear_oauth_token",
+      JSON.stringify({
+        accessToken: "lin-tok",
+        refreshToken: "lin-ref",
+        expiresAt: nowMs + 3_600_000,
+        authMode: "oauth",
+      }),
+      nowMs
+    )
+    .run();
+  await store.upsertSession("sess-atomic-1", {
+    appKey: "cloud",
+    target: "cloud",
+    agyConversationId: "conv-atomic-1",
+    status: "active",
+  });
+
+  const handler = createEdgeWorkerHandler({
+    nowFn: () => nowMs,
+    fetchImpl: async (url) => {
+      if (String(url) === "https://api.linear.app/graphql") {
+        return new Response("Linear upstream 500", { status: 500 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+
+  const res = await handler(
+    new Request("https://bridge.example.com/api/runner/sessions/sess-atomic-1/activity", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer runner-sec",
+      },
+      body: JSON.stringify({
+        activity: {
+          content: { type: "response", body: "Final answer" },
+          ephemeral: false,
+        },
+        sessionPatch: {
+          status: "complete",
+          lastActivityType: "response",
+        },
+      }),
+    }),
+    env
+  );
+
+  assert.equal(res.status, 500);
+  const after = await store.getSession("sess-atomic-1");
+  assert.equal(after?.status, "active");
+});

@@ -34,10 +34,20 @@ LOCAL_CONV_RE = re.compile(
 )
 SEND_MSG_RE = re.compile(r"Sending user message to conversation", re.IGNORECASE)
 CLOUD_SUMMARY_RE = re.compile(r"Cloud summaries:", re.IGNORECASE)
+CLOUD_SUMMARY_UPDATED_RE = re.compile(
+    r"Cloud summaries:\s*([1-9]\d*)\s+updated", re.IGNORECASE
+)
 ACE_UVM_RE = re.compile(r"cloudproxy:\s+starting on ACE uVM\s+([A-Za-z0-9_-]+)", re.IGNORECASE)
 CLOUD_FATAL_RE = re.compile(
-    r"(RESOURCE_EXHAUSTED[^\n]*|Reached the limit of \d+ running environments[^\n]*|cloudproxy:[^\n]*(?:failed|error)[^\n]*)",
+    r"(RESOURCE_EXHAUSTED[^\n]*|Reached the limit of \d+ running environments[^\n]*|cloudproxy:[^\n]*(?:failed|error|uVM setup stopped)[^\n]*|language server:\s*(?:uVM failed to wake|stopped during send)[^\n]*|setting up the cloud environment:[^\n]*)",
     re.IGNORECASE,
+)
+ACTIVE_GENERATION_RE = re.compile(
+    r"(?:esc to cancel|[\u2800-\u28ff]\s+(?!Signing in\b|Loading conversation\b)\S|[●○]\s+\[\d{2}:\d{2}:\d{2}\]\s+.+?\s+running)",
+    re.IGNORECASE,
+)
+MODEL_WITH_BAKED_EFFORT_RE = re.compile(
+    r"-(?:low|medium|high|xhigh)$", re.IGNORECASE
 )
 CLOUD_PROJECT_NOT_FOUND_RE = re.compile(
     r'Cloud project "([^"]+)" not found', re.IGNORECASE
@@ -45,6 +55,60 @@ CLOUD_PROJECT_NOT_FOUND_RE = re.compile(
 USING_CLOUD_PROJECT_RE = re.compile(
     r'Using cloud project "([^"]+)" \(id=([0-9a-f-]+)\)', re.IGNORECASE
 )
+
+
+def find_cloud_fatal_error(log_slice: str) -> str | None:
+    """Return the first fatal cloud startup/resume error in `log_slice`, or None."""
+    for line in (log_slice or "").splitlines():
+        if "no uvm ahead" in line.lower():
+            continue
+        match = CLOUD_FATAL_RE.search(line)
+        if match is not None:
+            return match.group(1).strip()
+    return None
+
+
+def should_pass_effort_flag(model: str, effort: str) -> bool:
+    """Return True only when `effort` is non-empty and not already baked into `model`."""
+    if not (effort or "").strip():
+        return False
+    clean_model = (model or "").strip()
+    if clean_model and MODEL_WITH_BAKED_EFFORT_RE.search(clean_model):
+        return False
+    return True
+
+
+def evaluate_resume_confirmation(
+    *,
+    post_send_log: str,
+    post_send_pty: str,
+    elapsed_since_send: float,
+    uvm_elapsed: float | None,
+    post_uvm_log: str = "",
+    resume_confirm_timeout: float = 45.0,
+) -> tuple[bool, str | None]:
+    """Wait across cold uVM wakes during resume instead of detaching after 3 seconds."""
+    fatal = find_cloud_fatal_error(post_send_log)
+    if fatal is not None:
+        return False, f"Cloud remote agent resume failed: {fatal}"
+
+    if uvm_elapsed is not None:
+        if (
+            CLOUD_SUMMARY_UPDATED_RE.search(post_uvm_log) and uvm_elapsed >= 6.0
+        ) or uvm_elapsed >= 8.0:
+            return True, None
+        return False, None
+
+    if elapsed_since_send >= 3.0 and ACTIVE_GENERATION_RE.search(post_send_pty):
+        return True, None
+
+    if elapsed_since_send >= 3.0 and CLOUD_SUMMARY_UPDATED_RE.search(post_send_log):
+        return True, None
+
+    if elapsed_since_send >= resume_confirm_timeout:
+        return True, None
+
+    return False, None
 
 
 def strip_ansi(text: str) -> str:
@@ -212,6 +276,12 @@ def main() -> int:
     parser.add_argument("--log-file", required=True, help="Per-dispatch CLI log file path")
     parser.add_argument("--ready-timeout", type=float, default=45.0, help="Cloud readiness timeout (s)")
     parser.add_argument("--send-timeout", type=float, default=240.0, help="Prompt submission & cloud uVM timeout (s)")
+    parser.add_argument(
+        "--resume-confirm-timeout",
+        type=float,
+        default=45.0,
+        help="Max grace window (s) to confirm warm/cold resume before detaching",
+    )
     parser.add_argument("--idle-timeout", type=float, default=180.0, help="Wait timeout when not detaching (s)")
     parser.add_argument("--detach", dest="detach", action="store_true", default=True)
     parser.add_argument("--wait-idle", dest="detach", action="store_false")
@@ -243,7 +313,7 @@ def main() -> int:
         cmd.extend(["--mode", args.mode])
     if args.model:
         cmd.extend(["--model", args.model])
-    if args.effort:
+    if should_pass_effort_flag(args.model, args.effort):
         cmd.extend(["--effort", args.effort])
     if args.disable_g1_credits:
         cmd.extend(["--settings", '{"useG1Credits":false}'])
@@ -262,6 +332,8 @@ def main() -> int:
     cloud_ready_at: float | None = None
     prompt_sent_at: float | None = None
     send_confirmed_at: float | None = None
+    log_offset_before_send: int | None = None
+    pty_offset_before_send = 0
     uvm_started_at: float | None = None
     ace_uvm_id: str | None = None
     uvm_end_offset: int | None = None
@@ -348,8 +420,9 @@ def main() -> int:
                 write_all_pty(master_fd, proc, b"\x1b", handle_chunk, timeout=5.0)
                 pump_io(master_fd, proc, 0.4, handle_chunk)
 
-            # Capture log length right before submitting prompt
+            # Capture offsets right before submitting prompt
             log_offset_before_send = len(read_log_safe(log_path))
+            pty_offset_before_send = len(clean_buffer)
 
             write_text_pty(master_fd, proc, prompt_text, bracketed_paste_seen, handle_chunk)
             settle_before_enter = min(1.5, 0.35 + len(prompt_text) / 20000.0)
@@ -379,19 +452,11 @@ def main() -> int:
                         enter_retried = True
                         write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
                 if send_end_offset is not None:
+                    post_send_tail = log_tail[send_end_offset:]
                     if not is_resume:
-                        post_send_tail = log_tail[send_end_offset:]
-                        for tail_line in post_send_tail.splitlines():
-                            if "no uvm ahead" in tail_line.lower():
-                                continue
-                            fatal_match = CLOUD_FATAL_RE.search(tail_line)
-                            if fatal_match is not None:
-                                error_message = (
-                                    "Cloud remote agent startup failed: "
-                                    + fatal_match.group(1).strip()
-                                )
-                                break
-                        if error_message is not None:
+                        fatal = find_cloud_fatal_error(post_send_tail)
+                        if fatal is not None:
+                            error_message = f"Cloud remote agent startup failed: {fatal}"
                             break
 
                         if uvm_end_offset is None:
@@ -404,23 +469,39 @@ def main() -> int:
                         if uvm_end_offset is not None and cloud_confirmed_at is None:
                             uvm_elapsed = (time.monotonic() - start_time) - uvm_started_at
                             if (
-                                CLOUD_SUMMARY_RE.search(log_tail, uvm_end_offset)
+                                CLOUD_SUMMARY_UPDATED_RE.search(log_tail, uvm_end_offset)
                                 and uvm_elapsed >= 6.0
                             ) or uvm_elapsed >= 8.0:
                                 cloud_confirmed_at = time.monotonic() - start_time
                                 break
                     else:
-                        if (
-                            cloud_confirmed_at is None
-                            and CLOUD_SUMMARY_RE.search(log_tail, send_end_offset)
-                        ):
-                            cloud_confirmed_at = time.monotonic() - start_time
+                        if uvm_end_offset is None:
+                            uvm_match = ACE_UVM_RE.search(log_tail, send_end_offset)
+                            if uvm_match is not None:
+                                ace_uvm_id = uvm_match.group(1)
+                                uvm_started_at = time.monotonic() - start_time
+                                uvm_end_offset = uvm_match.end()
+
+                        now_rel = time.monotonic() - start_time
+                        uvm_elapsed = (
+                            now_rel - uvm_started_at if uvm_started_at is not None else None
+                        )
+                        post_uvm_log = (
+                            log_tail[uvm_end_offset:] if uvm_end_offset is not None else ""
+                        )
+                        confirmed, resume_err = evaluate_resume_confirmation(
+                            post_send_log=post_send_tail,
+                            post_send_pty=clean_buffer[pty_offset_before_send:],
+                            elapsed_since_send=now_rel - send_confirmed_at,
+                            uvm_elapsed=uvm_elapsed,
+                            post_uvm_log=post_uvm_log,
+                            resume_confirm_timeout=args.resume_confirm_timeout,
+                        )
+                        if resume_err is not None:
+                            error_message = resume_err
                             break
-                        if (
-                            send_confirmed_at is not None
-                            and (time.monotonic() - start_time) - send_confirmed_at >= 3.0
-                        ):
-                            cloud_confirmed_at = time.monotonic() - start_time
+                        if confirmed and cloud_confirmed_at is None:
+                            cloud_confirmed_at = now_rel
                             break
                 if exited:
                     break
@@ -489,6 +570,12 @@ def main() -> int:
                 exit_code = -9
 
     log_final = read_log_safe(log_path)
+    if error_message is None and log_offset_before_send is not None:
+        post_detach_fatal = find_cloud_fatal_error(log_final[log_offset_before_send:])
+        if post_detach_fatal is not None:
+            error_message = (
+                f"Cloud remote agent send failed before detach: {post_detach_fatal}"
+            )
     conv_matches = CONVERSATION_FLAG_RE.findall(clean_buffer)
     conversation_id = conv_matches[-1] if conv_matches else (args.conversation or None)
     local_matches = LOCAL_CONV_RE.findall(log_final)
