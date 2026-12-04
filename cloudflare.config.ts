@@ -40,6 +40,14 @@ export default defineConfig({
         process.env.LINEAR_OAUTH_SCOPES || "read,write,app:assignable,app:mentionable"
       ),
       LINEAR_AUTH_MODE: bindings.text(process.env.LINEAR_AUTH_MODE || "oauth"),
+      LINEAR_AUTO_UPDATE_STATE: bindings.text(
+        process.env.LINEAR_AUTO_UPDATE_STATE || "true"
+      ),
+      LINEAR_START_STATE: bindings.text(process.env.LINEAR_START_STATE || "In Progress"),
+      LINEAR_COMPLETE_STATE: bindings.text(process.env.LINEAR_COMPLETE_STATE || "In Review"),
+      CLAUDE_ROUTINE_BETA_HEADER: bindings.text(
+        process.env.CLAUDE_ROUTINE_BETA_HEADER || "experimental-cc-routine-2026-04-01"
+      ),
       GITHUB_CI_AUTO_FIX: bindings.text(process.env.GITHUB_CI_AUTO_FIX || "true"),
       GITHUB_REVIEW_AUTO_RESUME: bindings.text(process.env.GITHUB_REVIEW_AUTO_RESUME || "true"),
       GITHUB_MAX_CI_FIX_ROUNDS: bindings.text(process.env.GITHUB_MAX_CI_FIX_ROUNDS || "3"),
@@ -55,6 +63,21 @@ export default defineConfig({
             MAC_LINEAR_CLIENT_ID: bindings.secret(),
             MAC_LINEAR_CLIENT_SECRET: bindings.secret(),
             MAC_LINEAR_WEBHOOK_SECRET: bindings.secret(),
+          }
+        : {}),
+      ...(process.env.ENABLE_CLAUDE_APP_SECRETS === "true" || process.env.CLAUDE_LINEAR_CLIENT_ID
+        ? {
+            CLAUDE_LINEAR_CLIENT_ID: bindings.secret(),
+            CLAUDE_LINEAR_CLIENT_SECRET: bindings.secret(),
+            CLAUDE_LINEAR_WEBHOOK_SECRET: bindings.secret(),
+          }
+        : {}),
+      ...(process.env.ENABLE_CLAUDE_ROUTINE_SECRETS === "true" ||
+      process.env.CLAUDE_ROUTINE_FIRE_URL ||
+      process.env.CLAUDE_ROUTINE_TOKEN
+        ? {
+            CLAUDE_ROUTINE_FIRE_URL: bindings.secret(),
+            CLAUDE_ROUTINE_TOKEN: bindings.secret(),
           }
         : {}),
       ...(process.env.PM_WEBHOOK_URL

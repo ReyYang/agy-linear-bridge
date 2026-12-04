@@ -20,6 +20,13 @@ import {
   verifyLinearWebhook,
   verifySessionCallbackToken,
 } from "../webhook.mjs";
+import {
+  buildClaudeRoutineDispatchText,
+  buildClaudeRoutineGitHubFeedbackText,
+  DEFAULT_CLAUDE_ROUTINE_BETA,
+  fireClaudeRoutine,
+  resolveRoutineFireUrl,
+} from "./claude-routine.mjs";
 import { D1BridgeStore, D1OAuthStateStore, D1TokenStore } from "./d1-store.mjs";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -137,6 +144,28 @@ function resolveEnvConfig(env) {
       authMode,
       webhookMaxAgeMs: 300_000,
     },
+    claudeLinear: {
+      clientId: String(env.CLAUDE_LINEAR_CLIENT_ID || "").trim(),
+      clientSecret: String(env.CLAUDE_LINEAR_CLIENT_SECRET || "").trim(),
+      webhookSecret: String(env.CLAUDE_LINEAR_WEBHOOK_SECRET || "").trim(),
+      oauthScopes: parseScopes(env.CLAUDE_LINEAR_OAUTH_SCOPES || env.LINEAR_OAUTH_SCOPES),
+      authMode,
+      webhookMaxAgeMs: 300_000,
+    },
+    claudeRoutine: {
+      fireUrl: String(env.CLAUDE_ROUTINE_FIRE_URL || "").trim(),
+      routineId: String(env.CLAUDE_ROUTINE_ID || "").trim(),
+      token: String(env.CLAUDE_ROUTINE_TOKEN || "").trim(),
+      betaHeader:
+        String(env.CLAUDE_ROUTINE_BETA_HEADER || "").trim() || DEFAULT_CLAUDE_ROUTINE_BETA,
+      apiBaseUrl: String(env.ANTHROPIC_API_BASE_URL || "").trim(),
+    },
+    linearWorkflow: {
+      autoUpdateState:
+        String(env.LINEAR_AUTO_UPDATE_STATE ?? "true").trim().toLowerCase() !== "false",
+      startState: String(env.LINEAR_START_STATE || "In Progress").trim() || "In Progress",
+      completeState: String(env.LINEAR_COMPLETE_STATE || "In Review").trim() || "In Review",
+    },
     knownAppUserIds: String(env.LINEAR_KNOWN_APP_USER_IDS || "")
       .split(/[,\s]+/)
       .map((s) => s.trim())
@@ -239,6 +268,157 @@ function sanitizeActivityContent(content) {
   };
 }
 
+function resolveDefaultExternalUrl(session) {
+  if (session?.claudeSessionUrl) {
+    return { label: "Claude Code Cloud", url: session.claudeSessionUrl };
+  }
+  if (session?.claudeSessionId) {
+    return { label: "Claude Code Cloud", url: `https://claude.ai/code/${session.claudeSessionId}` };
+  }
+  if (session?.agyConversationId) {
+    return ANTIGRAVITY_EXTERNAL_URL;
+  }
+  return null;
+}
+
+/**
+ * Pick the best Linear workflow state for a lifecycle transition without hardcoding team UUIDs.
+ */
+export function pickWorkflowState(states, targetName, phase = "start") {
+  const list = Array.isArray(states)
+    ? [...states]
+        .filter((s) => s && s.id && s.name)
+        .sort((a, b) => Number(a.position ?? 0) - Number(b.position ?? 0))
+    : [];
+  if (list.length === 0) {
+    return null;
+  }
+
+  const needle = String(targetName || "").trim().toLowerCase();
+  if (needle) {
+    const exact = list.find((s) => String(s.name).trim().toLowerCase() === needle);
+    if (exact) {
+      return exact;
+    }
+  }
+
+  if (phase === "complete") {
+    if (!needle || /review/i.test(needle)) {
+      const reviewState = list.find(
+        (s) => s.type === "started" && /review/i.test(String(s.name))
+      );
+      if (reviewState) {
+        return reviewState;
+      }
+    }
+    return list.find((s) => s.type === "completed") || null;
+  }
+
+  if (phase === "start") {
+    const startedNonReview = list.find(
+      (s) => s.type === "started" && !/review/i.test(String(s.name))
+    );
+    if (startedNonReview) {
+      return startedNonReview;
+    }
+    return list.find((s) => s.type === "started") || null;
+  }
+
+  return null;
+}
+
+/**
+ * Fail-soft Linear issue workflow state updater triggered at start / completion milestones.
+ */
+export async function maybeAutoTransitionIssueState({
+  linearClient,
+  issueId,
+  issueContext = null,
+  phase,
+  isFollowUp = false,
+  cfg,
+}) {
+  if (
+    !cfg?.linearWorkflow?.autoUpdateState ||
+    !issueId ||
+    typeof linearClient?.updateIssueState !== "function"
+  ) {
+    return { updated: false, reason: "disabled_or_missing_issue" };
+  }
+
+  try {
+    let currentState = issueContext?.state || null;
+    let states = issueContext?.team?.states?.nodes || null;
+
+    if (!currentState?.id || !Array.isArray(states) || states.length === 0) {
+      if (typeof linearClient?.getIssueStateInfo !== "function") {
+        return { updated: false, reason: "missing_state_reader" };
+      }
+      const info = await linearClient.getIssueStateInfo(issueId);
+      currentState = info?.state || currentState;
+      states = info?.team?.states?.nodes || states;
+    }
+
+    if (!Array.isArray(states) || states.length === 0) {
+      return { updated: false, reason: "no_team_states" };
+    }
+
+    const currentType = String(currentState?.type || "").toLowerCase();
+    if (currentType === "completed" || currentType === "canceled") {
+      return { updated: false, reason: "already_terminal" };
+    }
+
+    const completeNameLower = String(cfg.linearWorkflow.completeState || "In Review")
+      .trim()
+      .toLowerCase();
+    const currentNameLower = String(currentState?.name || "").trim().toLowerCase();
+
+    if (phase === "start") {
+      const canMoveFromStart =
+        currentType === "backlog" ||
+        currentType === "unstarted" ||
+        (isFollowUp &&
+          (currentNameLower === completeNameLower ||
+            (currentType === "started" && /review/i.test(currentNameLower))));
+      if (!canMoveFromStart) {
+        return { updated: false, reason: "skip_existing_state" };
+      }
+      const target = pickWorkflowState(states, cfg.linearWorkflow.startState, "start");
+      if (!target || target.id === currentState?.id) {
+        return { updated: false, reason: "unchanged" };
+      }
+      const res = await linearClient.updateIssueState(issueId, target.id);
+      return {
+        updated: Boolean(res?.success),
+        stateId: target.id,
+        stateName: target.name,
+      };
+    }
+
+    if (phase === "complete") {
+      const target = pickWorkflowState(states, cfg.linearWorkflow.completeState, "complete");
+      if (!target || target.id === currentState?.id) {
+        return { updated: false, reason: "unchanged" };
+      }
+      const res = await linearClient.updateIssueState(issueId, target.id);
+      return {
+        updated: Boolean(res?.success),
+        stateId: target.id,
+        stateName: target.name,
+      };
+    }
+
+    return { updated: false, reason: "unknown_phase" };
+  } catch (err) {
+    logError("linear_auto_state_warning", {
+      issueId,
+      phase,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { updated: false, reason: "error" };
+  }
+}
+
 function createAppRegistry({ cfg, env, fetchImpl, nowFn }) {
   const buildApp = ({ appKey, target, linearConfig, tokenKey, startPath, callbackPath }) => {
     const tokenStore = new D1TokenStore(env.DB, { nowFn, key: tokenKey });
@@ -279,6 +459,14 @@ function createAppRegistry({ cfg, env, fetchImpl, nowFn }) {
       tokenKey: "linear_oauth_token:mac",
       startPath: "/apps/mac/oauth/start",
       callbackPath: "/apps/mac/oauth/callback",
+    }),
+    claude: buildApp({
+      appKey: "claude",
+      target: "claude",
+      linearConfig: cfg.claudeLinear,
+      tokenKey: "linear_oauth_token:claude",
+      startPath: "/apps/claude/oauth/start",
+      callbackPath: "/apps/claude/oauth/callback",
     }),
   };
 }
@@ -349,19 +537,23 @@ export function createEdgeWorkerHandler({
         const [
           hasCloudToken,
           hasMacToken,
+          hasClaudeToken,
           sessionsCount,
           pendingJobsCount,
           cloudPendingJobs,
           macPendingJobs,
+          claudePendingJobs,
           cloudRunnerStatus,
           macRunnerStatus,
         ] = await Promise.all([
           apps.cloud.tokenManager.hasToken(),
           apps.mac.tokenManager.hasToken(),
+          apps.claude.tokenManager.hasToken(),
           store.countSessions(),
           store.countPendingJobs(),
           store.countPendingJobs({ target: "cloud" }),
           store.countPendingJobs({ target: "mac" }),
+          store.countPendingJobs({ target: "claude" }),
           store.getRunnerStatus({ target: "cloud" }),
           store.getRunnerStatus({ target: "mac" }),
         ]);
@@ -405,6 +597,17 @@ export function createEdgeWorkerHandler({
               projectsCount: macRunnerStatus.projectsCount,
               activeWatchers: macRunnerStatus.activeWatchers,
             },
+            claude: {
+              executionMode: "anthropic-routine",
+              authConfigured: Boolean(cfg.claudeLinear.clientId && cfg.claudeLinear.clientSecret),
+              webhookConfigured: Boolean(cfg.claudeLinear.webhookSecret),
+              routineConfigured: Boolean(
+                resolveRoutineFireUrl(cfg.claudeRoutine) && cfg.claudeRoutine.token
+              ),
+              hasToken: Boolean(hasClaudeToken),
+              pendingJobsCount: claudePendingJobs,
+              runnerOnline: null,
+            },
           },
         });
       }
@@ -418,7 +621,12 @@ export function createEdgeWorkerHandler({
 
         if (request.method === "GET" && appRoute.action === "oauth_start") {
           if (!app.linearConfig.clientId || !publicBaseUrl) {
-            const prefix = app.appKey === "mac" ? "MAC_LINEAR_CLIENT_ID" : "LINEAR_CLIENT_ID";
+            const prefix =
+              app.appKey === "mac"
+                ? "MAC_LINEAR_CLIENT_ID"
+                : app.appKey === "claude"
+                  ? "CLAUDE_LINEAR_CLIENT_ID"
+                  : "LINEAR_CLIENT_ID";
             return Response.json(
               {
                 ok: false,
@@ -491,7 +699,11 @@ export function createEdgeWorkerHandler({
     <li><strong>App Actor</strong>: ${escapeHtml(String(viewer?.app ?? "unknown"))}</li>
     <li><strong>User ID</strong>: <code>${escapeHtml(viewer?.id || "unknown")}</code></li>
   </ul>
-  <p>OAuth token saved to Cloudflare D1 (<code>${escapeHtml(app.tokenKey)}</code>). Start your outbound runner with target <code>${escapeHtml(app.target)}</code>.</p>
+  <p>${
+    app.appKey === "claude"
+      ? `OAuth token saved to Cloudflare D1 (<code>${escapeHtml(app.tokenKey)}</code>). Configure <code>CLAUDE_ROUTINE_FIRE_URL</code> and <code>CLAUDE_ROUTINE_TOKEN</code> on this Cloudflare Worker to trigger your Anthropic Routine directly (no outbound runner needed).`
+      : `OAuth token saved to Cloudflare D1 (<code>${escapeHtml(app.tokenKey)}</code>). Start your outbound runner with target <code>${escapeHtml(app.target)}</code>.`
+  }</p>
 </body>
 </html>`
           );
@@ -571,9 +783,11 @@ export function createEdgeWorkerHandler({
             const bg = processLinearWebhookOnEdge({
               event,
               app,
+              cfg,
               store,
               publicBaseUrl,
               runnerConfigured: Boolean(cfg.runnerSecret),
+              fetchImpl,
               nowFn,
             });
             const maybeAwait = scheduleBackground(ctx, bg);
@@ -706,17 +920,177 @@ export function createEdgeWorkerHandler({
   };
 }
 
+async function loadIssueContextSafe(linearClient, event, appKey) {
+  let issueContext = event.issue || {};
+  if (event.issue?.id) {
+    try {
+      const detailed = await linearClient.getIssueContext(event.issue.id);
+      if (detailed) {
+        issueContext = detailed;
+      }
+    } catch (err) {
+      logError("edge_issue_context_warning", {
+        issueId: event.issue.id,
+        appKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return issueContext;
+}
+
+async function dispatchClaudeRoutineFromLinear({
+  event,
+  app,
+  cfg,
+  store,
+  publicBaseUrl,
+  existing,
+  fetchImpl = fetch,
+}) {
+  const { agentSessionId, action } = event;
+  const { linearClient, callbackSecret, target, appKey } = app;
+  const issueLabel = event.issue?.identifier || event.issue?.title || agentSessionId;
+  const routineReady = Boolean(
+    resolveRoutineFireUrl(cfg.claudeRoutine) && cfg.claudeRoutine.token
+  );
+
+  if (!routineReady) {
+    await store.upsertSession(agentSessionId, {
+      appKey,
+      target,
+      execution: "claude-routine",
+      issueId: event.issue?.id || existing?.issueId || null,
+      issueIdentifier: event.issue?.identifier || existing?.issueIdentifier || null,
+      status: "error",
+      lastError: "Claude Routine is not configured",
+    });
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "error",
+        body: "⚠️ Claude Code Routine is not configured on Cloudflare Edge yet (missing CLAUDE_ROUTINE_FIRE_URL / CLAUDE_ROUTINE_TOKEN).",
+      },
+    });
+    return;
+  }
+
+  await safeCreateActivity(linearClient, {
+    agentSessionId,
+    content: {
+      type: "thought",
+      body: `Triggering Claude Code Cloud Routine for ${issueLabel}...`,
+    },
+    ephemeral: true,
+  });
+
+  const issueContext = await loadIssueContextSafe(linearClient, event, appKey);
+  const isFollowUp = Boolean(
+    action === "prompted" && (existing?.claudeSessionId || existing?.prUrl)
+  );
+  const resolvedIssueId =
+    issueContext?.id || existing?.issueId || event.issue?.id || null;
+  const suggestedBranchName =
+    String(issueContext?.branchName || existing?.suggestedBranchName || "").trim() || null;
+
+  await store.upsertSession(agentSessionId, {
+    appKey: "claude",
+    target: "claude",
+    execution: "claude-routine",
+    issueId: resolvedIssueId,
+    issueIdentifier:
+      issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
+    ...(suggestedBranchName ? { suggestedBranchName } : {}),
+    status: isFollowUp ? "queued_followup" : "active",
+    lastActivityType: null,
+    lastError: null,
+  });
+
+  await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: resolvedIssueId,
+    issueContext,
+    phase: "start",
+    isFollowUp,
+    cfg,
+  });
+
+  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId);
+  const text = buildClaudeRoutineDispatchText({
+    event,
+    issueContext,
+    existing,
+    sessionCallback,
+    isFollowUp,
+  });
+
+  try {
+    const fired = await fireClaudeRoutine({
+      ...cfg.claudeRoutine,
+      text,
+      fetchImpl,
+    });
+    const mergedExternalUrls = fired.sessionUrl
+      ? mergeExternalUrls(existing?.externalUrls || [], [
+          { label: "Claude Code Cloud", url: fired.sessionUrl },
+        ])
+      : undefined;
+
+    await store.upsertSession(agentSessionId, {
+      claudeSessionId: fired.sessionId || existing?.claudeSessionId || null,
+      claudeSessionUrl: fired.sessionUrl || existing?.claudeSessionUrl || null,
+      ...(mergedExternalUrls ? { externalUrls: mergedExternalUrls } : {}),
+      status: "active",
+      lastError: null,
+    });
+
+    if (mergedExternalUrls && mergedExternalUrls.length > 0) {
+      await safeUpdateSession(linearClient, {
+        id: agentSessionId,
+        externalUrls: mergedExternalUrls,
+      });
+    }
+
+    const prefix = isFollowUp
+      ? "🔁 Triggered Claude Code Cloud Routine follow-up"
+      : "🚀 Triggered Claude Code Cloud Routine";
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "thought",
+        body: fired.sessionUrl ? `${prefix} (${fired.sessionUrl})` : prefix,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await store.upsertSession(agentSessionId, {
+      status: "error",
+      lastError: msg,
+    });
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "error",
+        body: `❌ Failed to trigger Claude Code Routine for ${issueLabel}: ${msg}`,
+      },
+    });
+  }
+}
+
 async function processLinearWebhookOnEdge({
   event,
   app,
+  cfg,
   store,
   publicBaseUrl,
   runnerConfigured,
+  fetchImpl = fetch,
   nowFn,
 }) {
   const { agentSessionId, action } = event;
   const { linearClient, callbackSecret, target, appKey } = app;
   const existing = await store.getSession(agentSessionId);
+  const isClaudeApp = appKey === "claude";
 
   if (event.isStopSignal) {
     await store.cancelPendingJobsForSession(agentSessionId);
@@ -731,7 +1105,7 @@ async function processLinearWebhookOnEdge({
       lastError: null,
     });
 
-    if (existing?.agyConversationId && runnerConfigured) {
+    if (!isClaudeApp && existing?.agyConversationId && runnerConfigured) {
       await store.enqueueJob({
         agentSessionId,
         kind: "stop_session",
@@ -744,10 +1118,18 @@ async function processLinearWebhookOnEdge({
       });
     }
 
+    const claudeUrl =
+      existing?.claudeSessionUrl ||
+      (existing?.claudeSessionId ? `https://claude.ai/code/${existing.claudeSessionId}` : "");
     const stopLines = [
-      `🛑 Received Linear stop signal. Cloudflare Edge has locked further callbacks and queued cancellation on the Runner.`,
+      isClaudeApp
+        ? `🛑 Received Linear stop signal. Cloudflare Edge has locked further callbacks.`
+        : `🛑 Received Linear stop signal. Cloudflare Edge has locked further callbacks and queued cancellation on the Runner.`,
       existing?.agyConversationId
         ? `- Session ID: \`agy --remote-agent --conversation=${existing.agyConversationId}\``
+        : null,
+      claudeUrl
+        ? `- Claude Code Cloud session: ${claudeUrl} (if a turn is still running on Anthropic cloud, you can stop or archive it there)`
         : null,
     ].filter(Boolean);
 
@@ -784,6 +1166,19 @@ async function processLinearWebhookOnEdge({
     return;
   }
 
+  if (isClaudeApp) {
+    await dispatchClaudeRoutineFromLinear({
+      event,
+      app,
+      cfg,
+      store,
+      publicBaseUrl,
+      existing,
+      fetchImpl,
+    });
+    return;
+  }
+
   const runnerStatus = await store.getRunnerStatus({ target });
   const runnerNoun = target === "mac" ? "Mac Runner" : "Runner";
   const ackBody = runnerStatus.online
@@ -796,30 +1191,20 @@ async function processLinearWebhookOnEdge({
     ephemeral: true,
   });
 
-  let issueContext = event.issue || {};
-  const isFollowUp = Boolean(action === "prompted" && existing?.agyConversationId);
-  if (event.issue?.id) {
-    try {
-      const detailed = await linearClient.getIssueContext(event.issue.id);
-      if (detailed) {
-        issueContext = detailed;
-      }
-    } catch (err) {
-      logError("edge_issue_context_warning", {
-        issueId: event.issue.id,
-        appKey,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
+  const issueContext = await loadIssueContextSafe(linearClient, event, appKey);
+  const isFollowUp = Boolean(
+    action === "prompted" && (existing?.agyConversationId || existing?.claudeSessionId)
+  );
 
+  const resolvedIssueId =
+    issueContext?.id || existing?.issueId || event.issue?.id || null;
   const suggestedBranchName =
     String(issueContext?.branchName || existing?.suggestedBranchName || "").trim() || null;
 
   await store.upsertSession(agentSessionId, {
     appKey,
     target,
-    issueId: issueContext?.id || existing?.issueId || event.issue?.id || null,
+    issueId: resolvedIssueId,
     issueIdentifier:
       issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
@@ -839,6 +1224,111 @@ async function processLinearWebhookOnEdge({
       sessionCallback,
     },
   });
+
+  await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: resolvedIssueId,
+    issueContext,
+    phase: "start",
+    isFollowUp,
+    cfg,
+  });
+}
+
+async function dispatchClaudeRoutineGitHubFeedback({
+  ghEvent,
+  session,
+  app,
+  cfg,
+  store,
+  publicBaseUrl,
+  attempts,
+  maxRounds,
+  baseUrls,
+  fetchImpl = fetch,
+}) {
+  const { linearClient, callbackSecret } = app;
+  const agentSessionId = session.linearSessionId;
+  const routineReady = Boolean(
+    resolveRoutineFireUrl(cfg.claudeRoutine) && cfg.claudeRoutine.token
+  );
+  const eventTargetLabel =
+    ghEvent.kind === "ci_failure" ? ghEvent.name : `PR #${ghEvent.prNumber}`;
+
+  if (!routineReady) {
+    await store.upsertSession(agentSessionId, {
+      status: "error",
+      lastError: "Claude Routine is not configured",
+    });
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "error",
+        body: "⚠️ Claude Code Routine is not configured on Cloudflare Edge yet (missing CLAUDE_ROUTINE_FIRE_URL / CLAUDE_ROUTINE_TOKEN).",
+      },
+    });
+    return;
+  }
+
+  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId);
+  const text = buildClaudeRoutineGitHubFeedbackText({
+    ghEvent,
+    session,
+    attempts,
+    maxRounds,
+    sessionCallback,
+  });
+
+  try {
+    const fired = await fireClaudeRoutine({
+      ...cfg.claudeRoutine,
+      text,
+      fetchImpl,
+    });
+    const mergedExternalUrls = fired.sessionUrl
+      ? mergeExternalUrls(baseUrls, [{ label: "Claude Code Cloud", url: fired.sessionUrl }])
+      : undefined;
+
+    await store.upsertSession(agentSessionId, {
+      claudeSessionId: fired.sessionId || session.claudeSessionId || null,
+      claudeSessionUrl: fired.sessionUrl || session.claudeSessionUrl || null,
+      ...(mergedExternalUrls ? { externalUrls: mergedExternalUrls } : {}),
+      status: "active",
+      lastError: null,
+    });
+
+    if (mergedExternalUrls && mergedExternalUrls.length > 0) {
+      await safeUpdateSession(linearClient, {
+        id: agentSessionId,
+        externalUrls: mergedExternalUrls,
+      });
+    }
+
+    const baseMsg =
+      ghEvent.kind === "ci_failure"
+        ? `⚠️ CI failed (${ghEvent.name}) — triggered Claude Code Routine fix (attempt ${attempts}/${maxRounds})`
+        : `💬 Received PR #${ghEvent.prNumber} review feedback (@${ghEvent.reviewer}) — triggered Claude Code Routine (attempt ${attempts}/${maxRounds})`;
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "thought",
+        body: fired.sessionUrl ? `${baseMsg} (${fired.sessionUrl})` : baseMsg,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await store.upsertSession(agentSessionId, {
+      status: "error",
+      lastError: msg,
+    });
+    await safeCreateActivity(linearClient, {
+      agentSessionId,
+      content: {
+        type: "error",
+        body: `❌ Failed to trigger Claude Code Routine for ${eventTargetLabel}: ${msg}`,
+      },
+    });
+  }
 }
 
 async function processGitHubWebhookOnEdge({
@@ -868,10 +1358,13 @@ async function processGitHubWebhookOnEdge({
     return;
   }
 
+  const defaultExternal = resolveDefaultExternalUrl(session);
   const baseUrls =
     Array.isArray(session.externalUrls) && session.externalUrls.length > 0
       ? session.externalUrls
-      : [ANTIGRAVITY_EXTERNAL_URL];
+      : defaultExternal
+        ? [defaultExternal]
+        : [];
 
   if (ghEvent.kind === "pr_sync") {
     const isNewPr = session.prUrl !== ghEvent.prUrl;
@@ -940,13 +1433,16 @@ async function processGitHubWebhookOnEdge({
     return;
   }
 
+  const hasRemoteSession = Boolean(session.agyConversationId || session.claudeSessionId);
+  const isClaudeRoutineSession = target === "claude" || session.execution === "claude-routine";
+
   if (ghEvent.kind === "ci_failure") {
     if (
       session.execution === "local" ||
       session.execution === "local-cli" ||
       !cfg.github.ciAutoFix ||
       session.workflowPolicy?.ciAutoFix === false ||
-      !session.agyConversationId
+      !hasRemoteSession
     ) {
       return;
     }
@@ -1001,9 +1497,25 @@ async function processGitHubWebhookOnEdge({
       ciFixAttempts: attempts,
       lastCiFixSha: ghEvent.headSha || null,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
-      status: "queued_followup",
+      status: isClaudeRoutineSession ? "active" : "queued_followup",
       lastActivityType: null,
     });
+
+    if (isClaudeRoutineSession) {
+      await dispatchClaudeRoutineGitHubFeedback({
+        ghEvent,
+        session,
+        app,
+        cfg,
+        store,
+        publicBaseUrl,
+        attempts,
+        maxRounds,
+        baseUrls,
+        fetchImpl,
+      });
+      return;
+    }
 
     await safeCreateActivity(linearClient, {
       agentSessionId,
@@ -1033,7 +1545,7 @@ async function processGitHubWebhookOnEdge({
       session.execution === "local-cli" ||
       !cfg.github.reviewAutoResume ||
       session.workflowPolicy?.reviewAutoResume === false ||
-      !session.agyConversationId
+      !hasRemoteSession
     ) {
       return;
     }
@@ -1102,10 +1614,26 @@ async function processGitHubWebhookOnEdge({
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       reviewFixAttempts: attempts,
       externalUrls,
-      status: "queued_followup",
+      status: isClaudeRoutineSession ? "active" : "queued_followup",
       lastActivityType: null,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
+
+    if (isClaudeRoutineSession) {
+      await dispatchClaudeRoutineGitHubFeedback({
+        ghEvent,
+        session,
+        app,
+        cfg,
+        store,
+        publicBaseUrl,
+        attempts,
+        maxRounds,
+        baseUrls: externalUrls,
+        fetchImpl,
+      });
+      return;
+    }
 
     await safeCreateActivity(linearClient, {
       agentSessionId,
@@ -1242,12 +1770,16 @@ async function handleCloudSessionCallback({
 
   let mergedExternalUrls;
   const sessionPatch = {};
+  if (typeof payload.prBranch === "string" && payload.prBranch.trim()) {
+    sessionPatch.prBranch = payload.prBranch.trim();
+  }
   if (urlAdditions.length > 0) {
+    const defaultExternal = resolveDefaultExternalUrl(existingSession);
     const baseUrls =
       Array.isArray(existingSession?.externalUrls) && existingSession.externalUrls.length > 0
         ? existingSession.externalUrls
-        : existingSession?.agyConversationId
-          ? [ANTIGRAVITY_EXTERNAL_URL]
+        : defaultExternal
+          ? [defaultExternal]
           : [];
     mergedExternalUrls = mergeExternalUrls(baseUrls, urlAdditions);
     sessionPatch.externalUrls = mergedExternalUrls;
@@ -1292,6 +1824,18 @@ async function handleCloudSessionCallback({
     lastActivityType: type,
     ...(type === "response" ? { completionSource: "callback" } : {}),
   });
+
+  if (type === "response") {
+    scheduleBackground(
+      ctx,
+      maybeAutoTransitionIssueState({
+        linearClient,
+        issueId: existingSession?.issueId,
+        phase: "complete",
+        cfg,
+      })
+    );
+  }
 
   if (type === "response" || type === "error" || type === "elicitation") {
     scheduleBackground(
@@ -1531,6 +2075,17 @@ async function handleRunnerApi({
             ...body.linearActivity,
           });
           const actType = body.linearActivity?.content?.type;
+          if (actType === "response") {
+            scheduleBackground(
+              ctx,
+              maybeAutoTransitionIssueState({
+                linearClient: sessionApp.linearClient,
+                issueId: body.sessionPatch?.issueId || current?.issueId,
+                phase: "complete",
+                cfg,
+              })
+            );
+          }
           if (actType === "response" || actType === "error" || actType === "elicitation") {
             scheduleBackground(
               ctx,
@@ -1607,6 +2162,17 @@ async function handleRunnerApi({
       });
       agentActivityId = act?.agentActivity?.id || null;
       const actType = body.activity?.content?.type;
+      if (actType === "response") {
+        scheduleBackground(
+          ctx,
+          maybeAutoTransitionIssueState({
+            linearClient: sessionApp.linearClient,
+            issueId: body.sessionPatch?.issueId || current?.issueId,
+            phase: "complete",
+            cfg,
+          })
+        );
+      }
       if (actType === "response" || actType === "error" || actType === "elicitation") {
         scheduleBackground(
           ctx,

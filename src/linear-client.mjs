@@ -32,6 +32,14 @@ const ISSUE_CONTEXT_QUERY = `
         id
         key
         name
+        states {
+          nodes {
+            id
+            name
+            type
+            position
+          }
+        }
       }
       project {
         id
@@ -61,8 +69,50 @@ const ISSUE_CONTEXT_QUERY = `
         }
       }
       state {
+        id
         name
         type
+      }
+    }
+  }
+`;
+
+const ISSUE_STATE_QUERY = `
+  query IssueStateInfo($id: String!) {
+    issue(id: $id) {
+      id
+      state {
+        id
+        name
+        type
+      }
+      team {
+        id
+        key
+        states {
+          nodes {
+            id
+            name
+            type
+            position
+          }
+        }
+      }
+    }
+  }
+`;
+
+const ISSUE_UPDATE_STATE_MUTATION = `
+  mutation IssueUpdateState($id: String!, $input: IssueUpdateInput!) {
+    issueUpdate(id: $id, input: $input) {
+      success
+      issue {
+        id
+        state {
+          id
+          name
+          type
+        }
       }
     }
   }
@@ -153,6 +203,19 @@ export class LinearClient {
   async getIssueContext(issueId) {
     const data = await this.graphql(ISSUE_CONTEXT_QUERY, { id: issueId });
     return data?.issue || null;
+  }
+
+  async getIssueStateInfo(issueId) {
+    const data = await this.graphql(ISSUE_STATE_QUERY, { id: issueId });
+    return data?.issue || null;
+  }
+
+  async updateIssueState(issueId, stateId) {
+    const data = await this.graphql(ISSUE_UPDATE_STATE_MUTATION, {
+      id: issueId,
+      input: { stateId },
+    });
+    return data?.issueUpdate || { success: false };
   }
 
   async createAgentActivity({

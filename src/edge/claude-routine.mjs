@@ -1,0 +1,501 @@
+import { isLinearThreadPlaceholder } from "../webhook.mjs";
+
+export const DEFAULT_CLAUDE_ROUTINE_BETA = "experimental-cc-routine-2026-04-01";
+export const DEFAULT_CLAUDE_ROUTINE_VERSION = "2023-06-01";
+export const MAX_ROUTINE_FIRE_TEXT_CHARS = 65_000;
+
+const GITHUB_REPO_STRICT_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_URL_REPO_RE =
+  /github\.com[/:]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?(?=[/?#)\s,;:'"]|$)/gi;
+const REPO_TAG_RE = /\[repo\s*[:=]\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)\]/gi;
+
+function normalizeRepoSlug(raw) {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/\.git$/i, "");
+  return GITHUB_REPO_STRICT_RE.test(cleaned) ? cleaned : "";
+}
+
+function formatGuidance(guidance) {
+  if (!guidance) {
+    return "";
+  }
+  if (typeof guidance === "string") {
+    return guidance.trim();
+  }
+  if (Array.isArray(guidance)) {
+    return guidance
+      .map((item) => {
+        if (typeof item === "string") return item.trim();
+        if (item && typeof item === "object") {
+          return String(item.body ?? item.content ?? "").trim();
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  if (typeof guidance === "object") {
+    return String(guidance.body ?? guidance.content ?? "").trim();
+  }
+  return "";
+}
+
+function truncateBlock(text, maxChars) {
+  const clean = String(text || "").trim();
+  if (!clean || clean.length <= maxChars) {
+    return clean;
+  }
+  const suffix = "\n[truncated]";
+  const budget = Math.max(0, maxChars - suffix.length);
+  return `${clean.slice(0, budget)}${suffix}`;
+}
+
+export function truncateRoutineText(text, maxChars = MAX_ROUTINE_FIRE_TEXT_CHARS) {
+  const raw = String(text || "");
+  if (raw.length <= maxChars) {
+    return raw;
+  }
+  const suffix = "\n\n[truncated]";
+  if (maxChars <= suffix.length) {
+    return raw.slice(0, Math.max(0, maxChars));
+  }
+  return `${raw.slice(0, maxChars - suffix.length)}${suffix}`;
+}
+
+/**
+ * Resolve the Anthropic Routine /fire endpoint URL from an explicit URL or routine ID.
+ */
+export function resolveRoutineFireUrl({ fireUrl = "", routineId = "", apiBaseUrl = "" } = {}) {
+  const cleanFireUrl = String(fireUrl || "").trim();
+  if (cleanFireUrl) {
+    try {
+      const parsed = new URL(cleanFireUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return cleanFireUrl;
+      }
+      return "";
+    } catch {
+      return "";
+    }
+  }
+
+  const cleanRoutineId = String(routineId || "").trim();
+  if (!cleanRoutineId) {
+    return "";
+  }
+
+  const baseRaw = String(apiBaseUrl || "").trim() || "https://api.anthropic.com";
+  try {
+    const parsedBase = new URL(baseRaw);
+    if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") {
+      return "";
+    }
+  } catch {
+    return "";
+  }
+
+  return `${baseRaw.replace(/\/+$/, "")}/v1/claude_code/routines/${encodeURIComponent(
+    cleanRoutineId
+  )}/fire`;
+}
+
+/**
+ * Extract deduplicated owner/repo hints and workspace context labels from Linear event metadata.
+ */
+export function extractRepoHints({ issueContext, promptContext, comment, existing } = {}) {
+  const seen = new Set();
+  const repos = [];
+
+  const pushRepo = (candidate) => {
+    const slug = normalizeRepoSlug(candidate);
+    if (!slug) return;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    repos.push(slug);
+  };
+
+  pushRepo(existing?.prRepo);
+  pushRepo(existing?.githubRepo);
+
+  const projectName = String(issueContext?.project?.name || "").trim() || null;
+  const teamName = String(issueContext?.team?.name || issueContext?.team?.key || "").trim() || null;
+  if (projectName && GITHUB_REPO_STRICT_RE.test(projectName)) {
+    pushRepo(projectName);
+  }
+
+  const textSources = [
+    typeof comment === "string" ? comment : comment?.body,
+    promptContext,
+    issueContext?.description,
+    issueContext?.title,
+    issueContext?.project?.description,
+  ]
+    .map((v) => String(v || ""))
+    .filter(Boolean);
+
+  for (const text of textSources) {
+    for (const match of text.matchAll(REPO_TAG_RE)) {
+      pushRepo(match[1]);
+    }
+    for (const match of text.matchAll(GITHUB_URL_REPO_RE)) {
+      pushRepo(match[1]);
+    }
+  }
+
+  return { repos, projectName, teamName };
+}
+
+function buildCallbackSectionLines(sessionCallback, repoHint) {
+  const lines = [];
+  const callbackUrl = String(sessionCallback?.callbackUrl || "").trim();
+  const callbackToken = String(sessionCallback?.callbackToken || "").trim();
+  const examplePrRepo = repoHint || "<owner>/<repo>";
+
+  lines.push(
+    "## Execution Rules",
+    "1. Match and switch into the corresponding connected repository using Repo Hints, `[repo: owner/repo]`, Project/Team name, or issue details. If the target repository is ambiguous or missing among connected repositories, send an `elicitation` callback asking which repository to use before making code changes.",
+    "2. Work on the Existing PR branch if listed above; otherwise use the Suggested Branch (fallback `feat/<identifier>`).",
+    "3. Run the relevant tests and checks, commit your changes cleanly, and push the branch to origin.",
+    `4. **GitHub Proxy (REST for PRs)**: Anthropic's cloud GitHub proxy blocks GitHub GraphQL (so \`gh pr create\` and \`gh issue\` return 403). Use GitHub REST API (\`gh api repos/${examplePrRepo}/pulls -f title="..." -f head="<branch>" -f base="<base>" -f body="..."\`) or built-in GitHub tools to create or update the PR, and include both the PR URL and branch name in your final \`response\` callback.`
+  );
+
+  if (callbackUrl && callbackToken) {
+    lines.push(
+      "5. **Linear Session Callback (Required)**:",
+      `   - Callback URL: \`${callbackUrl}\``,
+      `   - Bearer Token: \`${callbackToken}\``,
+      "   - NEVER commit, write into source/docs files, or paste the Bearer token into PR descriptions, commit messages, or git history.",
+      "   - Post intermediate progress (`thought`) and final completion (`response` or blocking `elicitation` / `error`) via HTTPS POST:",
+      "   ```bash",
+      "   # Progress update",
+      `   curl -sS -X POST "${callbackUrl}" \\`,
+      `     -H "Authorization: Bearer ${callbackToken}" \\`,
+      '     -H "Content-Type: application/json" \\',
+      '     -d \'{"type":"thought","body":"Investigating target repository and planning fix."}\'',
+      "",
+      "   # Ask for clarification if repository/requirements are ambiguous",
+      `   curl -sS -X POST "${callbackUrl}" \\`,
+      `     -H "Authorization: Bearer ${callbackToken}" \\`,
+      '     -H "Content-Type: application/json" \\',
+      '     -d \'{"type":"elicitation","body":"Please confirm which repository to modify."}\'',
+      "",
+      "   # Final completion (attach prUrl and prBranch so PR/follow-up tracking stays linked)",
+      `   curl -sS -X POST "${callbackUrl}" \\`,
+      `     -H "Authorization: Bearer ${callbackToken}" \\`,
+      '     -H "Content-Type: application/json" \\',
+      `     -d '{"type":"response","body":"Done. Opened PR ...","prUrl":"https://github.com/${examplePrRepo}/pull/1","prBranch":"<branch>"}'`,
+      "",
+      "   # Unrecoverable failure",
+      `   curl -sS -X POST "${callbackUrl}" \\`,
+      `     -H "Authorization: Bearer ${callbackToken}" \\`,
+      '     -H "Content-Type: application/json" \\',
+      '     -d \'{"type":"error","body":"Failure reason"}\'',
+      "   ```"
+    );
+  }
+
+  return lines;
+}
+
+/**
+ * Build the structured Markdown dispatch payload for Anthropic Routine /fire from a Linear event.
+ */
+export function buildClaudeRoutineDispatchText({
+  event,
+  issueContext,
+  existing = null,
+  sessionCallback = null,
+  isFollowUp = false,
+} = {}) {
+  const issue = issueContext || event?.issue || {};
+  const identifier = String(issue.identifier || event?.issue?.identifier || "UNKNOWN-ISSUE").trim();
+  const title = String(issue.title || event?.issue?.title || "").trim();
+  const issueUrl = String(issue.url || event?.issue?.url || "").trim();
+  const stateName = String(issue.state?.name || event?.issue?.state?.name || "").trim();
+  const suggestedBranch = String(
+    issue.branchName || existing?.suggestedBranchName || ""
+  ).trim();
+  const labels = (issue.labels?.nodes || []).map((l) => l?.name).filter(Boolean);
+  const creatorName = String(
+    event?.creator?.displayName ||
+      event?.creator?.name ||
+      event?.triggerActor?.displayName ||
+      event?.triggerActor?.name ||
+      ""
+  ).trim();
+  const guidanceText = formatGuidance(event?.guidance);
+  const rawCommentBody = String(event?.promptBody || event?.comment?.body || "").trim();
+  const latestPrompt = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
+  const promptContext = String(event?.promptContext || "").trim();
+
+  const { repos, projectName, teamName } = extractRepoHints({
+    issueContext: issue,
+    promptContext,
+    comment: latestPrompt || event?.comment,
+    existing,
+  });
+
+  const headerTitle = isFollowUp ? "[Linear Follow-up]" : "[New Linear Issue]";
+  const headerLines = [
+    `# ${headerTitle} ${identifier}${title ? `: ${title}` : ""}`,
+    "",
+    issueUrl ? `- **Issue URL**: ${issueUrl}` : null,
+    stateName ? `- **State**: ${stateName}` : null,
+    teamName ? `- **Team**: ${teamName}` : null,
+    projectName ? `- **Project**: ${projectName}` : null,
+    labels.length > 0 ? `- **Labels**: ${labels.join(", ")}` : null,
+    suggestedBranch ? `- **Suggested Branch**: \`${suggestedBranch}\`` : null,
+    repos.length > 0 ? `- **Repo Hints**: ${repos.map((r) => `\`${r}\``).join(", ")}` : null,
+    creatorName ? `- **Triggered By**: ${creatorName}` : null,
+  ].filter((line) => line !== null);
+
+  const hasExistingPrContext = Boolean(
+    isFollowUp ||
+      existing?.prUrl ||
+      existing?.prBranch ||
+      existing?.prRepo ||
+      existing?.claudeSessionUrl
+  );
+  const existingPrLines = [];
+  if (hasExistingPrContext) {
+    existingPrLines.push(
+      "",
+      "## Existing Pull Request / Session",
+      existing?.prUrl ? `- **PR URL**: ${existing.prUrl}` : null,
+      existing?.prRepo ? `- **PR Repo**: \`${existing.prRepo}\`` : null,
+      existing?.prNumber ? `- **PR Number**: #${existing.prNumber}` : null,
+      existing?.prBranch ? `- **PR Branch**: \`${existing.prBranch}\`` : null,
+      existing?.claudeSessionUrl ? `- **Previous Cloud Session**: ${existing.claudeSessionUrl}` : null,
+      "- **IMPORTANT**: Check out the existing PR branch and push new commits to it instead of opening a duplicate PR."
+    );
+  }
+
+  const fixedTailLines = ["", ...buildCallbackSectionLines(sessionCallback, repos[0])];
+  const headerText = headerLines.join("\n");
+  const existingPrText = existingPrLines.filter((line) => line !== null).join("\n");
+  const tailText = fixedTailLines.join("\n");
+
+  const fixedLength = headerText.length + existingPrText.length + tailText.length + 128;
+  const variableBudget = Math.max(2_000, MAX_ROUTINE_FIRE_TEXT_CHARS - fixedLength);
+  const perSectionCap = Math.max(600, Math.floor(variableBudget / 4));
+
+  const variableSections = [];
+  if (guidanceText) {
+    variableSections.push("", "## Workspace Guidance", truncateBlock(guidanceText, perSectionCap));
+  }
+
+  const description = String(issue.description || "").trim();
+  if (description) {
+    variableSections.push("", "## Issue Description", truncateBlock(description, perSectionCap * 2));
+  }
+
+  const commentNodes = Array.isArray(issue.comments?.nodes) ? issue.comments.nodes : [];
+  if (commentNodes.length > 0) {
+    const renderedComments = commentNodes
+      .slice(-10)
+      .map((c) => {
+        const author = String(c?.user?.displayName || c?.user?.name || "User").trim();
+        const body = String(c?.body || "").trim();
+        return body ? `- **${author}**: ${truncateBlock(body, 1_500)}` : "";
+      })
+      .filter(Boolean);
+    if (renderedComments.length > 0) {
+      variableSections.push(
+        "",
+        "## Recent Comments",
+        truncateBlock(renderedComments.join("\n"), perSectionCap)
+      );
+    }
+  }
+
+  if (latestPrompt || promptContext) {
+    variableSections.push("", "## Latest Trigger Prompt");
+    if (latestPrompt) {
+      variableSections.push(truncateBlock(latestPrompt, perSectionCap));
+    }
+    if (promptContext && promptContext !== latestPrompt) {
+      if (latestPrompt) variableSections.push("");
+      variableSections.push(truncateBlock(promptContext, perSectionCap));
+    }
+  }
+
+  const combined = [
+    headerText,
+    existingPrText,
+    variableSections.join("\n"),
+    tailText,
+  ]
+    .filter((part) => Boolean(part && part.trim()))
+    .join("\n");
+
+  return truncateRoutineText(combined, MAX_ROUTINE_FIRE_TEXT_CHARS);
+}
+
+/**
+ * Build a GitHub CI failure or PR review feedback payload for Anthropic Routine /fire.
+ */
+export function buildClaudeRoutineGitHubFeedbackText({
+  ghEvent,
+  session = null,
+  attempts = 1,
+  maxRounds = 3,
+  sessionCallback = null,
+} = {}) {
+  const repo = String(ghEvent?.repo || session?.prRepo || session?.githubRepo || "").trim();
+  const branch = String(ghEvent?.branch || session?.prBranch || "").trim();
+  const prNumber = ghEvent?.prNumber ?? session?.prNumber ?? null;
+  const prUrl = String(ghEvent?.prUrl || session?.prUrl || "").trim();
+  const issueLabel = String(session?.issueIdentifier || "").trim();
+  const isCi = ghEvent?.kind === "ci_failure";
+
+  const headerLines = [
+    `# ${isCi ? "[GitHub CI Failure]" : "[GitHub PR Review Feedback]"}${issueLabel ? ` ${issueLabel}` : ""}`,
+    "",
+    repo ? `- **Repository**: \`${repo}\`` : null,
+    prNumber ? `- **PR Number**: #${prNumber}` : null,
+    prUrl ? `- **PR URL**: ${prUrl}` : null,
+    branch ? `- **Branch**: \`${branch}\`` : null,
+    `- **Auto-Fix Round**: ${attempts}/${maxRounds}`,
+    session?.claudeSessionUrl ? `- **Previous Cloud Session**: ${session.claudeSessionUrl}` : null,
+  ].filter((line) => line !== null);
+
+  const detailLines = [];
+  if (isCi) {
+    detailLines.push(
+      "",
+      "## Failed Check Details",
+      ghEvent?.name ? `- **Check**: ${ghEvent.name}` : null,
+      ghEvent?.conclusion ? `- **Conclusion**: ${ghEvent.conclusion}` : null,
+      ghEvent?.headSha ? `- **Head SHA**: \`${ghEvent.headSha}\`` : null,
+      ghEvent?.detailsUrl ? `- **Details URL**: ${ghEvent.detailsUrl}` : null
+    );
+    if (ghEvent?.summary) {
+      detailLines.push("", "### Failure Summary", truncateBlock(ghEvent.summary, 4_000));
+    }
+  } else {
+    detailLines.push(
+      "",
+      "## Review Feedback Details",
+      ghEvent?.reviewer ? `- **Reviewer**: @${ghEvent.reviewer}` : null,
+      ghEvent?.state ? `- **Review State**: ${ghEvent.state}` : null,
+      ghEvent?.filePath
+        ? `- **Location**: \`${ghEvent.filePath}${ghEvent?.line ? `:${ghEvent.line}` : ""}\``
+        : null,
+      ghEvent?.commentUrl || ghEvent?.reviewUrl
+        ? `- **Feedback URL**: ${ghEvent.commentUrl || ghEvent.reviewUrl}`
+        : null
+    );
+    if (ghEvent?.body) {
+      detailLines.push("", "### Reviewer Comment", truncateBlock(ghEvent.body, 8_000));
+    }
+  }
+
+  const ruleLines = [
+    "",
+    "## Action Required",
+    `1. Check out branch \`${branch || "<pr-branch>"}\` in repository \`${repo || "<owner>/<repo>"}\`.`,
+    isCi
+      ? "2. Diagnose and fix the failing check/test, run verification locally in the workspace, and push commits to the **same PR branch** (do not open a new PR)."
+      : "2. Address the review feedback cleanly, run relevant tests, and push commits to the **same PR branch** (do not open a new PR).",
+  ];
+
+  const callbackUrl = String(sessionCallback?.callbackUrl || "").trim();
+  const callbackToken = String(sessionCallback?.callbackToken || "").trim();
+  if (callbackUrl && callbackToken) {
+    ruleLines.push(
+      "3. Report progress (`thought`) and final completion (`response` including `prUrl` and `prBranch`) or failure (`error`) via Linear Session Callback:",
+      `   - Callback URL: \`${callbackUrl}\``,
+      `   - Bearer Token: \`${callbackToken}\``,
+      "   - NEVER commit or expose the Bearer token in code, PR descriptions, or git history."
+    );
+  }
+
+  const combined = [
+    headerLines.join("\n"),
+    detailLines.filter((l) => l !== null).join("\n"),
+    ruleLines.join("\n"),
+  ].join("\n");
+
+  return truncateRoutineText(combined, MAX_ROUTINE_FIRE_TEXT_CHARS);
+}
+
+function redactToken(message, token) {
+  const text = String(message || "");
+  if (!token) {
+    return text;
+  }
+  return text.split(token).join("[redacted]");
+}
+
+/**
+ * Trigger an Anthropic Claude Code Routine via its official /fire HTTPS endpoint.
+ */
+export async function fireClaudeRoutine({
+  fireUrl = "",
+  routineId = "",
+  apiBaseUrl = "",
+  token = "",
+  betaHeader = "",
+  apiVersion = "",
+  text = "",
+  fetchImpl = fetch,
+} = {}) {
+  const resolvedUrl = resolveRoutineFireUrl({ fireUrl, routineId, apiBaseUrl });
+  if (!resolvedUrl) {
+    throw new Error(
+      "Missing or invalid Anthropic Routine /fire URL (CLAUDE_ROUTINE_FIRE_URL / CLAUDE_ROUTINE_ID)"
+    );
+  }
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) {
+    throw new Error("Missing Anthropic Routine bearer token (CLAUDE_ROUTINE_TOKEN)");
+  }
+
+  const safeText = truncateRoutineText(String(text || ""), MAX_ROUTINE_FIRE_TEXT_CHARS);
+  const res = await fetchImpl(resolvedUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${cleanToken}`,
+      "anthropic-beta": String(betaHeader || "").trim() || DEFAULT_CLAUDE_ROUTINE_BETA,
+      "anthropic-version": String(apiVersion || "").trim() || DEFAULT_CLAUDE_ROUTINE_VERSION,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ text: safeText }),
+  });
+
+  const rawBody = await res.text();
+  let data = null;
+  if (rawBody) {
+    try {
+      data = JSON.parse(rawBody);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok) {
+    const rawReason =
+      data?.error?.message || data?.error || data?.message || rawBody || res.statusText || "Error";
+    const snippet = redactToken(
+      typeof rawReason === "string" ? rawReason : JSON.stringify(rawReason),
+      cleanToken
+    )
+      .trim()
+      .slice(0, 400);
+    throw new Error(`Anthropic Routine /fire failed (${res.status}): ${snippet}`);
+  }
+
+  const sessionId = String(data?.claude_code_session_id || data?.session_id || "").trim();
+  const explicitUrl = String(data?.claude_code_session_url || data?.url || "").trim();
+  const sessionUrl =
+    explicitUrl || (sessionId ? `https://claude.ai/code/${sessionId}` : "");
+
+  return {
+    ok: true,
+    sessionId,
+    sessionUrl,
+    raw: data,
+  };
+}

@@ -459,17 +459,20 @@ export class D1BridgeStore {
           !s ||
           !s.agyConversationId ||
           s.execution === "local" ||
-          s.execution === "local-cli"
+          s.execution === "local-cli" ||
+          s.execution === "claude-cloud" ||
+          s.execution === "claude-routine"
         ) {
           return false;
         }
-        if (targetSet) {
-          const sessTarget = String(s.target || s.appKey || "cloud")
-            .trim()
-            .toLowerCase();
-          if (!targetSet.has(sessTarget)) {
-            return false;
-          }
+        const sessTarget = String(s.target || s.appKey || "cloud")
+          .trim()
+          .toLowerCase();
+        if (sessTarget === "claude") {
+          return false;
+        }
+        if (targetSet && !targetSet.has(sessTarget)) {
+          return false;
         }
         return true;
       })
@@ -504,13 +507,15 @@ export class D1BridgeStore {
         .filter(Boolean)
     );
 
+    const sessionMatchSql = `(agy_conversation_id IS NOT NULL OR extra_json LIKE '%"claudeSessionId"%')`;
+
     if (prNums.size > 0) {
       const numList = Array.from(prNums).slice(0, 20);
       const placeholders = numList.map(() => "?").join(", ");
       const res1 = await this.db
         .prepare(
           `SELECT * FROM sessions
-           WHERE agy_conversation_id IS NOT NULL
+           WHERE ${sessionMatchSql}
              AND pr_number IN (${placeholders})
            ORDER BY updated_at DESC
            LIMIT 20`
@@ -535,7 +540,7 @@ export class D1BridgeStore {
       const res2 = await this.db
         .prepare(
           `SELECT * FROM sessions
-           WHERE agy_conversation_id IS NOT NULL
+           WHERE ${sessionMatchSql}
              AND (LOWER(pr_branch) = ? OR LOWER(suggested_branch_name) = ?)
            ORDER BY updated_at DESC
            LIMIT 20`
@@ -564,7 +569,7 @@ export class D1BridgeStore {
       const res3 = await this.db
         .prepare(
           `SELECT * FROM sessions
-           WHERE agy_conversation_id IS NOT NULL
+           WHERE ${sessionMatchSql}
              AND UPPER(issue_identifier) IN (${placeholders})
            ORDER BY updated_at DESC
            LIMIT 20`
