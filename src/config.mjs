@@ -153,6 +153,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       name: String(p.name || p.key || ""),
       description: String(p.description || ""),
       execution: p.execution ? String(p.execution).trim() : (parsed.defaultExecution ? String(parsed.defaultExecution).trim() : "remote"),
+      allowRemote: p.allowRemote !== false,
       localBridgeUrl: String(p.localBridgeUrl || parsed.defaultLocalBridgeUrl || "").trim(),
       localCwd: String(p.localCwd || parsed.defaultLocalCwd || "").trim(),
       localSession: String(p.localSession || parsed.defaultLocalSession || "").trim(),

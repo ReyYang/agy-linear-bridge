@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 import {
   assertAllowedLocalCwd,
+  assertAllowedRemoteProject,
   EdgeRunner,
   resolveDefaultLocalBridgeEnvPaths,
 } from "../runner.mjs";
@@ -570,6 +571,214 @@ test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medi
     assert.equal(completeCalls[1].linearActivity.content.body, "MAC_FOLLOWUP_OPUS");
     assert.equal(completeCalls[1].sessionPatch.resolvedModel, "claude-opus-5-5-high");
     assert.equal(completeCalls[1].sessionPatch.resolvedLabelEffort, "high");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote / [exec: remote], streams watcher, and enforces allowRemote & denied patterns", async () => {
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-mac-hybrid-")));
+  const appDir = path.join(tmpDir, "personal-app");
+  const notesDir = path.join(tmpDir, "personal-notes");
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(notesDir, { recursive: true });
+
+  const launches = [];
+  const resumes = [];
+  const watches = [];
+  const spawned = [];
+  const completeCalls = [];
+
+  const spawnImpl = () => {
+    spawned.push(true);
+    throw new Error("should not spawn local cli when remote requested");
+  };
+
+  const fetchImpl = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (String(url).includes("/complete")) {
+      completeCalls.push(body);
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    const runner = new EdgeRunner({
+      config: {
+        publicBaseUrl: "https://edge.example.com",
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret", targets: ["mac"] },
+        launcher: { agyBin: "/usr/local/bin/agy", remoteMode: "accept-edits", disableG1Credits: true },
+        router: { mode: "rules" },
+        watcher: { enabled: true },
+        projectsConfig: {
+          defaultExecution: "local-cli",
+          defaultMode: "accept-edits",
+          defaultModel: "gemini-4-neon-medium",
+          defaultEffort: "medium",
+          allowedLocalRoots: [appDir, notesDir],
+          deniedPathPatterns: ["corp-alpha", "corp-beta"],
+          projects: [
+            {
+              key: "personal-app",
+              name: "personal-app",
+              githubRepo: "octocat-demo/personal-app",
+              remoteProject: "remote-uuid-personal-app",
+              localCwd: appDir,
+              allowRemote: true,
+              linear: { projectNames: ["personal-app"], labels: ["personal-app"] },
+            },
+            {
+              key: "personal-notes",
+              name: "personal-notes",
+              localCwd: notesDir,
+              allowRemote: false,
+              linear: { projectNames: ["personal-notes"], labels: ["personal-notes"] },
+            },
+            {
+              key: "corp-alpha",
+              name: "corp-alpha",
+              githubRepo: "acme/corp-alpha",
+              remoteProject: "remote-uuid-blocked",
+              allowRemote: true,
+              linear: { labels: ["corp-alpha"] },
+            },
+          ],
+        },
+      },
+      launcher: {
+        async launchNew(args) {
+          launches.push(args);
+          return { ok: true, conversationId: "mac-ace-conv-1", aceUvmId: "uvm-99", logFile: "/tmp/ace.log" };
+        },
+        async resume(args) {
+          resumes.push(args);
+          return { ok: true, conversationId: args.conversationId, aceUvmId: "uvm-99", logFile: "/tmp/ace-r.log" };
+        },
+      },
+      watcher: {
+        active: new Map(),
+        activeCount() {
+          return this.active.size;
+        },
+        start(args) {
+          watches.push(args);
+          this.active.set(args.agentSessionId, args);
+          return true;
+        },
+        stop(id) {
+          this.active.delete(id);
+        },
+        stopAll() {
+          this.active.clear();
+        },
+      },
+      fetchImpl,
+      spawnImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    // 1) exec:remote label dispatches to Mac account cloud Remote Agent + starts watcher
+    await runner._handleLinearDispatchJob(
+      "job-rem-1",
+      "sess-rem-1",
+      {
+        event: { action: "created", promptBody: "Refactor networking layer" },
+        issueContext: {
+          id: "iss-rem-1",
+          identifier: "ENG-101",
+          title: "Refactor",
+          project: { name: "personal-app" },
+          labels: { nodes: [{ name: "exec:remote" }] },
+        },
+        sessionCallback: {
+          agentSessionId: "sess-rem-1",
+          callbackUrl: "https://edge.example.com/api/sessions/sess-rem-1/activity",
+          callbackToken: "cb-tok-1",
+        },
+      },
+      null
+    );
+
+    assert.equal(spawned.length, 0);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].remoteProject, "remote-uuid-personal-app");
+    assert.equal(launches[0].model, "gemini-4-neon-medium");
+    assert.equal(completeCalls[0].sessionPatch.execution, "remote");
+    assert.equal(completeCalls[0].sessionPatch.agyConversationId, "mac-ace-conv-1");
+    assert.equal(watches.length, 1);
+    assert.equal(watches[0].conversationId, "mac-ace-conv-1");
+
+    // 2) Follow-up on the remote session uses launcher.resume with execution=remote preserved
+    await runner._handleLinearDispatchJob(
+      "job-rem-2",
+      "sess-rem-1",
+      {
+        event: { action: "prompted", promptBody: "Also add unit test" },
+        issueContext: {
+          id: "iss-rem-1",
+          identifier: "ENG-101",
+          labels: { nodes: [{ name: "exec:remote" }, { name: "model:opus" }] },
+        },
+        sessionCallback: {
+          agentSessionId: "sess-rem-1",
+          callbackUrl: "https://edge.example.com/api/sessions/sess-rem-1/activity",
+          callbackToken: "cb-tok-1",
+        },
+      },
+      completeCalls[0].sessionPatch
+    );
+
+    assert.equal(resumes.length, 1);
+    assert.equal(resumes[0].conversationId, "mac-ace-conv-1");
+    assert.equal(resumes[0].model, "claude-opus-5-5-high");
+    assert.equal(completeCalls[1].sessionPatch.execution, "remote");
+
+    // 3) allowRemote=false refuses cloud Remote Agent cleanly with elicitation
+    await runner._handleLinearDispatchJob(
+      "job-rem-block",
+      "sess-rem-block",
+      {
+        event: { action: "created", promptBody: "[exec: remote] Sync notes" },
+        issueContext: {
+          id: "iss-rem-2",
+          identifier: "ENG-102",
+          project: { name: "personal-notes" },
+          labels: { nodes: [] },
+        },
+      },
+      null
+    );
+
+    assert.equal(launches.length, 1);
+    assert.equal(completeCalls[2].sessionPatch.status, "awaiting_clarification");
+    assert.equal(completeCalls[2].linearActivity.content.type, "elicitation");
+    assert.match(completeCalls[2].linearActivity.content.body, /allowRemote: false/);
+
+    // 4) Denied repository patterns are still blocked on remote path
+    await assert.rejects(
+      () =>
+        runner._handleLinearDispatchJob(
+          "job-rem-denied",
+          "sess-rem-denied",
+          {
+            event: { action: "created", promptBody: "[exec: remote] Touch corp" },
+            issueContext: {
+              id: "iss-rem-3",
+              identifier: "ENG-103",
+              labels: { nodes: [{ name: "corp-alpha" }] },
+            },
+          },
+          null
+        ),
+      /restricted pattern "corp-alpha"/
+    );
+    assert.throws(
+      () => assertAllowedRemoteProject({ githubRepo: "org/corp-beta-service" }, { deniedPathPatterns: ["corp-beta"] }),
+      /restricted pattern "corp-beta"/
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -942,6 +942,8 @@ async function processGitHubWebhookOnEdge({
 
   if (ghEvent.kind === "ci_failure") {
     if (
+      session.execution === "local" ||
+      session.execution === "local-cli" ||
       !cfg.github.ciAutoFix ||
       session.workflowPolicy?.ciAutoFix === false ||
       !session.agyConversationId
@@ -1027,6 +1029,8 @@ async function processGitHubWebhookOnEdge({
 
   if (ghEvent.kind === "pr_review" || ghEvent.kind === "pr_review_comment") {
     if (
+      session.execution === "local" ||
+      session.execution === "local-cli" ||
       !cfg.github.reviewAutoResume ||
       session.workflowPolicy?.reviewAutoResume === false ||
       !session.agyConversationId
@@ -1395,7 +1399,11 @@ async function handleRunnerApi({
         Number(body.watcherMaxConcurrent) > 0
           ? Math.min(20, Number(body.watcherMaxConcurrent))
           : 4;
-      const watchable = await store.listActiveWatchableSessions({ maxAgeMs, limit });
+      const watchable = await store.listActiveWatchableSessions({
+        maxAgeMs,
+        limit,
+        targets: activeTargets,
+      });
       activeSessions = watchable.map((s) => ({
         linearSessionId: s.linearSessionId,
         agyConversationId: s.agyConversationId,

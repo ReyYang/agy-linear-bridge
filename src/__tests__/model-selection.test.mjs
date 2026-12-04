@@ -8,8 +8,11 @@ import { EventDispatcher } from "../dispatcher.mjs";
 import { RemoteAgentLauncher } from "../launcher.mjs";
 import {
   normalizeEffort,
+  normalizeExecutionSpec,
   normalizeModelSpec,
+  parseExecutionDirective,
   parseModelDirective,
+  resolveExecutionSelection,
   resolveModelSelection,
 } from "../model-selection.mjs";
 import { SessionStore } from "../store.mjs";
@@ -457,5 +460,76 @@ test("resolveModelSelection handles mid-thread label switches, preserves unchang
       effort: "medium",
       source: "default",
     }
+  );
+});
+
+test("parseExecutionDirective and resolveExecutionSelection resolve remote/local-cli overrides cleanly", () => {
+  assert.equal(normalizeExecutionSpec("remote"), "remote");
+  assert.equal(normalizeExecutionSpec("agyremote"), "remote");
+  assert.equal(normalizeExecutionSpec("local"), "local-cli");
+  assert.equal(normalizeExecutionSpec("local-cli"), "local-cli");
+  assert.equal(normalizeExecutionSpec("invalid"), "");
+
+  assert.deepEqual(
+    parseExecutionDirective({
+      texts: ["```\n[exec: local]\n```\n请切换到 [model: opus, exec: remote]"],
+    }),
+    { execution: "remote", source: "directive" }
+  );
+
+  assert.deepEqual(
+    parseExecutionDirective({
+      texts: ["Run via --remote-agent please"],
+    }),
+    { execution: "remote", source: "directive" }
+  );
+
+  assert.deepEqual(
+    parseExecutionDirective({
+      texts: ["Normal issue description"],
+      labels: [{ name: "exec:remote" }],
+    }),
+    { execution: "remote", source: "label" }
+  );
+
+  // Precedence: comment > issue > label > workflow > project > projectsConfig.defaultExecution
+  const projectsConfig = { defaultExecution: "local-cli" };
+  assert.deepEqual(
+    resolveExecutionSelection({
+      commentText: "[exec: local]",
+      issueDescription: "[exec: remote]",
+      issueLabels: [{ name: "exec:remote" }],
+      workflowFrontmatter: { execution: "remote" },
+      project: { execution: "remote" },
+      projectsConfig,
+    }),
+    { execution: "local-cli", source: "comment" }
+  );
+
+  assert.deepEqual(
+    resolveExecutionSelection({
+      commentText: "Please proceed",
+      issueLabels: [{ name: "exec:remote" }],
+      projectsConfig,
+    }),
+    { execution: "remote", source: "label" }
+  );
+
+  assert.deepEqual(
+    resolveExecutionSelection({
+      commentText: "Please proceed",
+      projectsConfig,
+    }),
+    { execution: "local-cli", source: "projects-default" }
+  );
+
+  // Legacy HTTP bridge config `execution: "local"` remains `"local"` when unoverridden
+  assert.deepEqual(
+    resolveExecutionSelection({
+      commentText: "Run bridge",
+      project: { execution: "local" },
+      projectsConfig: { defaultExecution: "local-cli" },
+    }),
+    { execution: "local", source: "project" }
   );
 });

@@ -13,7 +13,11 @@ import {
   RemoteAgentLauncher,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
-import { parseModelDirective, resolveModelSelection } from "./model-selection.mjs";
+import {
+  parseModelDirective,
+  resolveExecutionSelection,
+  resolveModelSelection,
+} from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
@@ -80,6 +84,28 @@ export function assertAllowedLocalCwd(cwd, projectsConfig = null) {
     );
   }
   return resolvedCwd;
+}
+
+/**
+ * Validate that a project dispatched to Remote Agent never references denied repository patterns.
+ */
+export function assertAllowedRemoteProject(project, projectsConfig = null) {
+  const candidates = [project?.githubRepo, project?.key, project?.name]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  const configuredDenied = Array.isArray(projectsConfig?.deniedPathPatterns)
+    ? projectsConfig.deniedPathPatterns
+    : [];
+  const deniedPatterns = [...getEnvDeniedPathPatterns(), ...configuredDenied]
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean);
+  for (const cand of candidates) {
+    for (const pat of deniedPatterns) {
+      if (cand.includes(pat)) {
+        throw new Error(`Remote execution blocked: project matches restricted pattern "${pat}"`);
+      }
+    }
+  }
 }
 
 function parseAgyJsonOutput(stdoutText) {
@@ -378,7 +404,7 @@ export class EdgeRunner {
     for (const sess of activeSessions) {
       const sid = String(sess?.linearSessionId || "").trim();
       const convId = String(sess?.agyConversationId || "").trim();
-      if (!sid || !convId || sess?.execution === "local") {
+      if (!sid || !convId || sess?.execution === "local" || sess?.execution === "local-cli") {
         continue;
       }
       if (this.watcher?.active instanceof Map && this.watcher.active.has(sid)) {
@@ -448,9 +474,7 @@ export class EdgeRunner {
     const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
     const activeJobIds = Array.from(this.activeJobs.keys());
     const requestHydration = Boolean(
-      this._needsHydration &&
-        this.config.watcher?.enabled !== false &&
-        this.targets.includes("cloud")
+      this._needsHydration && this.config.watcher?.enabled !== false
     );
 
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
@@ -769,6 +793,7 @@ export class EdgeRunner {
 
       const convId = launchResult.conversationId || existing.agyConversationId;
       const sessionPatch = {
+        execution: "remote",
         agyConversationId: convId,
         ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
         ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
@@ -816,10 +841,23 @@ export class EdgeRunner {
       return;
     }
 
-    // Dedicated Mac local-cli mode: match only allowlisted local repositories and spawn `agy -p`.
-    if (projectsConfig.defaultExecution === "local-cli") {
-      const matched = matchProjectDeterministically(issueContext, projectsConfig);
-      const matchedEntry = matched?.project || null;
+    const matched = matchProjectDeterministically(issueContext, projectsConfig);
+    const matchedEntry = matched?.project || null;
+    const preloadedWorkflow = matchedEntry ? await this._loadWorkflowSafe(matchedEntry) : null;
+    const execChoice = resolveExecutionSelection({
+      commentText: [event.promptBody, event.comment?.body, event.promptContext]
+        .filter(Boolean)
+        .join("\n\n"),
+      issueTitle: issueContext?.title || "",
+      issueDescription: issueContext?.description || "",
+      issueLabels: issueContext?.labels || [],
+      workflowFrontmatter: preloadedWorkflow?.frontmatter || {},
+      project: matchedEntry,
+      projectsConfig,
+    });
+
+    // Mac or project-level local-cli mode: match only allowlisted local repositories and spawn `agy -p`.
+    if (execChoice.execution === "local-cli") {
       if (!matchedEntry) {
         const choices = projectsConfig.projects
           .map((p) => `- \`${p.key}\` (${p.name || p.key})`)
@@ -850,10 +888,8 @@ export class EdgeRunner {
       }
 
       const memoryBank = resolveMemoryBank(matchedEntry);
-      const [workflow, memoryContext] = await Promise.all([
-        this._loadWorkflowSafe(matchedEntry),
-        this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
-      ]);
+      const workflow = preloadedWorkflow;
+      const memoryContext = await this._prefetchMemorySafe({ bank: memoryBank, issueContext });
       const localFm = workflow?.frontmatter || {};
       const resolvedLocalMode =
         (typeof localFm.mode === "string" && localFm.mode.trim()) ||
@@ -945,7 +981,7 @@ export class EdgeRunner {
     }
 
     // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy bridge.
-    if (projectsConfig.defaultExecution === "local") {
+    if (projectsConfig.defaultExecution === "local" && execChoice.execution === "local") {
       const matchedEntry = matchProjectDeterministically(issueContext, projectsConfig)?.project || null;
       const localProject = {
         key: matchedEntry?.key || "local-mac",
@@ -1034,6 +1070,73 @@ export class EdgeRunner {
         },
       });
       return;
+    }
+
+    const isRestrictedLocalRunner = Boolean(
+      projectsConfig.defaultExecution === "local-cli" ||
+        (Array.isArray(projectsConfig.allowedLocalRoots) &&
+          projectsConfig.allowedLocalRoots.length > 0) ||
+        !this.targets.includes("cloud")
+    );
+
+    if (execChoice.execution === "remote" && isRestrictedLocalRunner) {
+      if (!matchedEntry) {
+        const remoteChoices = projectsConfig.projects
+          .filter((p) => p.allowRemote !== false && (p.remoteProject || p.githubRepo))
+          .map((p) => `- \`${p.key}\` (${p.name || p.key})`)
+          .join("\n");
+        await this._reportJobComplete(jobId, {
+          status: "completed",
+          agentSessionId,
+          sessionPatch: {
+            issueId: issueContext?.id || event.issue?.id || null,
+            issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+            execution: "remote",
+            status: "awaiting_clarification",
+            lastError: null,
+          },
+          linearActivity: {
+            content: {
+              type: "elicitation",
+              body: [
+                "Mac runner could not unambiguously match a project for cloud Remote Agent execution.",
+                remoteChoices
+                  ? `Please link an allowlisted Linear project or add one of these labels:\n${remoteChoices}`
+                  : "No remote-eligible projects are configured on this Mac runner.",
+              ].join("\n\n"),
+            },
+          },
+        });
+        return;
+      }
+
+      assertAllowedRemoteProject(matchedEntry, projectsConfig);
+
+      if (
+        matchedEntry.allowRemote === false ||
+        (!matchedEntry.remoteProject && !matchedEntry.githubRepo)
+      ) {
+        await this._reportJobComplete(jobId, {
+          status: "completed",
+          agentSessionId,
+          sessionPatch: {
+            issueId: issueContext?.id || event.issue?.id || null,
+            issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+            projectKey: matchedEntry.key,
+            projectName: matchedEntry.name || matchedEntry.key,
+            execution: "remote",
+            status: "awaiting_clarification",
+            lastError: null,
+          },
+          linearActivity: {
+            content: {
+              type: "elicitation",
+              body: `❌ Project **${matchedEntry.name || matchedEntry.key}** is restricted to local Mac execution (\`allowRemote: false\`) and cannot run on Google Cloud Remote Agent. Remove \`exec:remote\` or \`[exec: remote]\` to run locally.`,
+            },
+          },
+        });
+        return;
+      }
     }
 
     let effectiveProjectsConfig = projectsConfig;
@@ -1195,8 +1298,14 @@ export class EdgeRunner {
     }
 
     const memoryBank = resolveMemoryBank(decision.project);
+    const workflowPromise =
+      decision.project?.key &&
+      matchedEntry?.key &&
+      decision.project.key === matchedEntry.key
+        ? Promise.resolve(preloadedWorkflow)
+        : this._loadWorkflowSafe(decision.project);
     const [workflow, memoryContext] = await Promise.all([
-      this._loadWorkflowSafe(decision.project),
+      workflowPromise,
       this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
     ]);
 
@@ -1264,6 +1373,7 @@ export class EdgeRunner {
       issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
       projectKey: decision.project?.key || "default",
       projectName: decision.project?.name || remoteProject,
+      execution: "remote",
       remoteProject,
       githubRepo: decision.project?.githubRepo || null,
       resolvedMode,
@@ -1532,6 +1642,14 @@ export class EdgeRunner {
   }
 
   async _handleGitHubFeedbackJob(jobId, agentSessionId, payload, existing) {
+    if (existing?.execution === "local" || existing?.execution === "local-cli") {
+      await this._reportJobComplete(jobId, {
+        status: "completed",
+        agentSessionId,
+      });
+      return;
+    }
+
     if (!existing?.agyConversationId) {
       await this._reportJobComplete(jobId, {
         status: "failed",

@@ -431,10 +431,14 @@ export class D1BridgeStore {
     return Number(row?.cnt || 0);
   }
 
-  async listActiveWatchableSessions({ maxAgeMs = 7_200_000, limit = 20 } = {}) {
+  async listActiveWatchableSessions({ maxAgeMs = 7_200_000, limit = 20, targets = null } = {}) {
     await ensureEdgeSchema(this.db);
     const safeAgeMs = Math.max(60_000, Number(maxAgeMs) || 7_200_000);
     const safeLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+    const targetSet =
+      Array.isArray(targets) && targets.length > 0
+        ? new Set(targets.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean))
+        : null;
     const cutoffIso = new Date(this.nowFn() - safeAgeMs).toISOString();
     const res = await this.db
       .prepare(
@@ -445,14 +449,30 @@ export class D1BridgeStore {
          ORDER BY updated_at DESC
          LIMIT ?`
       )
-      .bind(cutoffIso, safeLimit * 2)
+      .bind(cutoffIso, safeLimit * 3)
       .all();
 
     return (res?.results || [])
       .map(rowToSession)
-      .filter(
-        (s) => s && s.agyConversationId && s.execution !== "local" && s.execution !== "local-cli"
-      )
+      .filter((s) => {
+        if (
+          !s ||
+          !s.agyConversationId ||
+          s.execution === "local" ||
+          s.execution === "local-cli"
+        ) {
+          return false;
+        }
+        if (targetSet) {
+          const sessTarget = String(s.target || s.appKey || "cloud")
+            .trim()
+            .toLowerCase();
+          if (!targetSet.has(sessTarget)) {
+            return false;
+          }
+        }
+        return true;
+      })
       .slice(0, safeLimit);
   }
 

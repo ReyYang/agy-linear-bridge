@@ -413,3 +413,165 @@ export function resolveModelSelection({
     source: chosenEffort ? "effort-only" : null,
   };
 }
+
+const REMOTE_EXEC_ALIASES = new Set([
+  "remote",
+  "remote-agent",
+  "agy-remote",
+  "agyremote",
+  "ace",
+  "cloud",
+]);
+const LOCAL_CLI_EXEC_ALIASES = new Set([
+  "local-cli",
+  "local_cli",
+  "cli",
+  "local",
+  "mac",
+  "mac-cli",
+  "agy-cli",
+]);
+const LOCAL_BRIDGE_EXEC_ALIASES = new Set(["local-bridge"]);
+
+/**
+ * Normalize an execution mode alias from user directives or Linear labels.
+ */
+export function normalizeExecutionSpec(raw) {
+  const lowered = String(raw || "")
+    .trim()
+    .toLowerCase();
+  if (!lowered) {
+    return "";
+  }
+  if (REMOTE_EXEC_ALIASES.has(lowered)) {
+    return "remote";
+  }
+  if (LOCAL_CLI_EXEC_ALIASES.has(lowered)) {
+    return "local-cli";
+  }
+  if (LOCAL_BRIDGE_EXEC_ALIASES.has(lowered)) {
+    return "local";
+  }
+  return "";
+}
+
+function normalizeConfigExecution(raw) {
+  const lowered = String(raw || "")
+    .trim()
+    .toLowerCase();
+  if (lowered === "local" || lowered === "local-cli" || lowered === "remote") {
+    return lowered;
+  }
+  return normalizeExecutionSpec(lowered);
+}
+
+function parseSingleExecutionTextDirective(text) {
+  const cleaned = stripFencedCode(text);
+  if (!cleaned.trim()) {
+    return "";
+  }
+
+  const bracketRe = /\[([^\]]{2,160})\]/g;
+  for (const match of cleaned.matchAll(bracketRe)) {
+    const inside = match[1];
+    const execPair = inside.match(/\b(?:exec|execution)\s*[:=]\s*([A-Za-z0-9._-]+)\b/i);
+    if (execPair?.[1]) {
+      const normalized = normalizeExecutionSpec(execPair[1]);
+      if (normalized) {
+        return normalized;
+      }
+    }
+  }
+
+  const flagMatch = cleaned.match(/(?:^|\s)--(?:exec|execution)(?:=|\s+)([A-Za-z0-9._-]+)\b/i);
+  if (flagMatch?.[1]) {
+    const normalized = normalizeExecutionSpec(flagMatch[1]);
+    if (normalized) {
+      return normalized;
+    }
+  }
+
+  if (/(?:^|\s)--remote-agent(?:\s|$)/i.test(cleaned)) {
+    return "remote";
+  }
+
+  return "";
+}
+
+/**
+ * Extract execution mode overrides (`local-cli` vs `remote`) from text directives and Linear labels.
+ */
+export function parseExecutionDirective({ texts = [], labels = [] } = {}) {
+  for (const text of texts) {
+    const exec = parseSingleExecutionTextDirective(text);
+    if (exec) {
+      return { execution: exec, source: "directive" };
+    }
+  }
+
+  const rawLabelList = Array.isArray(labels)
+    ? labels
+    : Array.isArray(labels?.nodes)
+      ? labels.nodes
+      : [];
+  const normalizedLabels = rawLabelList
+    .map((l) => (typeof l === "string" ? l : l?.name || ""))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const label of normalizedLabels) {
+    const match = label.match(/^(?:exec|execution)\s*[:=]\s*([A-Za-z0-9._-]+)$/i);
+    if (match?.[1]) {
+      const exec = normalizeExecutionSpec(match[1]);
+      if (exec) {
+        return { execution: exec, source: "label" };
+      }
+    }
+  }
+
+  return { execution: "", source: null };
+}
+
+/**
+ * Resolve effective execution mode across comment directives, issue text/labels, WORKFLOW.md, and config defaults.
+ */
+export function resolveExecutionSelection({
+  commentText = "",
+  issueTitle = "",
+  issueDescription = "",
+  issueLabels = [],
+  workflowFrontmatter = {},
+  project = null,
+  projectsConfig = null,
+} = {}) {
+  const commentDirective = parseExecutionDirective({ texts: [commentText] });
+  if (commentDirective.execution) {
+    return { execution: commentDirective.execution, source: "comment" };
+  }
+
+  const issueTextDirective = parseExecutionDirective({
+    texts: [issueTitle, issueDescription],
+  });
+  if (issueTextDirective.execution) {
+    return { execution: issueTextDirective.execution, source: "issue" };
+  }
+
+  const labelDirective = parseExecutionDirective({ labels: issueLabels });
+  if (labelDirective.execution) {
+    return { execution: labelDirective.execution, source: "label" };
+  }
+
+  const candidates = [
+    { raw: workflowFrontmatter?.execution, source: "workflow" },
+    { raw: project?.execution, source: "project" },
+    { raw: projectsConfig?.defaultExecution, source: "projects-default" },
+  ];
+  for (const cand of candidates) {
+    const normalized = normalizeConfigExecution(cand.raw);
+    if (normalized) {
+      return { execution: normalized, source: cand.source };
+    }
+  }
+
+  return { execution: "remote", source: "fallback" };
+}

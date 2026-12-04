@@ -2076,3 +2076,113 @@ test("Edge Worker multi-app /apps/mac isolation, /health apps.{cloud,mac}, and f
     ["sample-app", "model:opus", "effort:high"]
   );
 });
+
+test("Edge worker isolates hydrateActiveSessions by runner targets and skips local-cli auto-resume on GitHub feedback", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = 1_760_000_000_000;
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lin-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-sec",
+    RUNNER_SHARED_SECRET: "runner-sec",
+  };
+
+  await store.upsertSession("sess-cloud-remote", {
+    target: "cloud",
+    appKey: "cloud",
+    execution: "remote",
+    agyConversationId: "conv-cloud-1",
+    status: "active",
+  });
+  await store.upsertSession("sess-mac-remote", {
+    target: "mac",
+    appKey: "mac",
+    execution: "remote",
+    agyConversationId: "conv-mac-rem-1",
+    prRepo: "octocat-demo/sample-app",
+    prNumber: 12,
+    status: "active",
+  });
+  await store.upsertSession("sess-mac-local-cli", {
+    target: "mac",
+    appKey: "mac",
+    execution: "local-cli",
+    agyConversationId: "conv-mac-cli-1",
+    prRepo: "octocat-demo/sample-app",
+    prNumber: 15,
+    status: "active",
+  });
+
+  const handler = createEdgeWorkerHandler({ nowFn: () => nowMs });
+  const pollAs = async (targets, runnerId) => {
+    const res = await handler(
+      new Request("https://bridge.example.com/api/runner/poll", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer runner-sec",
+        },
+        body: JSON.stringify({
+          runnerId,
+          targets,
+          hydrateActiveSessions: true,
+        }),
+      }),
+      env
+    );
+    return res.json();
+  };
+
+  const cloudRes = await pollAs(["cloud"], "r-cloud");
+  assert.deepEqual(
+    cloudRes.activeSessions.map((s) => s.linearSessionId),
+    ["sess-cloud-remote"]
+  );
+
+  const macRes = await pollAs(["mac"], "r-mac");
+  assert.deepEqual(
+    macRes.activeSessions.map((s) => s.linearSessionId),
+    ["sess-mac-remote"]
+  );
+
+  // GitHub review webhook on local-cli session must NOT enqueue cloud github_feedback resume
+  const ghReviewPayload = Buffer.from(
+    JSON.stringify({
+      action: "submitted",
+      repository: { full_name: "octocat-demo/sample-app" },
+      pull_request: {
+        number: 15,
+        html_url: "https://github.com/octocat-demo/sample-app/pull/15",
+        head: { ref: "eng-15-fix" },
+      },
+      review: {
+        id: 501,
+        state: "changes_requested",
+        body: "Please add tests",
+        user: { login: "reviewer1", type: "User" },
+        html_url: "https://github.com/octocat-demo/sample-app/pull/15#pullrequestreview-501",
+      },
+    }),
+    "utf8"
+  );
+  const ghRes = await handler(
+    new Request("https://bridge.example.com/webhooks/github", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": "pull_request_review",
+        "X-GitHub-Delivery": "gh-del-local-15",
+        "X-Hub-Signature-256": signGitHub("gh-sec", ghReviewPayload),
+      },
+      body: ghReviewPayload,
+    }),
+    env
+  );
+  assert.equal(ghRes.status, 200);
+  const macJobsAfterGh = await pollAs(["mac"], "r-mac");
+  assert.equal(macJobsAfterGh.jobs.length, 0);
+});
