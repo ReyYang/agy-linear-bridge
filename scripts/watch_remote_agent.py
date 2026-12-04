@@ -35,10 +35,27 @@ CTRL_O_SUFFIX_RE = re.compile(r"\s*\(ctrl\+o to expand\)\s*$", re.IGNORECASE)
 LOADING_CONV_RE = re.compile(r"^Loading conversation\b", re.IGNORECASE)
 STARTUP_BANNER_SPINNER_RE = re.compile(r"^Signing in\b", re.IGNORECASE)
 PROMPT_ECHO_RE = re.compile(r"^(?:❯|›|>)\s+\S")
+PROMPT_MARKER_RE = re.compile(r"^[>❯›]$")
+ARTIFACT_REVIEW_HINT_RE = re.compile(
+    r"^\d+\s+artifacts?\s*[·•]\s*/artifact to review$", re.IGNORECASE
+)
+ARTIFACT_REVIEW_TRAILING_RE = re.compile(
+    r"\s+\d+\s+artifacts?\s*[·•]\s*/artifact to review$", re.IGNORECASE
+)
+CTRL_R_REVIEW_RE = re.compile(
+    r"^Press ctrl\+r to review pending artifacts\.?$", re.IGNORECASE
+)
+ESC_TO_CANCEL_HINT_RE = re.compile(
+    r"(?:^|\(|[·•]\s*|\s{2,})esc to cancel(?:\)|$|\s)", re.IGNORECASE
+)
+SECRET_PREVIEW_RE = re.compile(
+    r"(token|secret|bearer|oauth|cookie|credential|authorization)", re.IGNORECASE
+)
 
 
 def _clean_spinner_text(raw: str) -> str:
-    text = re.sub(r"[.…]+$", "", raw.strip()).strip()
+    text = ARTIFACT_REVIEW_TRAILING_RE.sub("", raw.strip()).strip()
+    text = re.sub(r"[.…]+$", "", text).strip()
     return re.sub(r"\s+", " ", text)
 
 
@@ -64,12 +81,27 @@ def _is_banner_or_chrome_line(s: str) -> bool:
         or s.lower().endswith("workspace")
         or "(google ai" in s.lower()
         or _is_startup_banner_spinner(s)
+        or ARTIFACT_REVIEW_HINT_RE.match(s)
+        or CTRL_R_REVIEW_RE.match(s)
         or DIVIDER_RE.match(s)
         or SPINNER_LINE_RE.match(s)
         or RUNNING_TASK_RE.match(s)
         or WORKED_FOR_RE.match(s)
-        or s in (">", "❯", "›")
+        or PROMPT_MARKER_RE.match(s)
     )
+
+
+def _has_prompt_box(footer_lines: list[str]) -> bool:
+    """Return True when `footer_lines` contains a divider + prompt marker + divider input box."""
+    for idx in range(len(footer_lines) - 2):
+        if not DIVIDER_RE.match(footer_lines[idx].strip()):
+            continue
+        if not PROMPT_MARKER_RE.match(footer_lines[idx + 1].strip()):
+            continue
+        for end_idx in range(idx + 2, min(len(footer_lines), idx + 6)):
+            if DIVIDER_RE.match(footer_lines[end_idx].strip()):
+                return True
+    return False
 
 
 def _find_screen_split(lines: list[str]) -> tuple[list[str], list[str]]:
@@ -80,7 +112,11 @@ def _find_screen_split(lines: list[str]) -> tuple[list[str], list[str]]:
     prompt_idx = -1
     for idx in range(len(lines) - 1, -1, -1):
         stripped = lines[idx].strip()
-        if stripped == ">" and idx > 0 and DIVIDER_RE.match(lines[idx - 1].strip()):
+        if (
+            PROMPT_MARKER_RE.match(stripped)
+            and idx > 0
+            and DIVIDER_RE.match(lines[idx - 1].strip())
+        ):
             prompt_idx = idx - 1
             break
 
@@ -209,7 +245,11 @@ def extract_snapshot(lines: list[str]) -> dict:
     normalized = _trim_outer_blank_lines(lines)
     content_lines, footer_lines = _find_screen_split(normalized)
 
-    has_esc_cancel = any("esc to cancel" in l.lower() for l in footer_lines)
+    content_non_empty = [l.strip() for l in content_lines if l.strip()]
+    has_prompt_box = _has_prompt_box(footer_lines)
+    has_esc_cancel = any("esc to cancel" in l.lower() for l in footer_lines) or any(
+        ESC_TO_CANCEL_HINT_RE.search(line) for line in content_non_empty[-3:]
+    )
     has_shortcuts = any("? for shortcuts" in l.lower() for l in footer_lines)
 
     raw_spinner_text = ""
@@ -268,8 +308,9 @@ def extract_snapshot(lines: list[str]) -> dict:
             if l.strip()
         )
     )
+    has_ready_prompt = bool(has_shortcuts or has_prompt_box)
     is_idle = bool(
-        has_shortcuts and has_conversation_content and not is_running and not has_loading_spinner
+        has_ready_prompt and has_conversation_content and not is_running and not has_loading_spinner
     )
 
     status_parts: list[str] = []
@@ -292,14 +333,26 @@ def extract_snapshot(lines: list[str]) -> dict:
     footer_preview = " | ".join(
         l.strip()
         for l in footer_lines
-        if l.strip() and not DIVIDER_RE.match(l.strip()) and l.strip() not in (">", "❯", "›")
+        if l.strip()
+        and not DIVIDER_RE.match(l.strip())
+        and not PROMPT_MARKER_RE.match(l.strip())
     )[:160]
+    raw_content_tail = " | ".join(content_non_empty[-2:])
+    content_tail_preview = (
+        "[redacted]"
+        if SECRET_PREVIEW_RE.search(raw_content_tail)
+        else raw_content_tail[:160]
+    )
 
     return {
         "isRunning": is_running,
         "isIdle": is_idle,
         "hasShortcuts": has_shortcuts,
+        "hasPromptBox": has_prompt_box,
+        "hasConversationContent": has_conversation_content,
+        "hasLoadingSpinner": has_loading_spinner,
         "footerPreview": footer_preview,
+        "contentTailPreview": content_tail_preview,
         "statusText": status_text,
         "runningTask": running_task,
         "actions": actions,
@@ -337,7 +390,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    extra_args = ["--conversation", args.conversation]
+    extra_args = ["--conversation", args.conversation, "--settings", '{"statusLine":null}']
     if args.project:
         extra_args.extend(["--project", args.project])
 
@@ -392,6 +445,9 @@ def main() -> int:
             last_status = initial["statusText"] if initial["isRunning"] else ""
             saw_running = bool(initial["isRunning"])
             last_diagnostic_at: float | None = None
+            non_idle_since: float | None = (
+                attached_at if (not initial["isRunning"] and not initial["isIdle"]) else None
+            )
             idle_since: float | None = (
                 attached_at if (initial["isIdle"] and initial["finalText"]) else None
             )
@@ -478,10 +534,22 @@ def main() -> int:
                     last_idle_hash = ""
 
                 elapsed_attached = max(0.0, now_after - attached_at)
+                if not snap["isRunning"] and not snap["isIdle"]:
+                    if non_idle_since is None:
+                        non_idle_since = now_after
+                else:
+                    non_idle_since = None
+                non_idle_elapsed = (
+                    max(0.0, now_after - non_idle_since)
+                    if non_idle_since is not None
+                    else 0.0
+                )
                 if (
-                    not saw_running
-                    and elapsed_attached >= 90.0
-                    and (last_diagnostic_at is None or (now_after - last_diagnostic_at) >= 300.0)
+                    (not saw_running and elapsed_attached >= 90.0)
+                    or (non_idle_since is not None and non_idle_elapsed >= 60.0)
+                ) and (
+                    last_diagnostic_at is None
+                    or (now_after - last_diagnostic_at) >= 300.0
                 ):
                     last_diagnostic_at = now_after
                     _emit(
@@ -491,9 +559,14 @@ def main() -> int:
                             "elapsedSeconds": round(elapsed_attached, 1),
                             "isRunning": snap["isRunning"],
                             "isIdle": snap["isIdle"],
+                            "sawRunning": saw_running,
                             "finalTextLen": len(snap["finalText"]),
                             "hasShortcuts": snap["hasShortcuts"],
+                            "hasPromptBox": snap["hasPromptBox"],
+                            "hasConversationContent": snap["hasConversationContent"],
+                            "hasLoadingSpinner": snap["hasLoadingSpinner"],
                             "footerPreview": snap["footerPreview"],
+                            "contentTailPreview": snap["contentTailPreview"],
                         }
                     )
     except Exception as exc:

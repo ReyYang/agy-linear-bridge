@@ -735,16 +735,195 @@ test("watch_remote_agent.py extracts no-marker direct replies, MiniTerm.raw_line
       elapsedSeconds: 92.1,
       isRunning: false,
       isIdle: false,
+      sawRunning: true,
       finalTextLen: 0,
-      hasShortcuts: true,
-      footerPreview: "? for shortcuts",
+      hasShortcuts: false,
+      hasPromptBox: false,
+      footerPreview: "Hindsight · coding-agent::agy-linear-bridge",
+      contentTailPreview: "Thinking...",
     });
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /Diagnostic session=sess-diag/);
+    assert.match(warnings[0], /sawRunning=true/);
+    assert.match(warnings[0], /promptBox=false/);
+    assert.match(warnings[0], /contentTail="Thinking\.\.\."/);
     assert.equal(activities.length, 0);
     assert.equal(watcher.activeCount(), 1);
     watcher.stopAll();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("watch_remote_agent.py handles custom/absent statusLine, artifact hints, login screen, MiniTerm CJK/CSI, and settings override", () => {
+  // 1. Custom statusLine (e.g. Hindsight) replaces `? for shortcuts` with a Chinese reply
+  const hindsightFooterFrame = [
+    "> 如何呢",
+    "已完成核心模型重构，并附带全部单测通过。",
+    "",
+    "第二段：接口说明如下。",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const hindsightSnap = parseSnapshotWithPython(hindsightFooterFrame);
+  assert.equal(hindsightSnap.isRunning, false);
+  assert.equal(hindsightSnap.hasShortcuts, false);
+  assert.equal(hindsightSnap.hasPromptBox, true);
+  assert.equal(hindsightSnap.isIdle, true);
+  assert.equal(
+    hindsightSnap.finalText,
+    "已完成核心模型重构，并附带全部单测通过。\n\n第二段：接口说明如下。"
+  );
+
+  // 2. Statusline turned completely off (nothing below bottom divider)
+  const noFooterFrame = [
+    "Worked for 12s",
+    "全部检查完成，无需人工干预。",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+  ];
+  const noFooterSnap = parseSnapshotWithPython(noFooterFrame);
+  assert.equal(noFooterSnap.isRunning, false);
+  assert.equal(noFooterSnap.hasShortcuts, false);
+  assert.equal(noFooterSnap.hasPromptBox, true);
+  assert.equal(noFooterSnap.isIdle, true);
+  assert.equal(noFooterSnap.finalText, "全部检查完成，无需人工干预。");
+
+  // 3. Login selection screen must NEVER look like an idle prompt box
+  const loginScreenFrame = [
+    "Welcome to the Antigravity CLI. You are currently not signed in.",
+    "Select login method:",
+    "> 1. Google OAuth",
+    "  2. Use a Google Cloud project",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const loginSnap = parseSnapshotWithPython(loginScreenFrame);
+  assert.equal(loginSnap.hasPromptBox, false);
+  assert.equal(loginSnap.isIdle, false);
+
+  // 4a. Artifact review hint combined with running spinner
+  const artifactSpinnerFrame = [
+    "⠋ Working...   1 artifact · /artifact to review",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const artifactSpinnerSnap = parseSnapshotWithPython(artifactSpinnerFrame);
+  assert.equal(artifactSpinnerSnap.isRunning, true);
+  assert.equal(artifactSpinnerSnap.isIdle, false);
+  assert.equal(artifactSpinnerSnap.statusText, "Working");
+
+  // 4b. Artifact review hint left at bottom after turn finishes must be stripped from finalText
+  const artifactIdleFrame = [
+    "Worked for 42 seconds",
+    "核心重构与测试已经完成。",
+    "1 artifact · /artifact to review",
+    "Press ctrl+r to review pending artifacts.",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const artifactIdleSnap = parseSnapshotWithPython(artifactIdleFrame);
+  assert.equal(artifactIdleSnap.isRunning, false);
+  assert.equal(artifactIdleSnap.isIdle, true);
+  assert.equal(artifactIdleSnap.finalText, "核心重构与测试已经完成。");
+
+  // 4c. Only startup banner + artifact review hint without real conversation content
+  const bannerOnlyArtifactFrame = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.24",
+    "     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)",
+    "1 artifact · /artifact to review",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const bannerOnlyArtifactSnap = parseSnapshotWithPython(bannerOnlyArtifactFrame);
+  assert.equal(bannerOnlyArtifactSnap.hasPromptBox, true);
+  assert.equal(bannerOnlyArtifactSnap.hasConversationContent, false);
+  assert.equal(bannerOnlyArtifactSnap.isIdle, false);
+
+  // 5a. `esc to cancel` as TUI status tail in content_lines keeps isRunning=true
+  const escCancelTailFrame = [
+    "● Ran (swift test)",
+    "(12s · esc to cancel)",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const escCancelTailSnap = parseSnapshotWithPython(escCancelTailFrame);
+  assert.equal(escCancelTailSnap.isRunning, true);
+  assert.equal(escCancelTailSnap.isIdle, false);
+
+  // 5b. Normal assistant prose mentioning `esc to cancel` stays idle
+  const escProseFrame = [
+    "Worked for 8s",
+    "当任务在运行中时，CLI 底部会显示 esc to cancel 提示。",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "Hindsight · coding-agent::agy-linear-bridge",
+  ];
+  const escProseSnap = parseSnapshotWithPython(escProseFrame);
+  assert.equal(escProseSnap.isRunning, false);
+  assert.equal(escProseSnap.isIdle, true);
+  assert.match(escProseSnap.finalText, /esc to cancel/);
+
+  // 6. MiniTerm CJK wide characters + CSI positioning/erase/rep/altScreen
+  const provScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "provision_remote_projects.py"
+  );
+  const pyMiniTerm = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('p', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "t = mod.MiniTerm(rows=8, cols=40)",
+    "t.feed('Old noise\\x1b[?1049h')",
+    "t.feed('\\x1b[1;1H中文：hello\\x1b[2d\\x1b[1G第\\x1b[2C二行')",
+    "t.feed('\\x1b[3;1H\\x1b[3C-\\x1b[3b!')",
+    "t.feed('\\x1b[4;1Habcd\\x1b[4;2H\\x1b[2X')",
+    "print(json.dumps(t.raw_lines()[:4], ensure_ascii=False))",
+  ].join("\n");
+  const termOut = JSON.parse(
+    execFileSync("python3", ["-c", pyMiniTerm, provScript], { encoding: "utf8" })
+  );
+  assert.equal(termOut[0], "中文：hello");
+  assert.equal(termOut[1], "第  二行");
+  assert.equal(termOut[2], "   ----!");
+  assert.equal(termOut[3], "a  d");
+
+  // 7. launch_remote_agent.py build_agy_settings_override
+  const launchScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "launch_remote_agent.py"
+  );
+  const pySettings = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('l', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "print(json.dumps({",
+    "  'no_g1': json.loads(mod.build_agy_settings_override(False)),",
+    "  'with_g1': json.loads(mod.build_agy_settings_override(True)),",
+    "}))",
+  ].join("\n");
+  const settingsOut = JSON.parse(
+    execFileSync("python3", ["-c", pySettings, launchScript], { encoding: "utf8" })
+  );
+  assert.deepEqual(settingsOut.no_g1, { statusLine: null });
+  assert.deepEqual(settingsOut.with_g1, { useG1Credits: false, statusLine: null });
 });

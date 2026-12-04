@@ -78,6 +78,13 @@ def should_pass_effort_flag(model: str, effort: str) -> bool:
     return True
 
 
+def build_agy_settings_override(disable_g1_credits: bool) -> str:
+    """Build a session-only --settings JSON payload disabling custom statusLine (and optional G1 credits)."""
+    if disable_g1_credits:
+        return json.dumps({"useG1Credits": False, "statusLine": None}, separators=(",", ":"))
+    return json.dumps({"statusLine": None}, separators=(",", ":"))
+
+
 def evaluate_resume_confirmation(
     *,
     post_send_log: str,
@@ -315,8 +322,7 @@ def main() -> int:
         cmd.extend(["--model", args.model])
     if should_pass_effort_flag(args.model, args.effort):
         cmd.extend(["--effort", args.effort])
-    if args.disable_g1_credits:
-        cmd.extend(["--settings", '{"useG1Credits":false}'])
+    cmd.extend(["--settings", build_agy_settings_override(bool(args.disable_g1_credits))])
 
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"

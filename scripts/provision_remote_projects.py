@@ -19,6 +19,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 from pathlib import Path
 
 USING_CLOUD_PROJECT_RE = re.compile(
@@ -28,6 +29,17 @@ CLOUD_PROJECT_NOT_FOUND_RE = re.compile(
     r'Cloud project "([^"]+)" not found', re.IGNORECASE
 )
 CHECKED_MARK_RE = re.compile(r"(\[[^\s\]]\]|[☑✓✔●])")
+
+
+def _char_display_width(ch: str) -> int:
+    """Return terminal display width (0, 1, or 2) for a Unicode character."""
+    if not ch:
+        return 0
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
 
 
 class MiniTerm:
@@ -40,6 +52,41 @@ class MiniTerm:
         self.r = 0
         self.c = 0
         self.partial = ""
+        self._last_char = " "
+
+    def _clear_cell(self, r: int, c: int) -> None:
+        """Clear cell (r, c) while keeping wide-character halves consistent."""
+        if not (0 <= r < self.rows and 0 <= c < self.cols):
+            return
+        if self.grid[r][c] == "" and c > 0:
+            self.grid[r][c - 1] = " "
+        if c + 1 < self.cols and self.grid[r][c + 1] == "":
+            self.grid[r][c + 1] = " "
+        self.grid[r][c] = " "
+
+    def _write_char(self, ch: str) -> None:
+        """Write one printable character respecting East Asian wide-character cell widths."""
+        width = _char_display_width(ch)
+        if width == 0:
+            return
+        if not (0 <= self.r < self.rows and 0 <= self.c < self.cols):
+            return
+        self._last_char = ch
+        if width == 2:
+            if self.c == self.cols - 1:
+                self._clear_cell(self.r, self.c)
+                self.grid[self.r][self.c] = ch
+                self.c = min(self.cols - 1, self.c + 1)
+                return
+            self._clear_cell(self.r, self.c)
+            self._clear_cell(self.r, self.c + 1)
+            self.grid[self.r][self.c] = ch
+            self.grid[self.r][self.c + 1] = ""
+            self.c = min(self.cols - 1, self.c + 2)
+            return
+        self._clear_cell(self.r, self.c)
+        self.grid[self.r][self.c] = ch
+        self.c = min(self.cols - 1, self.c + 1)
 
     def feed(self, text: str) -> None:
         s = self.partial + text
@@ -78,32 +125,79 @@ class MiniTerm:
                         self.c = min(self.cols - 1, self.c + (nums[0] if nums else 1))
                     elif cmd == "D":
                         self.c = max(0, self.c - (nums[0] if nums else 1))
+                    elif cmd == "E":
+                        self.r = min(self.rows - 1, self.r + (nums[0] if nums else 1))
+                        self.c = 0
+                    elif cmd == "F":
+                        self.r = max(0, self.r - (nums[0] if nums else 1))
+                        self.c = 0
                     elif cmd == "G":
                         self.c = max(0, min(self.cols - 1, (nums[0] - 1 if nums else 0)))
+                    elif cmd == "d":
+                        self.r = max(0, min(self.rows - 1, (nums[0] - 1 if nums else 0)))
+                    elif cmd == "h":
+                        if params.startswith("?") and any(
+                            p in ("1049", "1047", "47") for p in params[1:].split(";")
+                        ):
+                            self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                            self.r = 0
+                            self.c = 0
                     elif cmd == "J":
                         mode = nums[0] if nums else 0
-                        if mode == 2:
+                        if mode in (2, 3):
                             self.grid = [[" "] * self.cols for _ in range(self.rows)]
                         elif mode == 0:
                             for col in range(self.c, self.cols):
-                                self.grid[self.r][col] = " "
+                                self._clear_cell(self.r, col)
                             for row in range(self.r + 1, self.rows):
                                 self.grid[row] = [" "] * self.cols
+                        elif mode == 1:
+                            for row in range(0, self.r):
+                                self.grid[row] = [" "] * self.cols
+                            for col in range(0, min(self.c + 1, self.cols)):
+                                self._clear_cell(self.r, col)
                     elif cmd == "K":
                         mode = nums[0] if nums else 0
                         if mode == 0:
                             for col in range(self.c, self.cols):
-                                self.grid[self.r][col] = " "
+                                self._clear_cell(self.r, col)
                         elif mode == 1:
                             for col in range(0, min(self.c + 1, self.cols)):
-                                self.grid[self.r][col] = " "
+                                self._clear_cell(self.r, col)
                         elif mode == 2:
                             self.grid[self.r] = [" "] * self.cols
+                    elif cmd == "X":
+                        count = nums[0] if nums else 1
+                        for col in range(self.c, min(self.cols, self.c + count)):
+                            self._clear_cell(self.r, col)
+                    elif cmd == "L":
+                        count = max(0, min(self.rows - self.r, nums[0] if nums else 1))
+                        if count > 0:
+                            self.grid = (
+                                self.grid[: self.r]
+                                + [[" "] * self.cols for _ in range(count)]
+                                + self.grid[self.r : self.rows - count]
+                            )
+                    elif cmd == "M":
+                        count = max(0, min(self.rows - self.r, nums[0] if nums else 1))
+                        if count > 0:
+                            self.grid = (
+                                self.grid[: self.r]
+                                + self.grid[self.r + count :]
+                                + [[" "] * self.cols for _ in range(count)]
+                            )
                     elif cmd == "P":
                         count = nums[0] if nums else 1
+                        end_col = min(self.cols, self.c + count)
+                        for col in range(self.c, end_col):
+                            self._clear_cell(self.r, col)
                         row = self.grid[self.r]
-                        del row[self.c : min(self.cols, self.c + count)]
+                        del row[self.c : end_col]
                         row.extend([" "] * (self.cols - len(row)))
+                    elif cmd == "b":
+                        count = min(self.rows * self.cols, nums[0] if nums else 1)
+                        for _ in range(count):
+                            self._write_char(self._last_char)
                     i += len(m.group(0))
                 elif nxt == "]":
                     end = s.find("\x07", i + 2)
@@ -132,9 +226,7 @@ class MiniTerm:
                 self.c = max(0, self.c - 1)
                 i += 1
             elif ord(ch) >= 32:
-                if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
-                    self.grid[self.r][self.c] = ch
-                self.c = min(self.cols - 1, self.c + 1)
+                self._write_char(ch)
                 i += 1
             else:
                 i += 1

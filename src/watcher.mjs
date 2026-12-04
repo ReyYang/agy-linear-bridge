@@ -334,8 +334,9 @@ export class RemoteStreamWatcher {
 
     if (event === "diagnostic") {
       const footer = JSON.stringify(String(msg.footerPreview || "").slice(0, 120));
+      const contentTail = JSON.stringify(String(msg.contentTailPreview || "").slice(0, 120));
       this.logger.warn?.(
-        `[watcher] Diagnostic session=${agentSessionId} conv=${entry.conversationId} elapsed=${msg.elapsedSeconds}s running=${Boolean(msg.isRunning)} idle=${Boolean(msg.isIdle)} textLen=${Number(msg.finalTextLen || 0)} shortcuts=${Boolean(msg.hasShortcuts)} footer=${footer}`
+        `[watcher] Diagnostic session=${agentSessionId} conv=${entry.conversationId} elapsed=${msg.elapsedSeconds}s running=${Boolean(msg.isRunning)} idle=${Boolean(msg.isIdle)} sawRunning=${Boolean(msg.sawRunning)} textLen=${Number(msg.finalTextLen || 0)} shortcuts=${Boolean(msg.hasShortcuts)} promptBox=${Boolean(msg.hasPromptBox)} footer=${footer} contentTail=${contentTail}`
       );
     }
   }
