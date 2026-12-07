@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import errno
 import fcntl
 import json
@@ -294,6 +295,7 @@ class PtySession:
         self.master_fd = -1
         self.proc: subprocess.Popen[bytes] | None = None
         self.term = MiniTerm(rows=rows, cols=cols)
+        self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def __enter__(self) -> "PtySession":
         if self.log_path.exists():
@@ -365,7 +367,7 @@ class PtySession:
                             break
                         raise
                 if chunks:
-                    self.term.feed(b"".join(chunks).decode("utf-8", errors="replace"))
+                    self.term.feed(self._utf8_decoder.decode(b"".join(chunks), final=False))
 
     def send_bytes(self, data: bytes) -> None:
         view = memoryview(data)

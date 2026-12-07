@@ -927,3 +927,114 @@ test("watch_remote_agent.py handles custom/absent statusLine, artifact hints, lo
   assert.deepEqual(settingsOut.no_g1, { statusLine: null });
   assert.deepEqual(settingsOut.with_g1, { useG1Credits: false, statusLine: null });
 });
+
+test("PtySession incremental UTF-8 decoder & MiniTerm.raw_lines prevent replacement-char mojibake and preserve blank lines across split chunks", () => {
+  const provScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "provision_remote_projects.py"
+  );
+  const py = [
+    "import importlib.util, json, sys",
+    "spec_p = importlib.util.spec_from_file_location('p', sys.argv[1])",
+    "mod_p = importlib.util.module_from_spec(spec_p)",
+    "spec_p.loader.exec_module(mod_p)",
+    "spec_w = importlib.util.spec_from_file_location('w', sys.argv[2])",
+    "mod_w = importlib.util.module_from_spec(spec_w)",
+    "spec_w.loader.exec_module(mod_w)",
+    "sess = mod_p.PtySession('agy', '/tmp', [], rows=20, cols=80)",
+    "sample = '\\r\\n'.join([",
+    "  'Worked for 5s',",
+    "  '  1. 第一段说明',",
+    "  '',",
+    "  '  2. 默认选中「计入本月计划」（建议）',",
+    "  '─' * 40,",
+    "  '>',",
+    "  '─' * 40,",
+    "  '? for shortcuts   remote · yubai',",
+    "]).encode('utf-8')",
+    "needle = '计划」'.encode('utf-8')",
+    "split_at = sample.index(needle) + 7",
+    "chunk1, chunk2 = sample[:split_at], sample[split_at:]",
+    "sess.term.feed(sess._utf8_decoder.decode(chunk1, final=False))",
+    "sess.term.feed(sess._utf8_decoder.decode(chunk2, final=False))",
+    "snap = mod_w.extract_snapshot(sess.term.raw_lines())",
+    "print(json.dumps(snap, ensure_ascii=False))",
+  ].join("\n");
+  const snap = JSON.parse(
+    execFileSync("python3", ["-c", py, provScript, WATCH_SCRIPT], { encoding: "utf8" })
+  );
+  assert.equal(snap.isIdle, true);
+  assert.ok(!snap.finalText.includes("\ufffd"));
+  assert.equal(snap.finalText, "1. 第一段说明\n\n2. 默认选中「计入本月计划」（建议）");
+});
+
+test("RemoteStreamWatcher StringDecoder reassembles 3-byte UTF-8 CJK characters split across child stdout chunks", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-watcher-utf8-"));
+  try {
+    const spawned = [];
+    const activities = [];
+    const sessionStore = new SessionStore(path.join(tmpDir, "sessions.json"));
+
+    sessionStore.upsert("sess-utf8", {
+      agyConversationId: "conv-utf8-1",
+      issueIdentifier: "YHU-7",
+      status: "active",
+    });
+
+    const watcher = new RemoteStreamWatcher({
+      config: {
+        rootDir: tmpDir,
+        launcher: { pythonBin: "python3", agyBin: "agy" },
+        paths: { watchScript: WATCH_SCRIPT },
+        watcher: { enabled: true },
+      },
+      linearClient: {
+        async createAgentActivity(payload) {
+          activities.push(payload);
+          return { success: true };
+        },
+        async updateAgentSession() {
+          return { success: true };
+        },
+      },
+      sessionStore,
+      spawnImpl: (_bin, _args) => {
+        const child = makeFakeChild();
+        spawned.push(child);
+        return child;
+      },
+      logger: { log() {}, warn() {}, error() {} },
+    });
+
+    watcher.start({
+      agentSessionId: "sess-utf8",
+      conversationId: "conv-utf8-1",
+      issueIdentifier: "YHU-7",
+    });
+
+    const expectedText = "2. 默认选中「计入本月计划」（建议）";
+    const fullLine = Buffer.from(
+      `${JSON.stringify({ event: "idle", finalText: expectedText, sawRunning: true })}\n`,
+      "utf8"
+    );
+    const closingQuoteIdx = fullLine.indexOf(Buffer.from("」", "utf8"));
+    assert.ok(closingQuoteIdx > 0);
+    // Split directly inside the 3-byte U+300D ('」': e3 | 80 8d) sequence
+    const part1 = fullLine.subarray(0, closingQuoteIdx + 1);
+    const part2 = fullLine.subarray(closingQuoteIdx + 1);
+
+    spawned[0].stdout.emit("data", part1);
+    spawned[0].stdout.emit("data", part2);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(activities.length, 1);
+    assert.equal(activities[0].content.type, "response");
+    assert.equal(activities[0].content.body, expectedText);
+    assert.ok(!activities[0].content.body.includes("\ufffd"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

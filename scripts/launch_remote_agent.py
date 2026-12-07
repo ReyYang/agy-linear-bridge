@@ -2,6 +2,7 @@
 """Production PTY launcher for spawning or resuming isolated `agy --remote-agent` sessions."""
 
 import argparse
+import codecs
 import errno
 import fcntl
 import json
@@ -359,6 +360,8 @@ def main() -> int:
         wait_ready_re = re.compile(r"Cloud projects:")
         settle_seconds = 2.0
 
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
     def handle_chunk(raw: bytes) -> None:
         nonlocal clean_buffer, bracketed_paste_seen
         if b"\x1b[?2004h" in raw:
@@ -374,7 +377,7 @@ def main() -> int:
                 os.write(master_fd, b"\x1b[0n")
             except OSError:
                 pass
-        clean_buffer += strip_ansi(raw.decode("utf-8", errors="replace"))
+        clean_buffer += strip_ansi(utf8_decoder.decode(raw, final=False))
 
     try:
         proc = subprocess.Popen(

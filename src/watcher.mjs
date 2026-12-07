@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
 
 function computeTextHash(text) {
@@ -144,8 +145,10 @@ export class RemoteStreamWatcher {
     this.active.set(agentSessionId, entry);
 
     let stdoutBuf = "";
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stdout?.on("data", (chunk) => {
-      stdoutBuf += chunk.toString("utf8");
+      stdoutBuf += typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? "";
       for (const line of lines) {
@@ -163,7 +166,7 @@ export class RemoteStreamWatcher {
     });
 
     child.stderr?.on("data", (chunk) => {
-      const text = chunk.toString("utf8").trim();
+      const text = (typeof chunk === "string" ? chunk : stderrDecoder.write(chunk)).trim();
       if (text) {
         this.logger.warn?.(`[watcher:${agentSessionId}] stderr: ${text}`);
       }
@@ -173,6 +176,7 @@ export class RemoteStreamWatcher {
       if (entry.stopped) {
         return;
       }
+      stdoutBuf += stdoutDecoder.end();
       if (stdoutBuf.trim()) {
         try {
           const msg = JSON.parse(stdoutBuf.trim());
