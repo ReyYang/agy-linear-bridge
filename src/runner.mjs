@@ -40,6 +40,28 @@ function tryRealPath(targetPath) {
   }
 }
 
+export function resolveLocalTimeoutSec(
+  project = {},
+  projectsConfig = null,
+  fallbackSec = 3600
+) {
+  const candidates = [project?.localTimeoutSec, projectsConfig?.defaultLocalTimeoutSec];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || raw === "") {
+      continue;
+    }
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      continue;
+    }
+    if (n === 0) {
+      return 0;
+    }
+    return Math.max(30, Math.round(n));
+  }
+  return fallbackSec;
+}
+
 /**
  * Validate that a local execution directory stays strictly inside configured personal
  * allowlisted roots and never matches company/forbidden repository patterns.
@@ -383,6 +405,7 @@ export class EdgeRunner {
     this.running = false;
     this._timer = null;
     this.activeJobs = new Map();
+    this.activeLocalJobs = new Map();
     this._needsHydration = true;
     this._lastJobAt = null;
     this._idleSince = this.nowFn();
@@ -620,6 +643,23 @@ export class EdgeRunner {
         lastError: `Unsupported job kind: ${kind}`,
       });
     } catch (err) {
+      if (
+        err?.code === "LOCAL_STOPPED" ||
+        this.sessionMirror.get(agentSessionId)?.status === "stopped"
+      ) {
+        this.logger.info?.(
+          `[runner] Job ${jobId} (${kind}) stopped for session=${agentSessionId}: ${err.message}`
+        );
+        await this._reportJobComplete(jobId, {
+          status: "completed",
+          agentSessionId,
+        }).catch((reportErr) => {
+          this.logger.warn?.(
+            `[runner] Failed reporting stopped job completion: ${reportErr.message}`
+          );
+        });
+        return;
+      }
       this.logger.error?.(
         `[runner] Job ${jobId} (${kind}) failed for session=${agentSessionId}:`,
         err
@@ -641,6 +681,11 @@ export class EdgeRunner {
   async _handleStopJob(jobId, agentSessionId, payload) {
     this.sessionMirror.upsert(agentSessionId, { status: "stopped" });
     this.watcher.stop(agentSessionId);
+
+    const activeLocal = this.activeLocalJobs.get(agentSessionId);
+    if (activeLocal) {
+      activeLocal.cancel("Session stopped by user");
+    }
 
     if (payload.conversationId && typeof this.launcher.cancel === "function") {
       try {
@@ -751,6 +796,7 @@ export class EdgeRunner {
         mode: existing.resolvedMode || existing.localMode || this.config.launcher.remoteMode,
         model: modelChoice.model,
         effort: modelChoice.effort,
+        agentSessionId,
       });
 
       const convId = localResult.conversationId || existing.agyConversationId;
@@ -971,6 +1017,7 @@ export class EdgeRunner {
         mode: resolvedLocalMode,
         model: modelChoice.model,
         effort: modelChoice.effort,
+        agentSessionId,
       });
 
       await this._reportJobComplete(jobId, {
@@ -1527,7 +1574,7 @@ export class EdgeRunner {
 
   async _executeLocalBridge({ project = {}, prompt, conversationId = null, mode = "auto" }) {
     const { url, token } = this._loadLocalBridgeConfig(project);
-    const timeoutSec = Number(project.localTimeoutSec || 900);
+    const timeoutSec = resolveLocalTimeoutSec(project, null, 3600);
     const headers = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
@@ -1541,10 +1588,11 @@ export class EdgeRunner {
       wait: true,
       timeoutSec,
     });
+    const httpTimeoutMs = ((timeoutSec > 0 ? timeoutSec : 86400) + 120) * 1000;
     // Avoid Node/undici's 300s default headersTimeout for long-running local `agy` tasks.
     const res =
       this._isDefaultFetch
-        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, (timeoutSec + 120) * 1000)
+        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, httpTimeoutMs)
         : await this.fetchImpl(`${url}/run`, {
             method: "POST",
             headers,
@@ -1571,16 +1619,14 @@ export class EdgeRunner {
     mode = "accept-edits",
     model = "",
     effort = "",
+    agentSessionId = "",
   }) {
     const validatedCwd = assertAllowedLocalCwd(
       project.localCwd || project.localPath || projectsConfig?.defaultLocalCwd,
       projectsConfig
     );
     const agyBin = this.config?.launcher?.agyBin || "agy";
-    const timeoutSec = Math.max(
-      30,
-      Number(project.localTimeoutSec || 900)
-    );
+    const timeoutSec = resolveLocalTimeoutSec(project, projectsConfig, 3600);
     const args = ["-p", prompt, "--output-format", "json", "--disable-slash-commands"];
     if (mode) {
       args.push("--mode", mode);
@@ -1597,7 +1643,7 @@ export class EdgeRunner {
     if (this.config?.launcher?.disableG1Credits) {
       args.push("--settings", '{"useG1Credits":false}');
     }
-    args.push("--print-timeout", `${Math.round(timeoutSec)}s`);
+    args.push("--print-timeout", `${timeoutSec}s`);
 
     return new Promise((resolve, reject) => {
       const child = this.spawnImpl(agyBin, args, {
@@ -1612,12 +1658,20 @@ export class EdgeRunner {
       let stdout = "";
       let stderr = "";
       let settled = false;
+      let timer = null;
       let killTimer = null;
-      const clearTimers = () => {
-        clearTimeout(timer);
+      let handle = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         if (killTimer) {
           clearTimeout(killTimer);
           killTimer = null;
+        }
+        if (agentSessionId && this.activeLocalJobs.get(agentSessionId) === handle) {
+          this.activeLocalJobs.delete(agentSessionId);
         }
       };
       const killLocalGroup = (signal) => {
@@ -1634,19 +1688,46 @@ export class EdgeRunner {
           child.kill?.(signal);
         } catch {}
       };
-      const timer = setTimeout(() => {
-        if (!settled) {
+      const terminateProcessTree = () => {
+        killLocalGroup("SIGTERM");
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            killLocalGroup("SIGKILL");
+          }
+        }, 3_000);
+        killTimer.unref?.();
+      };
+      handle = {
+        cancel(reason = "Session stopped by user") {
+          if (settled) {
+            return;
+          }
           settled = true;
-          killLocalGroup("SIGTERM");
-          killTimer = setTimeout(() => {
-            if (child.exitCode === null && child.signalCode === null) {
-              killLocalGroup("SIGKILL");
-            }
-          }, 3_000);
-          killTimer.unref?.();
-          reject(new Error(`Local agy CLI timed out after ${Math.round(timeoutSec)}s`));
+          cleanup();
+          terminateProcessTree();
+          const err = new Error(reason);
+          err.code = "LOCAL_STOPPED";
+          reject(err);
+        },
+      };
+      if (agentSessionId) {
+        if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+          handle.cancel("Session already stopped");
+          return;
         }
-      }, (timeoutSec + 30) * 1000);
+        this.activeLocalJobs.set(agentSessionId, handle);
+      }
+      if (timeoutSec > 0) {
+        timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            terminateProcessTree();
+            reject(new Error(`Local agy CLI timed out after ${timeoutSec}s`));
+          }
+        }, (timeoutSec + 30) * 1000);
+        timer.unref?.();
+      }
 
       child.stdout?.on("data", (chunk) => {
         stdout += String(chunk);
@@ -1657,17 +1738,17 @@ export class EdgeRunner {
       child.on("error", (err) => {
         if (!settled) {
           settled = true;
-          clearTimers();
+          cleanup();
           reject(err);
         }
       });
       child.on("close", (code) => {
         if (settled) {
-          clearTimers();
+          cleanup();
           return;
         }
         settled = true;
-        clearTimers();
+        cleanup();
         const parsed = parseAgyJsonOutput(stdout);
         if (code !== 0 && !parsed) {
           reject(
@@ -1868,5 +1949,9 @@ export class EdgeRunner {
       this._timer = null;
     }
     this.watcher.stopAll();
+    for (const handle of this.activeLocalJobs.values()) {
+      handle.cancel("Runner shutting down");
+    }
+    this.activeLocalJobs.clear();
   }
 }

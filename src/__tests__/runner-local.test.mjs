@@ -9,6 +9,7 @@ import {
   assertAllowedRemoteProject,
   EdgeRunner,
   resolveDefaultLocalBridgeEnvPaths,
+  resolveLocalTimeoutSec,
 } from "../runner.mjs";
 
 test("EdgeRunner executes execution=local projects via local agy bridge and resumes follow-ups", async () => {
@@ -786,6 +787,208 @@ test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote /
       /restricted pattern "corp-beta"/
     );
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("resolveLocalTimeoutSec supports 3600s default, project overrides, and explicit 0 unlimited timeout", async () => {
+  assert.equal(resolveLocalTimeoutSec({}, {}), 3600);
+  assert.equal(resolveLocalTimeoutSec({}, { defaultLocalTimeoutSec: 5400 }), 5400);
+  assert.equal(
+    resolveLocalTimeoutSec({ localTimeoutSec: 7200 }, { defaultLocalTimeoutSec: 5400 }),
+    7200
+  );
+  assert.equal(
+    resolveLocalTimeoutSec({ localTimeoutSec: 0 }, { defaultLocalTimeoutSec: 5400 }),
+    0
+  );
+  assert.equal(resolveLocalTimeoutSec({ localTimeoutSec: 10 }, {}), 30);
+
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-timeout-cli-")));
+  const repoDir = path.join(tmpDir, "personal-app");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const spawnedArgs = [];
+  const spawnImpl = (bin, args) => {
+    spawnedArgs.push(args);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    queueMicrotask(() => {
+      child.stdout.emit(
+        "data",
+        JSON.stringify({ conversation_id: "c-t", status: "SUCCESS", response: "OK" })
+      );
+      child.emit("close", 0);
+    });
+    return child;
+  };
+
+  try {
+    const runner = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret", targets: ["mac"] },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits" },
+        projectsConfig: {
+          defaultLocalTimeoutSec: 3600,
+          allowedLocalRoots: [repoDir],
+          projects: [],
+        },
+      },
+      fetchImpl: async () => Response.json({ ok: true }),
+      spawnImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runner._executeLocalCli({
+      project: { localCwd: repoDir },
+      projectsConfig: { defaultLocalTimeoutSec: 3600, allowedLocalRoots: [repoDir] },
+      prompt: "Run default timeout",
+      agentSessionId: "sess-t1",
+    });
+    await runner._executeLocalCli({
+      project: { localCwd: repoDir, localTimeoutSec: 0 },
+      projectsConfig: { defaultLocalTimeoutSec: 3600, allowedLocalRoots: [repoDir] },
+      prompt: "Run unlimited timeout",
+      agentSessionId: "sess-t2",
+    });
+
+    assert.equal(
+      spawnedArgs[0][spawnedArgs[0].indexOf("--print-timeout") + 1],
+      "3600s"
+    );
+    assert.equal(
+      spawnedArgs[1][spawnedArgs[1].indexOf("--print-timeout") + 1],
+      "0s"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("EdgeRunner stop_session immediately kills active local-cli child without reporting an error", async () => {
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-stop-cli-")));
+  const repoDir = path.join(tmpDir, "personal-app");
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const kills = [];
+  const completeCalls = [];
+  let childRef = null;
+  let resolveChildSpawned = null;
+  const childSpawned = new Promise((r) => {
+    resolveChildSpawned = r;
+  });
+  let pollSeq = 0;
+
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = (sig) => {
+      kills.push(sig);
+      child.signalCode = sig;
+      queueMicrotask(() => child.emit("close", null));
+    };
+    childRef = child;
+    resolveChildSpawned?.(child);
+    return child;
+  };
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url);
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (u.endsWith("/api/runner/poll")) {
+      pollSeq += 1;
+      if (pollSeq === 1) {
+        return Response.json({
+          ok: true,
+          jobs: [
+            {
+              id: "job-cli-long",
+              agentSessionId: "sess-cli-stop",
+              kind: "dispatch_linear",
+              payload: {
+                event: { action: "created", promptBody: "Run long UI tests" },
+                issueContext: {
+                  id: "iss-stop",
+                  identifier: "YHU-99",
+                  title: "Long UI tests",
+                  project: { name: "personal-app" },
+                },
+              },
+              session: null,
+            },
+          ],
+          stopWatcherSessionIds: [],
+        });
+      }
+      if (pollSeq === 2) {
+        return Response.json({
+          ok: true,
+          jobs: [
+            {
+              id: "job-cli-stop",
+              agentSessionId: "sess-cli-stop",
+              kind: "stop_session",
+              payload: { agentSessionId: "sess-cli-stop", issueIdentifier: "YHU-99" },
+              session: { status: "stopped" },
+            },
+          ],
+          stopWatcherSessionIds: [],
+        });
+      }
+      return Response.json({ ok: true, jobs: [], stopWatcherSessionIds: [] });
+    }
+    if (u.includes("/complete")) {
+      completeCalls.push({ url: u, body });
+    }
+    return Response.json({ ok: true });
+  };
+
+  let runner = null;
+  try {
+    runner = new EdgeRunner({
+      config: {
+        edge: { baseUrl: "https://edge.example.com", runnerSecret: "runner-secret", targets: ["mac"] },
+        launcher: { agyBin: "agy", remoteMode: "accept-edits", maxConcurrentLaunches: 2 },
+        projectsConfig: {
+          defaultExecution: "local-cli",
+          allowedLocalRoots: [repoDir],
+          projects: [
+            {
+              key: "personal-app",
+              name: "personal-app",
+              execution: "local-cli",
+              localCwd: repoDir,
+              linear: { projectNames: ["personal-app"] },
+            },
+          ],
+        },
+      },
+      fetchImpl,
+      spawnImpl,
+      logger: { info() {}, warn() {}, error() {} },
+    });
+
+    await runner.pollOnce({ waitForJobs: false });
+    await childSpawned;
+    assert.ok(childRef, "expected local cli child spawned");
+    assert.equal(runner.activeLocalJobs.size, 1);
+
+    await runner.pollOnce({ waitForJobs: false });
+    await runner.drainActiveJobs();
+
+    assert.deepEqual(kills, ["SIGTERM"]);
+    assert.equal(runner.activeLocalJobs.size, 0);
+    const failedReports = completeCalls.filter((c) => c.body?.status === "failed");
+    assert.equal(failedReports.length, 0, "stopped local job must not report an execution error");
+    const longComplete = completeCalls.find((c) => c.url.includes("job-cli-long/complete"));
+    assert.equal(longComplete?.body?.status, "completed");
+  } finally {
+    runner?.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
