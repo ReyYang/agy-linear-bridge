@@ -26,7 +26,11 @@ from launch_remote_agent import (
     SEND_MSG_RE,
     strip_ansi,
 )
-from provision_remote_projects import PtySession, read_log_safe
+from provision_remote_projects import (
+    PtySession,
+    install_termination_handlers,
+    read_log_safe,
+)
 from watch_remote_agent import extract_snapshot
 
 KIT_FILE_ID = "148doZXf-0vKsyb_J5iVc0Fu5VOycsiVn"
@@ -283,7 +287,11 @@ def run_project_sync(
         with PtySession(
             agy_bin=agy_bin,
             cwd=cwd,
-            extra_args=build_agy_extra_args(remote_project, effort),
+            extra_args=[
+                *build_agy_extra_args(remote_project, effort),
+                "--settings",
+                '{"statusLine":null}',
+            ],
             rows=200,
             cols=180,
         ) as sess:
@@ -488,6 +496,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_termination_handlers()
     args = parse_args(argv)
     template_path = Path(args.template)
     if not template_path.is_file():

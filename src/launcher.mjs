@@ -7,8 +7,32 @@ import { isLinearThreadPlaceholder } from "./webhook.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const BEARER_TOKEN_RE = /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}/gi;
+const BEARER_TOKEN_RE = /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{8,}/gi;
 const SIGNED_URL_SIG_RE = /([?&](?:signature|token|access_token)=)[^&\s"'<>)}]+/gi;
+const MAX_RETAINED_FAILURE_LOGS = 20;
+
+function pruneOldLauncherLogs(logsDir, maxFiles = MAX_RETAINED_FAILURE_LOGS) {
+  try {
+    const entries = fs
+      .readdirSync(logsDir)
+      .filter((name) => name.startsWith("agy-") && name.endsWith(".log"))
+      .map((name) => {
+        const full = path.join(logsDir, name);
+        const st = fs.statSync(full);
+        return { full, mtimeMs: st.mtimeMs };
+      })
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of entries.slice(maxFiles)) {
+      try {
+        fs.unlinkSync(item.full);
+      } catch {
+        // Ignore individual unlink failures
+      }
+    }
+  } catch {
+    // Ignore directory read errors
+  }
+}
 
 export function sanitizeLauncherDiagnosticText(text) {
   return String(text || "")
@@ -58,14 +82,14 @@ function buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompl
     `- **Authorization Header**: \`Authorization: Bearer ${callbackToken}\` (scoped to this AgentSession only; never commit, write to files, or expose in PRs/visible replies)`,
     "- **Primary lossless Markdown delivery**: Before finishing your turn, POST your **COMPLETE, full Markdown reply** (not an abridged summary) to the Callback URL so formatting, code blocks, and tables arrive cleanly in Linear without terminal line-wrapping:",
     `  - **Completed turn**: \`{"type":"response","body":"<your full Markdown reply>"}\` (also include \`"prUrl":"https://github.com/owner/repo/pull/123"\` and \`"prBranch":"..."\` when a PR exists)`,
-    `  - **Need human input (moves session to \`awaitingInput\`)**: \`{"type":"elicitation","body":"<your full Markdown questions/options>"}\``,
+    `  - **Need human input (moves session to \`awaitingInput\`)**: \`{"type":"elicitation","body":"<your full Markdown questions/options>"}\` (IMPORTANT: when waiting on human decisions, you MUST send an explicit \`elicitation\` callback; the background watcher fallback always closes with \`response\`)`,
     `  - **Unrecoverable failure**: \`{"type":"error","body":"<failure reason>"}\``,
     "- **JSON encoding**: Use `python3` or `jq` to JSON-encode multi-line Markdown cleanly (avoid hand-escaping quotes/newlines in shell strings). A background stream watcher mirrors live tool steps and acts as an automatic fallback, so you do not need to send routine `thought`/`action` callbacks on every step.",
     "- Example (safe multi-line Markdown POST):",
     "  ```bash",
-    `  python3 -c 'import json,sys,urllib.request; body=sys.stdin.read(); req=urllib.request.Request("${callbackUrl}", data=json.dumps({"type":"response","body":body}).encode(), headers={"Authorization":"Bearer ${callbackToken}","Content-Type":"application/json"}); urllib.request.urlopen(req, timeout=30)' <<'EOF'`,
+    `  python3 -c 'import json,sys,urllib.request; body=sys.stdin.read(); req=urllib.request.Request("${callbackUrl}", data=json.dumps({"type":"response","body":body}).encode(), headers={"Authorization":"Bearer ${callbackToken}","Content-Type":"application/json"}); urllib.request.urlopen(req, timeout=30)' <<'__LINEAR_CALLBACK_EOF__'`,
     "  <your complete Markdown reply here>",
-    "  EOF",
+    "  __LINEAR_CALLBACK_EOF__",
     "  ```",
     "- **Scope note**: Use the Callback above for **AgentSession lifecycle** updates (`response` / `elicitation` / `error`). Use the cloud `linear` CLI (`/home/antigravity/.gemini/bin/linear`) if you also need to read upstream issue relations or post standalone issue comments.",
   ];
@@ -213,7 +237,9 @@ export function buildDispatchPrompt({
     ? "delivering your final reply"
     : "sending your final `response` callback (or blocking `elicitation`)";
   const memoryGuideline = prefetchedMarkdown
-    ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
+    ? memoryContext?.projectPrefetchFailed && cleanMemoryBank
+      ? `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above contains \`global\` preferences, but prefetching project bank \`${cleanMemoryBank}\` temporarily failed — if \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
+      : `5. **Persistent Memory (\`hindsight-mem\`)**: The \`<memory_context>\` block above was prefetched from Hindsight (\`global\`${cleanMemoryBank ? ` + \`${cleanMemoryBank}\`` : ""}) — **do NOT re-run \`hindsight-mem context\` on Turn 1** unless you need a targeted \`recall\` for a different topic. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`
     : `5. **Persistent Memory (\`hindsight-mem\`)**: If \`hindsight-mem\` is available, run \`hindsight-mem context "<task keywords>"${bankFlag} --format compact --budget low --max-tokens 1500 --fail-soft\` at task start. Before ${memoryDonePhase}, retain any non-obvious debugging root cause, agreed architectural decision, user correction, or cross-session WIP handoff via \`hindsight-mem retain${bankFlag} --doc-id ${wipDocId} --context <decision|wip|bugfix|conventions> "<concise summary>"\` (pass \`--global\` ONLY for universal cross-project preferences; never store secrets or duplicate \`AGENTS.md\`).`;
 
   const lines = [
@@ -342,6 +368,34 @@ export class RemoteAgentLauncher {
     this.execFileImpl = execFileImpl;
     this.logger = logger;
     this.semaphore = new Semaphore(config.launcher.maxConcurrentLaunches);
+    this._activeControllers = new Set();
+  }
+
+  stopAll() {
+    for (const controller of Array.from(this._activeControllers)) {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore abort errors
+      }
+    }
+    this._activeControllers.clear();
+  }
+
+  async _execTracked(bin, args, options = {}) {
+    if (this.execFileImpl !== execFileAsync) {
+      return this.execFileImpl(bin, args, options);
+    }
+    const controller = new AbortController();
+    this._activeControllers.add(controller);
+    try {
+      return await this.execFileImpl(bin, args, {
+        ...options,
+        signal: controller.signal,
+      });
+    } finally {
+      this._activeControllers.delete(controller);
+    }
   }
 
   _buildLauncherError(parsed, { tag, conversationId, remoteProject }) {
@@ -405,7 +459,7 @@ export class RemoteAgentLauncher {
       this.config.rootDir || process.cwd(),
     ];
     try {
-      const res = await this.execFileImpl(this.config.launcher.pythonBin, args, {
+      const res = await this._execTracked(this.config.launcher.pythonBin, args, {
         timeout: 60_000,
         maxBuffer: 1024 * 1024,
       });
@@ -478,10 +532,11 @@ export class RemoteAgentLauncher {
         args.push("--disable-g1-credits");
       }
 
+      let succeeded = false;
       try {
         let stdoutText = "";
         try {
-          const res = await this.execFileImpl(this.config.launcher.pythonBin, args, {
+          const res = await this._execTracked(this.config.launcher.pythonBin, args, {
             timeout: 420_000,
             maxBuffer: 4 * 1024 * 1024,
           });
@@ -512,6 +567,7 @@ export class RemoteAgentLauncher {
         if (!parsed.ok) {
           throw this._buildLauncherError(parsed, { tag, conversationId, remoteProject });
         }
+        succeeded = true;
         return parsed;
       } finally {
         try {
@@ -521,6 +577,16 @@ export class RemoteAgentLauncher {
         } catch {
           // Ignore temp prompt cleanup failure
         }
+        // Delete successful launch logs (which can contain HandleUserInput prompt & callback token),
+        // and prune older failure logs to prevent unbounded disk & credential accumulation.
+        try {
+          if (succeeded && fs.existsSync(logFile)) {
+            fs.unlinkSync(logFile);
+          }
+        } catch {
+          // Ignore log cleanup failure
+        }
+        pruneOldLauncherLogs(logsDir);
       }
     });
   }

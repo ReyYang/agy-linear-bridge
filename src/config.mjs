@@ -115,6 +115,14 @@ export function loadDotEnv(envPath, targetEnv = process.env) {
   return parsed;
 }
 
+function parseOptionalNonNegativeNumber(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
 /**
  * Load and normalize `config/projects.json` (falling back to `projects.example.json` if absent).
  */
@@ -129,6 +137,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     return {
       defaultRemoteProject: "",
       defaultMode: "accept-edits",
+      defaultLocalTimeoutSec: undefined,
       allowedLocalRoots: [],
       deniedPathPatterns: [],
       projects: [],
@@ -146,6 +155,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
     defaultLocalBridgeUrl: String(parsed.defaultLocalBridgeUrl || "").trim(),
     defaultLocalCwd: String(parsed.defaultLocalCwd || "").trim(),
     defaultLocalSession: String(parsed.defaultLocalSession || "").trim(),
+    defaultLocalTimeoutSec: parseOptionalNonNegativeNumber(parsed.defaultLocalTimeoutSec),
     allowedLocalRoots: normalizeList(parsed.allowedLocalRoots),
     deniedPathPatterns: normalizeList(parsed.deniedPathPatterns),
     projects: projects.map((p) => ({
@@ -157,7 +167,7 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
       localBridgeUrl: String(p.localBridgeUrl || parsed.defaultLocalBridgeUrl || "").trim(),
       localCwd: String(p.localCwd || parsed.defaultLocalCwd || "").trim(),
       localSession: String(p.localSession || parsed.defaultLocalSession || "").trim(),
-      localTimeoutSec: p.localTimeoutSec ? Number(p.localTimeoutSec) : undefined,
+      localTimeoutSec: parseOptionalNonNegativeNumber(p.localTimeoutSec),
       remoteProject: String(p.remoteProject || parsed.defaultRemoteProject || ""),
       mode: p.mode ? String(p.mode) : undefined,
       model: p.model ? String(p.model).trim() : undefined,
@@ -180,6 +190,37 @@ export function loadProjectsConfig(projectsFile, fallbackFile = null) {
 
 function normalizeList(value) {
   return Array.isArray(value) ? value.map((item) => String(item).trim()).filter(Boolean) : [];
+}
+
+/**
+ * Collect merged lowercase denied path/repo patterns from environment and projects.json.
+ */
+export function getDeniedPathPatterns(projectsConfig = null, env = process.env) {
+  const fromEnv = String(env?.DENIED_PATH_PATTERNS || "")
+    .split(/[,\n]/)
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  const fromConfig = Array.isArray(projectsConfig?.deniedPathPatterns)
+    ? projectsConfig.deniedPathPatterns.map((p) => String(p || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  return [...fromEnv, ...fromConfig];
+}
+
+/**
+ * Validate that a project target never matches denied repository/path patterns.
+ */
+export function assertAllowedRemoteProject(project, projectsConfig = null, env = process.env) {
+  const candidates = [project?.githubRepo, project?.key, project?.name]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  const deniedPatterns = getDeniedPathPatterns(projectsConfig, env);
+  for (const cand of candidates) {
+    for (const pat of deniedPatterns) {
+      if (cand.includes(pat)) {
+        throw new Error(`Remote execution blocked: project matches restricted pattern "${pat}"`);
+      }
+    }
+  }
 }
 
 /**

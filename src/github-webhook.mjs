@@ -261,6 +261,12 @@ export function parseGitHubEvent({
       .map((s) => s.trim())
       .join("\n\n")
       .slice(0, 2000);
+    const issueIdentifiers = Array.from(
+      new Set([
+        ...extractBranchIssueIdentifiers(branch),
+        ...extractIssueIdentifiers(cr.output?.title || ""),
+      ])
+    );
     return {
       kind: "ci_failure",
       source: "check_run",
@@ -272,6 +278,7 @@ export function parseGitHubEvent({
       headSha: String(cr.head_sha || "").trim(),
       branch,
       prNumbers,
+      issueIdentifiers,
       summary,
     };
   }
@@ -291,6 +298,12 @@ export function parseGitHubEvent({
       .map((s) => s.trim())
       .join("\n")
       .slice(0, 2000);
+    const issueIdentifiers = Array.from(
+      new Set([
+        ...extractBranchIssueIdentifiers(branch),
+        ...extractIssueIdentifiers(wr.display_title || ""),
+      ])
+    );
     return {
       kind: "ci_failure",
       source: "workflow_run",
@@ -302,6 +315,7 @@ export function parseGitHubEvent({
       headSha: String(wr.head_sha || "").trim(),
       branch,
       prNumbers,
+      issueIdentifiers,
       summary,
     };
   }

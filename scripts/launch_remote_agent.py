@@ -22,7 +22,13 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from provision_remote_projects import MiniTerm
+from provision_remote_projects import (
+    MiniTerm,
+    TerminationRequested,
+    install_termination_handlers,
+    make_pty_child_preexec,
+    terminate_process_group,
+)
 
 ANSI_CSI_SGR_RE = re.compile(r"\x1b\[[0-9;?]*m")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -40,7 +46,11 @@ LOCAL_CONV_RE = re.compile(
     re.IGNORECASE,
 )
 SEND_MSG_RE = re.compile(r"Sending user message to conversation", re.IGNORECASE)
+FORWARDING_MSG_RE = re.compile(r"Forwarding user message", re.IGNORECASE)
 HANDLE_USER_INPUT_RE = re.compile(r"HandleUserInput called with text:", re.IGNORECASE)
+NOT_SIGNED_IN_RE = re.compile(r"You are currently not signed in", re.IGNORECASE)
+BRACKETED_PASTE_ENABLE_RE = re.compile(rb"\x1b\[\?[0-9;]*2004[0-9;]*h")
+PASTE_CONTROL_STRIP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 LOADING_CONV_RE = re.compile(r"Loading conversation\b", re.IGNORECASE)
 QUEUED_MSG_HINT_RE = re.compile(r"Press\s+\S+\s+to edit queued messages", re.IGNORECASE)
 BEARER_TOKEN_RE = re.compile(
@@ -132,6 +142,7 @@ def decide_send_retry_action(
     elapsed_since_send: float,
     retry_already_sent: bool,
     retry_delay: float = 8.0,
+    is_resume: bool = True,
 ) -> str | None:
     """Choose a one-shot recovery nudge when Sending user message has not appeared yet.
 
@@ -142,10 +153,19 @@ def decide_send_retry_action(
     """
     if retry_already_sent or elapsed_since_send < retry_delay:
         return None
-    if SEND_MSG_RE.search(log_tail) or LOCAL_CONV_RE.search(log_tail):
+    if (
+        SEND_MSG_RE.search(log_tail)
+        or LOCAL_CONV_RE.search(log_tail)
+        or FORWARDING_MSG_RE.search(log_tail)
+    ):
         return None
-    if has_queued_message_hint(screen_lines) or HANDLE_USER_INPUT_RE.search(log_tail):
+    if is_resume and (
+        has_queued_message_hint(screen_lines)
+        or (HANDLE_USER_INPUT_RE.search(log_tail) and not FORWARDING_MSG_RE.search(log_tail))
+    ):
         return "requeue_alt_m"
+    if not is_resume and HANDLE_USER_INPUT_RE.search(log_tail):
+        return None
     return "enter"
 
 
@@ -258,6 +278,18 @@ def write_all_pty(
                 raise
 
 
+def sanitize_pty_input_text(text: str, use_bracketed_paste: bool) -> str:
+    """Normalize line endings, strip bracketed-paste escape sequences / raw control chars, and avoid slash commands."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = normalized.replace("\x1b[201~", "").replace("\x1b[200~", "")
+    normalized = PASTE_CONTROL_STRIP_RE.sub("", normalized)
+    if normalized.lstrip().startswith("/"):
+        normalized = f" {normalized}"
+    if not use_bracketed_paste:
+        normalized = normalized.replace("\n", " ")
+    return normalized
+
+
 def write_text_pty(
     master_fd: int,
     proc: subprocess.Popen[bytes],
@@ -265,15 +297,13 @@ def write_text_pty(
     use_bracketed_paste: bool,
     on_chunk,
 ) -> None:
-    """Send UTF-8 text in 256-char chunks so multi-byte characters are never split."""
+    """Send UTF-8 text in <=80-char chunks (<=240 bytes) so multi-byte characters are never split."""
+    body = sanitize_pty_input_text(text, use_bracketed_paste)
     if use_bracketed_paste:
         write_all_pty(master_fd, proc, b"\x1b[200~", on_chunk, timeout=5.0)
-        body = text
-    else:
-        body = text.replace("\n", " ")
 
-    for i in range(0, len(body), 256):
-        chunk_bytes = body[i : i + 256].encode("utf-8")
+    for i in range(0, len(body), 80):
+        chunk_bytes = body[i : i + 80].encode("utf-8")
         write_all_pty(master_fd, proc, chunk_bytes, on_chunk, timeout=10.0)
         pump_io(master_fd, proc, 0.015, on_chunk)
 
@@ -291,7 +321,8 @@ def pump_io(
     deadline = time.monotonic() + duration
     while time.monotonic() < deadline:
         ret = proc.poll()
-        rlist, _, _ = select.select([master_fd], [], [], 0.1)
+        remaining = max(0.0, deadline - time.monotonic())
+        rlist, _, _ = select.select([master_fd], [], [], min(0.1, remaining))
         if master_fd in rlist:
             raw = read_nonblocking(master_fd)
             if raw:
@@ -306,27 +337,6 @@ def pump_io(
     return proc.poll() is not None
 
 
-def terminate_process_group(pid: int) -> None:
-    """Terminate and reap the child process group."""
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        try:
-            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if waited_pid == pid:
-                return
-        except ChildProcessError:
-            return
-        time.sleep(0.1)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        return
-
-
 def read_log_safe(log_path: Path) -> str:
     if not log_path.exists():
         return ""
@@ -334,6 +344,7 @@ def read_log_safe(log_path: Path) -> str:
 
 
 def main() -> int:
+    install_termination_handlers()
     parser = argparse.ArgumentParser(
         description="Launch or resume an isolated agy --remote-agent session via PTY"
     )
@@ -373,6 +384,8 @@ def main() -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if log_path.exists():
         log_path.unlink()
+    fd_log = os.open(str(log_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    os.close(fd_log)
 
     is_resume = bool(args.conversation)
     cmd = [args.agy_bin, "--log-file", str(log_path), "--remote-agent"]
@@ -391,12 +404,14 @@ def main() -> int:
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
     env.setdefault("COLORTERM", "truecolor")
+    env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
 
     master_fd, slave_fd = pty.openpty()
     set_winsize(slave_fd, rows=40, cols=120)
     os.set_blocking(master_fd, False)
 
     clean_buffer = ""
+    raw_seq_tail = b""
     screen = MiniTerm(rows=40, cols=120, max_scrollback=0)
     bracketed_paste_seen = False
     start_time = time.monotonic()
@@ -405,6 +420,7 @@ def main() -> int:
     send_confirmed_at: float | None = None
     log_offset_before_send: int | None = None
     pty_offset_before_send = 0
+    pty_offset_before_detach = 0
     uvm_started_at: float | None = None
     ace_uvm_id: str | None = None
     uvm_end_offset: int | None = None
@@ -427,9 +443,11 @@ def main() -> int:
     utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def handle_chunk(raw: bytes) -> None:
-        nonlocal clean_buffer, bracketed_paste_seen
-        if b"\x1b[?2004h" in raw:
+        nonlocal clean_buffer, bracketed_paste_seen, raw_seq_tail
+        combined_raw = raw_seq_tail + raw
+        if BRACKETED_PASTE_ENABLE_RE.search(combined_raw):
             bracketed_paste_seen = True
+        raw_seq_tail = combined_raw[-32:]
         if b"\x1b[6n" in raw:
             for _ in range(raw.count(b"\x1b[6n")):
                 try:
@@ -452,7 +470,7 @@ def main() -> int:
             stdout=slave_fd,
             stderr=slave_fd,
             env=env,
-            start_new_session=True,
+            preexec_fn=make_pty_child_preexec(slave_fd, os.getpid()),
             close_fds=True,
         )
         os.close(slave_fd)
@@ -465,6 +483,9 @@ def main() -> int:
             log_now = read_log_safe(log_path)
             if wait_ready_re.search(log_now):
                 cloud_ready_at = time.monotonic() - start_time
+                break
+            if any(NOT_SIGNED_IN_RE.search(line) for line in screen.lines()):
+                error_message = "agy CLI is not signed in (authentication required)"
                 break
             if exited:
                 error_message = "agy exited before cloud readiness"
@@ -509,14 +530,15 @@ def main() -> int:
                 write_all_pty(master_fd, proc, b"\x1b", handle_chunk, timeout=5.0)
                 pump_io(master_fd, proc, 0.4, handle_chunk)
 
-            # Capture offsets right before submitting prompt
+            # Capture log offset before submitting prompt; record PTY offset AFTER Enter so
+            # echoed prompt text cannot falsely trigger ACTIVE_GENERATION_RE.
             log_offset_before_send = len(read_log_safe(log_path))
-            pty_offset_before_send = len(clean_buffer)
 
             write_text_pty(master_fd, proc, prompt_text, bracketed_paste_seen, handle_chunk)
             settle_before_enter = min(1.5, 0.35 + len(prompt_text) / 20000.0)
             pump_io(master_fd, proc, settle_before_enter, handle_chunk)
             write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
+            pty_offset_before_send = len(clean_buffer)
             prompt_sent_at = time.monotonic() - start_time
 
             # Phase 2: Wait for confirmation that Google backend received the message & booted cloud uVM
@@ -537,6 +559,7 @@ def main() -> int:
                             screen_lines=screen.lines(),
                             elapsed_since_send=(time.monotonic() - start_time) - prompt_sent_at,
                             retry_already_sent=enter_retried,
+                            is_resume=is_resume,
                         )
                         if retry_action == "requeue_alt_m":
                             enter_retried = True
@@ -584,9 +607,10 @@ def main() -> int:
                         post_uvm_log = (
                             log_tail[uvm_end_offset:] if uvm_end_offset is not None else ""
                         )
+                        viewport_tail = "\n".join(screen.lines()[-8:])
                         confirmed, resume_err = evaluate_resume_confirmation(
                             post_send_log=post_send_tail,
-                            post_send_pty=clean_buffer[pty_offset_before_send:],
+                            post_send_pty=viewport_tail or clean_buffer[pty_offset_before_send:],
                             elapsed_since_send=now_rel - send_confirmed_at,
                             uvm_elapsed=uvm_elapsed,
                             post_uvm_log=post_uvm_log,
@@ -624,6 +648,7 @@ def main() -> int:
                         break
 
             # Send double Ctrl-D WITHOUT Esc so we do not cancel active cloud generation
+            pty_offset_before_detach = len(clean_buffer)
             try:
                 os.write(master_fd, b"\x04")
             except OSError:
@@ -636,15 +661,17 @@ def main() -> int:
                 if not pump_io(master_fd, proc, 5.0, handle_chunk):
                     ctrl_d_ignored = True
                     detached_with_sigterm = True
-                    terminate_process_group(proc.pid)
+                    terminate_process_group(proc)
 
         if proc.poll() is None:
-            terminate_process_group(proc.pid)
+            terminate_process_group(proc)
         exit_code = proc.wait(timeout=5)
         raw = read_nonblocking(master_fd)
         if raw:
             handle_chunk(raw)
 
+    except TerminationRequested as exc:
+        error_message = str(exc)
     except Exception as exc:
         error_message = str(exc)
     finally:
@@ -657,12 +684,13 @@ def main() -> int:
             os.close(master_fd)
         except OSError:
             pass
-        if proc is not None and proc.poll() is None:
-            terminate_process_group(proc.pid)
-            try:
-                exit_code = proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                exit_code = -9
+        if proc is not None:
+            terminate_process_group(proc)
+            if proc.poll() is None:
+                try:
+                    exit_code = proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    exit_code = -9
 
     log_final = read_log_safe(log_path)
     if error_message is None and log_offset_before_send is not None:
@@ -671,7 +699,8 @@ def main() -> int:
             error_message = (
                 f"Cloud remote agent send failed before detach: {post_detach_fatal}"
             )
-    conv_matches = CONVERSATION_FLAG_RE.findall(clean_buffer)
+    detach_slice = clean_buffer[pty_offset_before_detach:] if pty_offset_before_detach > 0 else ""
+    conv_matches = CONVERSATION_FLAG_RE.findall(detach_slice)
     conversation_id = conv_matches[-1] if conv_matches else (args.conversation or None)
     local_matches = LOCAL_CONV_RE.findall(log_final)
     local_proxy_id = local_matches[-1] if local_matches else None

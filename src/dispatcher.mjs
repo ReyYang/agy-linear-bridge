@@ -7,10 +7,13 @@ import {
   buildGitHubFeedbackPrompt,
 } from "./launcher.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
-import { resolveModelSelection } from "./model-selection.mjs";
+import { parseModelDirective, resolveModelSelection } from "./model-selection.mjs";
 import { routeIssue } from "./router.mjs";
 import { KeyedQueue } from "./store.mjs";
-import { createSessionCallbackToken } from "./webhook.mjs";
+import {
+  createSessionCallbackToken,
+  sanitizeOutgoingMentions,
+} from "./webhook.mjs";
 import { extractPromptAnchors } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
 
@@ -73,6 +76,10 @@ export class EventDispatcher {
       return;
     }
 
+    if (this.stopRequested.has(agentSessionId)) {
+      return;
+    }
+
     const issueLabel = event.issue?.identifier || event.issue?.title || agentSessionId;
 
     // Immediately satisfy Linear's 10-second initial activity requirement.
@@ -85,10 +92,16 @@ export class EventDispatcher {
       ephemeral: true,
     });
 
+    const existingBefore = this.sessionStore.get(agentSessionId);
+    const wasActiveFollowUp = Boolean(
+      action === "prompted" &&
+        existingBefore?.agyConversationId &&
+        existingBefore?.status === "active"
+    );
+
     try {
-      const existing = this.sessionStore.get(agentSessionId);
-      if (action === "prompted" && existing?.agyConversationId) {
-        await this._handleFollowUp(event, existing);
+      if (action === "prompted" && existingBefore?.agyConversationId) {
+        await this._handleFollowUp(event, existingBefore);
         return;
       }
 
@@ -98,6 +111,32 @@ export class EventDispatcher {
         `[dispatcher] Failed processing session=${agentSessionId}:`,
         err
       );
+      if (wasActiveFollowUp && !this.stopRequested.has(agentSessionId)) {
+        const latest = this.sessionStore.get(agentSessionId) || existingBefore;
+        if (latest?.status === "active" && latest?.agyConversationId) {
+          this.sessionStore.upsert(agentSessionId, {
+            status: "active",
+            lastError: err.message,
+          });
+          await this._safeSendActivity({
+            agentSessionId,
+            content: {
+              type: "thought",
+              body: `⚠️ Could not deliver follow-up while the previous turn is still active: ${err.message}. The in-progress turn remains active — please retry shortly.`,
+            },
+          });
+          this.watcher?.start({
+            agentSessionId,
+            conversationId: latest.agyConversationId,
+            issueIdentifier: latest.issueIdentifier || event.issue?.identifier || "",
+            isResume: true,
+            previousTextHash: latest.lastMirroredTextHash || "",
+            promptAnchor: latest.lastPromptAnchor || "",
+            promptTail: latest.lastPromptTail || "",
+          });
+          return;
+        }
+      }
       this.sessionStore.upsert(agentSessionId, {
         issueId: event.issue?.id || null,
         issueIdentifier: event.issue?.identifier || null,
@@ -116,70 +155,72 @@ export class EventDispatcher {
 
   async _handleStopSignal(event) {
     const { agentSessionId } = event;
-    this.watcher?.stop(agentSessionId);
-    const existing = this.sessionStore.get(agentSessionId);
-    const issueIdentifier = existing?.issueIdentifier || event.issue?.identifier || "";
+    try {
+      this.watcher?.stop(agentSessionId);
+      const existing = this.sessionStore.get(agentSessionId);
+      const issueIdentifier = existing?.issueIdentifier || event.issue?.identifier || "";
 
-    const alreadyCancelledConv =
-      existing?.agyConversationId &&
-      existing?.cancelledDuringLaunchConvId === existing.agyConversationId;
+      const alreadyCancelledConv =
+        existing?.agyConversationId &&
+        existing?.cancelledDuringLaunchConvId === existing.agyConversationId;
 
-    this.sessionStore.upsert(agentSessionId, {
-      issueId: existing?.issueId || event.issue?.id || null,
-      issueIdentifier: issueIdentifier || null,
-      status: "stopped",
-      stoppedAt: new Date().toISOString(),
-      lastError: null,
-    });
+      this.sessionStore.upsert(agentSessionId, {
+        issueId: existing?.issueId || event.issue?.id || null,
+        issueIdentifier: issueIdentifier || null,
+        status: "stopped",
+        stoppedAt: new Date().toISOString(),
+        lastError: null,
+      });
 
-    let cancelResult = existing?.cancelledDuringLaunchResult || null;
-    if (
-      existing?.agyConversationId &&
-      !alreadyCancelledConv &&
-      typeof this.launcher?.cancel === "function"
-    ) {
-      try {
-        cancelResult = await this.launcher.cancel({
-          conversationId: existing.agyConversationId,
-          issueIdentifier: issueIdentifier || agentSessionId,
-        });
-      } catch (err) {
-        this.logger.warn?.(
-          `[dispatcher] Cloud cancel failed session=${agentSessionId}: ${err.message}`
-        );
+      let cancelResult = existing?.cancelledDuringLaunchResult || null;
+      if (
+        existing?.agyConversationId &&
+        !alreadyCancelledConv &&
+        typeof this.launcher?.cancel === "function"
+      ) {
+        try {
+          cancelResult = await this.launcher.cancel({
+            conversationId: existing.agyConversationId,
+            issueIdentifier: issueIdentifier || agentSessionId,
+          });
+        } catch (err) {
+          this.logger.warn?.(
+            `[dispatcher] Cloud cancel failed session=${agentSessionId}: ${err.message}`
+          );
+        }
       }
-    }
 
-    this.stopRequested.delete(agentSessionId);
-
-    const lines = [
-      `🛑 Received Linear stop signal. Stream watcher stopped and further callbacks are now locked.`,
-    ];
-    if (existing?.agyConversationId) {
-      if (cancelResult?.cancelled) {
-        lines.push(`- Sent cancel signal (\`Esc\`) to cloud session and confirmed idle.`);
-      } else if (cancelResult && cancelResult.ok && !cancelResult.wasRunning) {
-        lines.push(`- Cloud session was already idle when attached.`);
-      } else if (cancelResult?.stillRunning) {
+      const lines = [
+        `🛑 Received Linear stop signal. Stream watcher stopped and further callbacks are now locked.`,
+      ];
+      if (existing?.agyConversationId) {
+        if (cancelResult?.cancelled) {
+          lines.push(`- Sent cancel signal (\`Esc\`) to cloud session and confirmed idle.`);
+        } else if (cancelResult && cancelResult.ok && !cancelResult.wasRunning) {
+          lines.push(`- Cloud session was already idle when attached.`);
+        } else if (cancelResult?.stillRunning) {
+          lines.push(
+            `- Sent cancel signal (\`Esc\`) to cloud session; attach in terminal if a tool command is still winding down.`
+          );
+        }
         lines.push(
-          `- Sent cancel signal (\`Esc\`) to cloud session; attach in terminal if a tool command is still winding down.`
+          `- Session ID: \`agy --remote-agent --conversation=${existing.agyConversationId}\``
         );
       }
-      lines.push(
-        `- Session ID: \`agy --remote-agent --conversation=${existing.agyConversationId}\``
-      );
-    }
 
-    await this._safeSendActivity({
-      agentSessionId,
-      content: {
-        type: "response",
-        body: lines.join("\n"),
-      },
-    });
+      await this._safeSendActivity({
+        agentSessionId,
+        content: {
+          type: "response",
+          body: lines.join("\n"),
+        },
+      });
+    } finally {
+      this.stopRequested.delete(agentSessionId);
+    }
   }
 
-  _buildSessionCallback(agentSessionId) {
+  _buildSessionCallback(agentSessionId, turnSeq = null) {
     const baseUrl = String(this.config.publicBaseUrl || "").replace(/\/+$/, "");
     const secret =
       this.config.linear?.webhookSecret || this.config.linear?.clientSecret || "";
@@ -189,14 +230,22 @@ export class EventDispatcher {
     return {
       agentSessionId,
       callbackUrl: `${baseUrl}/api/sessions/${encodeURIComponent(agentSessionId)}/activity`,
-      callbackToken: createSessionCallbackToken({ agentSessionId, secret }),
+      callbackToken: createSessionCallbackToken({ agentSessionId, secret, turnSeq }),
     };
   }
 
   async _handleFollowUp(event, existing) {
     const { agentSessionId } = event;
-    const issueIdentifier = existing.issueIdentifier || event.issue?.identifier || "";
-    const sessionCallback = this._buildSessionCallback(agentSessionId);
+    if (this.stopRequested.has(agentSessionId)) {
+      return;
+    }
+    const projectsConfig = getProjectsConfig(this.config);
+    const issueContext = await this._resolveIssueContext(event);
+    const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || event.issue?.identifier || "";
+    const matchedProject =
+      projectsConfig.projects.find((p) => p.key === existing.projectKey) || null;
+    const turnSeq = Number(existing.turnSeq || 0) + 1;
+    const sessionCallback = this._buildSessionCallback(agentSessionId, turnSeq);
     const comment = event.promptBody
       ? { body: event.promptBody }
       : event.comment || null;
@@ -209,12 +258,14 @@ export class EventDispatcher {
       sessionCallback,
       watcherMirrorsCompletion: false,
     });
-    const { promptAnchor, promptTail } = extractPromptAnchors(
-      comment?.body || event.promptContext || ""
-    );
+    const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
+    const labelSnapshot = parseModelDirective({ labels: issueContext?.labels || [] });
 
     const modelChoice = resolveModelSelection({
-      commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
+      commentText: comment?.body || "",
+      issueLabels: issueContext?.labels ? issueContext.labels : undefined,
+      project: matchedProject,
+      projectsConfig,
       launcherConfig: this.config.launcher,
       existingSession: existing,
       isResume: true,
@@ -224,6 +275,16 @@ export class EventDispatcher {
     this.sessionStore.upsert(agentSessionId, {
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
       ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+      ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+      ...(issueContext?.labels
+        ? {
+            resolvedLabelModel: labelSnapshot.model || "",
+            resolvedLabelEffort: labelSnapshot.effort || "",
+          }
+        : {}),
+      turnSeq,
+      lastPromptAnchor: promptAnchor,
+      lastPromptTail: promptTail,
       status: sessionCallback ? "active" : "resumed",
       lastError: null,
     });
@@ -237,17 +298,32 @@ export class EventDispatcher {
     });
 
     const convId = launchResult.conversationId || existing.agyConversationId;
+    if (this.stopRequested.has(agentSessionId) || this.sessionStore.get(agentSessionId)?.status === "stopped") {
+      if (convId && typeof this.launcher?.cancel === "function") {
+        await this.launcher
+          .cancel({ conversationId: convId, issueIdentifier: issueIdentifier || agentSessionId })
+          .catch(() => {});
+      }
+      return;
+    }
+
     this.logger.log?.(
       `[dispatcher] Resumed remote session agentSession=${agentSessionId} issue=${issueIdentifier || "-"} agyConversation=${convId || "-"}`
+    );
+    const afterResume = this.sessionStore.get(agentSessionId);
+    const alreadyFinished = Boolean(
+      afterResume &&
+        ["complete", "error", "awaiting_clarification"].includes(afterResume.status)
     );
     this.sessionStore.upsert(agentSessionId, {
       agyConversationId: convId,
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
-      status: sessionCallback ? "active" : "resumed",
-      lastError: null,
+      ...(alreadyFinished
+        ? {}
+        : { status: sessionCallback ? "active" : "resumed", lastError: null }),
     });
 
-    if (!sessionCallback) {
+    if (!sessionCallback && !alreadyFinished) {
       await this._safeSendActivity({
         agentSessionId,
         content: {
@@ -261,7 +337,7 @@ export class EventDispatcher {
       });
     }
 
-    if (sessionCallback && convId) {
+    if (sessionCallback && convId && !alreadyFinished) {
       this.watcher?.start({
         agentSessionId,
         conversationId: convId,
@@ -387,15 +463,17 @@ export class EventDispatcher {
     if (typeof fm.reviewAutoResume === "boolean") {
       workflowPolicy.reviewAutoResume = fm.reviewAutoResume;
     }
-    if (Number.isFinite(Number(fm.maxCiFixRounds))) {
-      workflowPolicy.maxCiFixRounds = Math.max(0, Number(fm.maxCiFixRounds));
+    if (typeof fm.maxCiFixRounds === "number" && Number.isFinite(fm.maxCiFixRounds)) {
+      workflowPolicy.maxCiFixRounds = Math.max(0, fm.maxCiFixRounds);
     }
-    if (Number.isFinite(Number(fm.maxReviewRounds))) {
-      workflowPolicy.maxReviewRounds = Math.max(0, Number(fm.maxReviewRounds));
+    if (typeof fm.maxReviewRounds === "number" && Number.isFinite(fm.maxReviewRounds)) {
+      workflowPolicy.maxReviewRounds = Math.max(0, fm.maxReviewRounds);
     }
 
+    const existingBeforeLaunch = this.sessionStore.get(agentSessionId);
+    const turnSeq = Number(existingBeforeLaunch?.turnSeq || 0) + 1;
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
-    const sessionCallback = this._buildSessionCallback(agentSessionId);
+    const sessionCallback = this._buildSessionCallback(agentSessionId, turnSeq);
     const prompt = buildDispatchPrompt({
       issueContext,
       comment: event.promptBody
@@ -433,9 +511,7 @@ export class EventDispatcher {
       this.config.launcher.remoteMode;
 
     const modelChoice = resolveModelSelection({
-      commentText: [event.promptBody, event.comment?.body, event.promptContext]
-        .filter(Boolean)
-        .join("\n\n"),
+      commentText: [event.promptBody, event.comment?.body].filter(Boolean).join("\n\n"),
       issueTitle: issueContext?.title || "",
       issueDescription: issueContext?.description || "",
       issueLabels: issueContext?.labels || [],
@@ -444,6 +520,16 @@ export class EventDispatcher {
       projectsConfig,
       launcherConfig: this.config.launcher,
       isResume: false,
+    });
+    const labelSnapshot = parseModelDirective({ labels: issueContext?.labels || [] });
+
+    // Clear prior awaiting_clarification before launchNew so fast callbacks aren't rejected
+    this.sessionStore.upsert(agentSessionId, {
+      issueId: issueContext?.id || event.issue?.id || null,
+      issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+      turnSeq,
+      status: "active",
+      lastError: null,
     });
 
     const launchResult = await this.launcher.launchNew({
@@ -501,6 +587,15 @@ export class EventDispatcher {
       return;
     }
 
+    const afterLaunch = this.sessionStore.get(agentSessionId);
+    const alreadyFinished = Boolean(
+      afterLaunch &&
+        ["complete", "error", "awaiting_clarification"].includes(afterLaunch.status)
+    );
+    const mergedExternalUrls = mergeExternalUrls(
+      afterLaunch?.externalUrls || [],
+      initialExternalUrls
+    );
     this.sessionStore.upsert(agentSessionId, {
       issueId: issueContext?.id || event.issue?.id || null,
       issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
@@ -511,24 +606,28 @@ export class EventDispatcher {
       resolvedMode,
       ...(modelChoice.model ? { resolvedModel: modelChoice.model } : {}),
       ...(modelChoice.effort ? { resolvedEffort: modelChoice.effort } : {}),
+      ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
+      resolvedLabelModel: labelSnapshot.model || "",
+      resolvedLabelEffort: labelSnapshot.effort || "",
       ...(memoryBank ? { memoryBank } : {}),
       ...(Object.keys(workflowPolicy).length > 0 ? { workflowPolicy } : {}),
       ...(suggestedBranchName ? { suggestedBranchName } : {}),
       agyConversationId: convId,
       localProxyId: launchResult.localProxyId || null,
       aceUvmId: launchResult.aceUvmId || null,
-      externalUrls: initialExternalUrls,
+      externalUrls: mergedExternalUrls,
       matchedBy: decision.matchedBy,
-      status: sessionCallback ? "active" : "dispatched",
-      lastError: null,
+      ...(alreadyFinished
+        ? {}
+        : { status: sessionCallback ? "active" : "dispatched", lastError: null }),
     });
 
     await this._safeUpdateSession({
       id: agentSessionId,
-      externalUrls: initialExternalUrls,
+      externalUrls: mergedExternalUrls,
     });
 
-    if (!sessionCallback) {
+    if (!sessionCallback && !alreadyFinished) {
       const branchLine = suggestedBranchName ? `- Suggested branch: \`${suggestedBranchName}\`` : null;
       const standaloneLines = [
         `✅ Routed to **${decision.project?.name || remoteProject}** (matched by \`${decision.matchedBy}\`) and launched isolated cloud Remote Agent.`,
@@ -548,7 +647,7 @@ export class EventDispatcher {
       });
     }
 
-    if (sessionCallback && convId) {
+    if (sessionCallback && convId && !alreadyFinished) {
       this.watcher?.start({
         agentSessionId,
         conversationId: convId,
@@ -594,6 +693,7 @@ export class EventDispatcher {
           prRepo: ghEvent.repo,
           prNumber: ghEvent.prNumber,
           prBranch: ghEvent.branch || latest.prBranch || null,
+          prMerged: false,
           externalUrls,
         });
         await this._safeUpdateSession({
@@ -604,6 +704,32 @@ export class EventDispatcher {
           `[dispatcher] Linked GitHub PR session=${agentSessionId} pr=${ghEvent.repo}#${ghEvent.prNumber}`
         );
         return { handled: true, action: "pr_linked", agentSessionId };
+      }
+
+      if (ghEvent.kind === "pr_merged") {
+        const externalUrls = mergeExternalUrls(baseUrls, [
+          { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
+        ]);
+        this.sessionStore.upsert(agentSessionId, {
+          prUrl: ghEvent.prUrl,
+          prRepo: ghEvent.repo,
+          prNumber: ghEvent.prNumber,
+          prBranch: ghEvent.branch || latest.prBranch || null,
+          prMerged: true,
+          externalUrls,
+        });
+        await this._safeUpdateSession({
+          id: agentSessionId,
+          externalUrls,
+        });
+        this.logger.log?.(
+          `[dispatcher] Marked GitHub PR merged session=${agentSessionId} pr=${ghEvent.repo}#${ghEvent.prNumber}`
+        );
+        return { handled: true, action: "pr_merged", agentSessionId };
+      }
+
+      if (latest.prMerged === true) {
+        return { handled: false, reason: "pr_already_merged", agentSessionId };
       }
 
       if (ghEvent.kind === "ci_failure") {
@@ -646,9 +772,11 @@ export class EventDispatcher {
           return { handled: true, action: "ci_limit_reached", agentSessionId };
         }
 
+        const wasActive = latest.status === "active";
+        const turnSeq = Number(latest.turnSeq || 0) + 1;
         const attempts = prevAttempts + 1;
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
-        const sessionCallback = this._buildSessionCallback(agentSessionId);
+        const sessionCallback = this._buildSessionCallback(agentSessionId, turnSeq);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
@@ -661,6 +789,9 @@ export class EventDispatcher {
 
         this.watcher?.stop(agentSessionId);
         this.sessionStore.upsert(agentSessionId, {
+          turnSeq,
+          lastPromptAnchor: promptAnchor,
+          lastPromptTail: promptTail,
           status: sessionCallback ? "active" : "resumed",
           lastError: null,
         });
@@ -672,27 +803,69 @@ export class EventDispatcher {
           },
         });
 
-        const launchResult = await this.launcher.resume({
-          conversationId: latest.agyConversationId,
-          mode: latest.resolvedMode || this.config.launcher.remoteMode,
-          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
-          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
-          issueIdentifier: latest.issueIdentifier || agentSessionId,
-          prompt,
-        });
+        let launchResult;
+        try {
+          launchResult = await this.launcher.resume({
+            conversationId: latest.agyConversationId,
+            mode: latest.resolvedMode || this.config.launcher.remoteMode,
+            ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
+            ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+            issueIdentifier: latest.issueIdentifier || agentSessionId,
+            prompt,
+          });
+        } catch (err) {
+          this.logger.error(
+            `[dispatcher] GitHub CI resume failed session=${agentSessionId}: ${err.message}`
+          );
+          this.sessionStore.upsert(agentSessionId, {
+            status: wasActive ? "active" : "error",
+            lastError: err.message,
+          });
+          await this._safeSendActivity({
+            agentSessionId,
+            content: {
+              type: wasActive ? "thought" : "error",
+              body: `❌ Failed to resume cloud session for CI failure (${ghEvent.name}): ${err.message}`,
+            },
+          });
+          if (wasActive && sessionCallback && latest.agyConversationId) {
+            this.watcher?.start({
+              agentSessionId,
+              conversationId: latest.agyConversationId,
+              issueIdentifier: latest.issueIdentifier || "",
+              isResume: true,
+              previousTextHash: latest.lastMirroredTextHash || "",
+            });
+          }
+          return { handled: false, reason: "ci_resume_failed", agentSessionId, error: err.message };
+        }
 
         const convId = launchResult.conversationId || latest.agyConversationId;
+        if (this.stopRequested.has(agentSessionId) || this.sessionStore.get(agentSessionId)?.status === "stopped") {
+          if (convId && typeof this.launcher?.cancel === "function") {
+            await this.launcher
+              .cancel({ conversationId: convId, issueIdentifier: latest.issueIdentifier || agentSessionId })
+              .catch(() => {});
+          }
+          return { handled: false, reason: "session_stopped", agentSessionId };
+        }
+        const afterCiResume = this.sessionStore.get(agentSessionId);
+        const alreadyFinished = Boolean(
+          afterCiResume &&
+            ["complete", "error", "awaiting_clarification"].includes(afterCiResume.status)
+        );
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
           ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
           ...(branchName ? { prBranch: branchName } : {}),
           ciFixAttempts: attempts,
           lastCiFixSha: ghEvent.headSha || null,
-          status: sessionCallback ? "active" : "resumed",
-          lastError: null,
+          ...(alreadyFinished
+            ? {}
+            : { status: sessionCallback ? "active" : "resumed", lastError: null }),
         });
 
-        if (sessionCallback && convId) {
+        if (sessionCallback && convId && !alreadyFinished) {
           this.watcher?.start({
             agentSessionId,
             conversationId: convId,
@@ -765,6 +938,8 @@ export class EventDispatcher {
           return { handled: true, action: "review_limit_reached", agentSessionId };
         }
 
+        const wasActive = latest.status === "active";
+        const turnSeq = Number(latest.turnSeq || 0) + 1;
         const attempts = prevAttempts + 1;
         const prUrlChanged = !baseUrls.some(
           (u) => String(u?.url || "").toLowerCase() === ghEvent.prUrl.toLowerCase()
@@ -773,7 +948,7 @@ export class EventDispatcher {
           { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
         ]);
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
-        const sessionCallback = this._buildSessionCallback(agentSessionId);
+        const sessionCallback = this._buildSessionCallback(agentSessionId, turnSeq);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
@@ -786,6 +961,9 @@ export class EventDispatcher {
 
         this.watcher?.stop(agentSessionId);
         this.sessionStore.upsert(agentSessionId, {
+          turnSeq,
+          lastPromptAnchor: promptAnchor,
+          lastPromptTail: promptTail,
           status: sessionCallback ? "active" : "resumed",
           lastError: null,
         });
@@ -797,16 +975,58 @@ export class EventDispatcher {
           },
         });
 
-        const launchResult = await this.launcher.resume({
-          conversationId: latest.agyConversationId,
-          mode: latest.resolvedMode || this.config.launcher.remoteMode,
-          ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
-          ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
-          issueIdentifier: latest.issueIdentifier || agentSessionId,
-          prompt,
-        });
+        let launchResult;
+        try {
+          launchResult = await this.launcher.resume({
+            conversationId: latest.agyConversationId,
+            mode: latest.resolvedMode || this.config.launcher.remoteMode,
+            ...(latest.resolvedModel ? { model: latest.resolvedModel } : {}),
+            ...(latest.resolvedEffort ? { effort: latest.resolvedEffort } : {}),
+            issueIdentifier: latest.issueIdentifier || agentSessionId,
+            prompt,
+          });
+        } catch (err) {
+          this.logger.error(
+            `[dispatcher] GitHub review resume failed session=${agentSessionId}: ${err.message}`
+          );
+          this.sessionStore.upsert(agentSessionId, {
+            status: wasActive ? "active" : "error",
+            lastError: err.message,
+          });
+          await this._safeSendActivity({
+            agentSessionId,
+            content: {
+              type: wasActive ? "thought" : "error",
+              body: `❌ Failed to resume cloud session for PR #${ghEvent.prNumber} review feedback: ${err.message}`,
+            },
+          });
+          if (wasActive && sessionCallback && latest.agyConversationId) {
+            this.watcher?.start({
+              agentSessionId,
+              conversationId: latest.agyConversationId,
+              issueIdentifier: latest.issueIdentifier || "",
+              isResume: true,
+              previousTextHash: latest.lastMirroredTextHash || "",
+            });
+          }
+          return { handled: false, reason: "review_resume_failed", agentSessionId, error: err.message };
+        }
 
         const convId = launchResult.conversationId || latest.agyConversationId;
+        if (this.stopRequested.has(agentSessionId) || this.sessionStore.get(agentSessionId)?.status === "stopped") {
+          if (convId && typeof this.launcher?.cancel === "function") {
+            await this.launcher
+              .cancel({ conversationId: convId, issueIdentifier: latest.issueIdentifier || agentSessionId })
+              .catch(() => {});
+          }
+          return { handled: false, reason: "session_stopped", agentSessionId };
+        }
+        const afterRevResume = this.sessionStore.get(agentSessionId);
+        const alreadyFinished = Boolean(
+          afterRevResume &&
+            ["complete", "error", "awaiting_clarification"].includes(afterRevResume.status)
+        );
+        const mergedUrls = mergeExternalUrls(afterRevResume?.externalUrls || [], externalUrls);
 
         this.sessionStore.upsert(agentSessionId, {
           agyConversationId: convId,
@@ -816,21 +1036,22 @@ export class EventDispatcher {
           prNumber: ghEvent.prNumber,
           ...(branchName ? { prBranch: branchName } : {}),
           reviewFixAttempts: attempts,
-          externalUrls,
+          externalUrls: mergedUrls,
           lastGithubDeliveryId: deliveryKey || latest.lastGithubDeliveryId || null,
           seenGithubDeliveries: nextSeen,
-          status: sessionCallback ? "active" : "resumed",
-          lastError: null,
+          ...(alreadyFinished
+            ? {}
+            : { status: sessionCallback ? "active" : "resumed", lastError: null }),
         });
 
         if (prUrlChanged) {
           await this._safeUpdateSession({
             id: agentSessionId,
-            externalUrls,
+            externalUrls: mergedUrls,
           });
         }
 
-        if (sessionCallback && convId) {
+        if (sessionCallback && convId && !alreadyFinished) {
           this.watcher?.start({
             agentSessionId,
             conversationId: convId,
@@ -868,7 +1089,17 @@ export class EventDispatcher {
 
   async _safeSendActivity(args) {
     try {
-      await this.linearClient.createAgentActivity(args);
+      const safeArgs =
+        args?.content && typeof args.content.body === "string"
+          ? {
+              ...args,
+              content: {
+                ...args.content,
+                body: sanitizeOutgoingMentions(args.content.body),
+              },
+            }
+          : args;
+      await this.linearClient.createAgentActivity(safeArgs);
     } catch (err) {
       this.logger.error(
         `[dispatcher] Failed to create agent activity for ${args.agentSessionId}: ${err.message}`

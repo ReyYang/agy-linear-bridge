@@ -2,11 +2,44 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { getDeniedPathPatterns } from "./config.mjs";
 
 const execFileAsync = promisify(execFile);
 
+const MAX_WORKFLOW_BYTES = 256 * 1024;
+const MAX_CACHE_ENTRIES = 200;
+const GH_UNAVAILABLE_RETRY_MS = 5 * 60_000;
+const NOT_FOUND_CACHE_MAX_MS = 60_000;
+
+function stripUnquotedInlineComment(raw) {
+  const s = String(raw || "");
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+      } else if (quote === '"' && ch === "\\") {
+        escaped = true;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(s[i - 1]))) {
+      return s.slice(0, i).trim();
+    }
+  }
+  return s.trim();
+}
+
 function unquoteScalar(raw) {
-  const trimmed = String(raw || "").trim();
+  const trimmed = stripUnquotedInlineComment(raw);
   if (
     trimmed.length >= 2 &&
     ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
@@ -18,7 +51,7 @@ function unquoteScalar(raw) {
 }
 
 function parseScalar(raw) {
-  const trimmed = String(raw || "").trim();
+  const trimmed = stripUnquotedInlineComment(raw);
   if (!trimmed) {
     return "";
   }
@@ -29,8 +62,10 @@ function parseScalar(raw) {
   if (isQuoted) {
     return unquoted;
   }
-  if (trimmed === "true") return true;
-  if (trimmed === "false") return false;
+  const lowered = trimmed.toLowerCase();
+  if (lowered === "true") return true;
+  if (lowered === "false") return false;
+  if (lowered === "null" || trimmed === "~") return null;
   if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
     const num = Number(trimmed);
     if (Number.isFinite(num)) {
@@ -40,9 +75,38 @@ function parseScalar(raw) {
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     const inner = trimmed.slice(1, -1).trim();
     if (!inner) return [];
-    return inner.split(",").map((part) => unquoteScalar(part));
+    return inner
+      .split(",")
+      .map((part) => unquoteScalar(part))
+      .filter((part) => part !== "");
   }
   return unquoted;
+}
+
+function validateSafeRelativeWorkflowPath(rawPath) {
+  const cleaned = String(rawPath || "WORKFLOW.md").trim() || "WORKFLOW.md";
+  if (
+    cleaned.startsWith("/") ||
+    cleaned.startsWith("\\") ||
+    /[\x00-\x1f]/.test(cleaned) ||
+    path.isAbsolute(cleaned)
+  ) {
+    return null;
+  }
+  const segments = cleaned.split(/[\\/]/);
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+  return segments.join("/");
+}
+
+function isSafeGitHubRepo(rawRepo) {
+  const cleaned = String(rawRepo || "").trim();
+  if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(cleaned)) {
+    return false;
+  }
+  const [owner, repo] = cleaned.split("/");
+  return owner !== "." && owner !== ".." && repo !== "." && repo !== "..";
 }
 
 /**
@@ -50,7 +114,7 @@ function parseScalar(raw) {
  */
 export function parseWorkflowDocument(rawContent, { maxBodyChars = 12_000 } = {}) {
   const clean = String(rawContent || "").replace(/^\uFEFF/, "");
-  const fmMatch = clean.match(/^---\r?\n(?:([\s\S]*?)\r?\n)?---(?:\r?\n|$)([\s\S]*)$/);
+  const fmMatch = clean.match(/^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)([\s\S]*)$/);
 
   const frontmatter = {};
   let rawBody = clean;
@@ -71,14 +135,17 @@ export function parseWorkflowDocument(rawContent, { maxBodyChars = 12_000 } = {}
         if (!Array.isArray(frontmatter[currentListKey])) {
           frontmatter[currentListKey] = [];
         }
-        frontmatter[currentListKey].push(unquoteScalar(listMatch[1]));
+        const item = unquoteScalar(listMatch[1]);
+        if (item !== "") {
+          frontmatter[currentListKey].push(item);
+        }
         continue;
       }
 
       const kvMatch = rawLine.match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
       if (kvMatch) {
         const key = kvMatch[1].trim();
-        const rhs = kvMatch[2].trim();
+        const rhs = stripUnquotedInlineComment(kvMatch[2]);
         if (rhs === "") {
           frontmatter[key] = [];
           currentListKey = key;
@@ -110,7 +177,18 @@ export class WorkflowLoader {
     this.logger = logger;
     this.nowFn = nowFn;
     this.cache = new Map();
-    this._ghUnavailable = false;
+    this._ghUnavailableUntil = 0;
+  }
+
+  _setCache(key, entry) {
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    }
+    this.cache.set(key, entry);
+    while (this.cache.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = this.cache.keys().next().value;
+      this.cache.delete(oldestKey);
+    }
   }
 
   async load(project) {
@@ -118,29 +196,64 @@ export class WorkflowLoader {
       return null;
     }
 
-    const workflowPath = String(project.workflowPath || "WORKFLOW.md").trim() || "WORKFLOW.md";
+    const workflowPath = validateSafeRelativeWorkflowPath(project.workflowPath || "WORKFLOW.md");
+    if (!workflowPath) {
+      this.logger.warn?.(
+        `[workflow] Rejected unsafe workflowPath "${String(project.workflowPath || "")}"`
+      );
+      return null;
+    }
     const localPath = String(project.localPath || project.localCwd || "").trim();
 
     if (localPath) {
-      const fullPath = path.resolve(localPath, workflowPath);
       try {
-        if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-          const raw = fs.readFileSync(fullPath, "utf8");
-          const parsed = parseWorkflowDocument(raw);
-          return {
-            path: workflowPath,
-            source: "local",
-            repo: String(project.githubRepo || "").trim() || null,
-            ...parsed,
-          };
+        const realRoot = fs.realpathSync(localPath);
+        const candidatePath = path.resolve(realRoot, workflowPath);
+        if (fs.existsSync(candidatePath)) {
+          const realCandidate = fs.realpathSync(candidatePath);
+          const rel = path.relative(realRoot, realCandidate);
+          if (rel.startsWith("..") || path.isAbsolute(rel)) {
+            this.logger.warn?.(
+              `[workflow] Blocked symlink/path escape for ${workflowPath} outside ${realRoot}`
+            );
+          } else {
+            const deniedPatterns = getDeniedPathPatterns(this.config?.projectsConfig);
+            const lowerCandidate = realCandidate.toLowerCase();
+            const deniedHit = deniedPatterns.find((pat) => lowerCandidate.includes(pat));
+            if (deniedHit) {
+              this.logger.warn?.(
+                `[workflow] Blocked local workflow matching denied pattern "${deniedHit}"`
+              );
+            } else {
+              const stat = fs.statSync(realCandidate);
+              if (stat.isFile()) {
+                if (stat.size > MAX_WORKFLOW_BYTES) {
+                  this.logger.warn?.(
+                    `[workflow] Skipped oversized local ${workflowPath} (${stat.size} bytes)`
+                  );
+                } else {
+                  const raw = fs.readFileSync(realCandidate, "utf8");
+                  const parsed = parseWorkflowDocument(raw);
+                  return {
+                    path: workflowPath,
+                    source: "local",
+                    repo: String(project.githubRepo || "").trim() || null,
+                    ...parsed,
+                  };
+                }
+              }
+            }
+          }
         }
       } catch (err) {
-        this.logger.warn?.(`[workflow] Failed reading local ${fullPath}: ${err.message}`);
+        this.logger.warn?.(
+          `[workflow] Failed reading local ${path.join(localPath, workflowPath)}: ${err.message}`
+        );
       }
     }
 
     const githubRepo = String(project.githubRepo || "").trim();
-    if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(githubRepo)) {
+    if (!isSafeGitHubRepo(githubRepo)) {
       return null;
     }
 
@@ -153,12 +266,12 @@ export class WorkflowLoader {
         ? this.config.workflow.timeoutMs
         : 8_000;
     const ghBin = this.config?.workflow?.ghBin || "gh";
-    if (this._ghUnavailable) {
+    const now = this.nowFn();
+    if (this._ghUnavailableUntil > now) {
       return null;
     }
 
     const cacheKey = `${githubRepo}:${workflowPath}`;
-    const now = this.nowFn();
     const cached = this.cache.get(cacheKey);
     if (cacheTtlMs > 0 && cached && cached.expiresAt > now) {
       return cached.value;
@@ -173,22 +286,31 @@ export class WorkflowLoader {
       const { stdout } = await this.execFileImpl(
         ghBin,
         ["api", `repos/${githubRepo}/contents/${encodedPath}`],
-        { timeout: timeoutMs }
+        { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }
       );
       const payload = JSON.parse(String(stdout || "{}"));
       if (!payload?.content) {
         if (cacheTtlMs > 0) {
-          this.cache.set(cacheKey, { expiresAt: now + cacheTtlMs, value: null });
+          this._setCache(cacheKey, {
+            expiresAt: now + Math.min(cacheTtlMs, NOT_FOUND_CACHE_MAX_MS),
+            value: null,
+          });
         }
         return null;
       }
 
-      const rawMarkdown =
+      const rawBuffer =
         payload.encoding === "base64" || payload.encoding === undefined
-          ? Buffer.from(String(payload.content).replace(/\s+/g, ""), "base64").toString("utf8")
-          : String(payload.content);
+          ? Buffer.from(String(payload.content).replace(/\s+/g, ""), "base64")
+          : Buffer.from(String(payload.content), "utf8");
+      if (rawBuffer.byteLength > MAX_WORKFLOW_BYTES) {
+        this.logger.warn?.(
+          `[workflow] Skipped oversized remote ${githubRepo}/${workflowPath} (${rawBuffer.byteLength} bytes)`
+        );
+        return null;
+      }
 
-      const parsed = parseWorkflowDocument(rawMarkdown);
+      const parsed = parseWorkflowDocument(rawBuffer.toString("utf8"));
       const doc = {
         path: workflowPath,
         source: "github",
@@ -196,30 +318,33 @@ export class WorkflowLoader {
         ...parsed,
       };
       if (cacheTtlMs > 0) {
-        this.cache.set(cacheKey, { expiresAt: now + cacheTtlMs, value: doc });
+        this._setCache(cacheKey, { expiresAt: now + cacheTtlMs, value: doc });
       }
       return doc;
     } catch (err) {
       if (err?.code === "ENOENT") {
-        if (!this._ghUnavailable) {
-          this._ghUnavailable = true;
+        if (this._ghUnavailableUntil <= now) {
+          this._ghUnavailableUntil = now + GH_UNAVAILABLE_RETRY_MS;
           this.logger.info?.(
-            `[workflow] ${ghBin} CLI not installed; skipping remote ${workflowPath} fetches`
+            `[workflow] ${ghBin} CLI not installed; skipping remote ${workflowPath} fetches for 5m`
           );
         }
         return null;
       }
       const errText = `${err?.stderr || ""} ${err?.message || ""}`;
-      if (/\b404\b|Not Found/i.test(errText)) {
+      if (/\bHTTP\s+404\b|\b404\s+Not Found\b|\(HTTP 404\)/i.test(errText)) {
         if (cacheTtlMs > 0) {
-          this.cache.set(cacheKey, { expiresAt: now + cacheTtlMs, value: null });
+          this._setCache(cacheKey, {
+            expiresAt: now + Math.min(cacheTtlMs, NOT_FOUND_CACHE_MAX_MS),
+            value: null,
+          });
         }
         return null;
       }
       this.logger.warn?.(
         `[workflow] Failed fetching ${githubRepo}/${workflowPath}: ${err.message}`
       );
-      return null;
+      return cached?.value ?? null;
     }
   }
 }

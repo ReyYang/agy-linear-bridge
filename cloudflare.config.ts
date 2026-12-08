@@ -11,10 +11,23 @@ const observabilityLogsSampleRate = parseObservabilitySampleRate(
   0.2
 );
 
+const workerName = process.env.WORKER_NAME || "agy-linear-bridge";
+const d1DatabaseName = process.env.D1_DATABASE_NAME || "agy-linear-bridge-db";
+
+if (
+  workerName !== "agy-linear-bridge" &&
+  !process.env.D1_DATABASE_NAME &&
+  !process.env.D1_DATABASE_ID
+) {
+  throw new Error(
+    `Non-default WORKER_NAME="${workerName}" requires explicit D1_DATABASE_NAME or D1_DATABASE_ID to prevent sharing production "agy-linear-bridge-db".`
+  );
+}
+
 export default defineConfig({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID || undefined,
   worker: {
-    name: process.env.WORKER_NAME || "agy-linear-bridge",
+    name: workerName,
     entrypoint: "./src/edge/worker.mjs",
     compatibilityDate: "2026-11-17",
     compatibilityFlags: ["nodejs_compat"],
@@ -32,7 +45,7 @@ export default defineConfig({
     },
     env: {
       DB: bindings.d1({
-        name: process.env.D1_DATABASE_NAME || "agy-linear-bridge-db",
+        name: d1DatabaseName,
         ...(process.env.D1_DATABASE_ID ? { id: process.env.D1_DATABASE_ID } : {}),
       }),
       PUBLIC_BASE_URL: bindings.text(process.env.PUBLIC_BASE_URL || ""),
@@ -46,12 +59,28 @@ export default defineConfig({
       LINEAR_START_STATE: bindings.text(process.env.LINEAR_START_STATE || "In Progress"),
       LINEAR_COMPLETE_STATE: bindings.text(process.env.LINEAR_COMPLETE_STATE || "In Review"),
       LINEAR_MERGED_STATE: bindings.text(process.env.LINEAR_MERGED_STATE || "Done"),
+      ...(process.env.LINEAR_KNOWN_APP_USER_IDS
+        ? { LINEAR_KNOWN_APP_USER_IDS: bindings.text(process.env.LINEAR_KNOWN_APP_USER_IDS) }
+        : {}),
+      ...(process.env.MAC_LINEAR_OAUTH_SCOPES
+        ? { MAC_LINEAR_OAUTH_SCOPES: bindings.text(process.env.MAC_LINEAR_OAUTH_SCOPES) }
+        : {}),
+      ...(process.env.CLAUDE_LINEAR_OAUTH_SCOPES
+        ? { CLAUDE_LINEAR_OAUTH_SCOPES: bindings.text(process.env.CLAUDE_LINEAR_OAUTH_SCOPES) }
+        : {}),
       CLAUDE_ROUTINE_BETA_HEADER: bindings.text(
         process.env.CLAUDE_ROUTINE_BETA_HEADER || "experimental-cc-routine-2026-04-01"
       ),
+      ...(process.env.CLAUDE_ROUTINE_ID
+        ? { CLAUDE_ROUTINE_ID: bindings.text(process.env.CLAUDE_ROUTINE_ID) }
+        : {}),
+      ...(process.env.ANTHROPIC_API_BASE_URL
+        ? { ANTHROPIC_API_BASE_URL: bindings.text(process.env.ANTHROPIC_API_BASE_URL) }
+        : {}),
       GITHUB_CI_AUTO_FIX: bindings.text(process.env.GITHUB_CI_AUTO_FIX || "true"),
       GITHUB_REVIEW_AUTO_RESUME: bindings.text(process.env.GITHUB_REVIEW_AUTO_RESUME || "true"),
       GITHUB_MAX_CI_FIX_ROUNDS: bindings.text(process.env.GITHUB_MAX_CI_FIX_ROUNDS || "3"),
+      GITHUB_MAX_REVIEW_ROUNDS: bindings.text(process.env.GITHUB_MAX_REVIEW_ROUNDS || "3"),
       GITHUB_IGNORED_ACTORS: bindings.text(process.env.GITHUB_IGNORED_ACTORS || ""),
       GITHUB_ALLOWED_BOT_ACTORS: bindings.text(process.env.GITHUB_ALLOWED_BOT_ACTORS || ""),
       LINEAR_CLIENT_ID: bindings.secret(),

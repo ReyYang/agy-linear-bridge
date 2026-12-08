@@ -4,9 +4,16 @@ import { StringDecoder } from "node:string_decoder";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
 
 const BEARER_TOKEN_RE =
-  /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}/gi;
+  /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{8,}/gi;
+const SIGNED_URL_SIG_RE = /([?&](?:signature|token|access_token)=)[^&\s"'<>)}]+/gi;
 const SENSITIVE_ANCHOR_RE =
   /(authorization\s*:\s*bearer|\/api\/sessions\/|callback\s*token|callback\s*url)/i;
+const DEFAULT_WATCHER_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 60_000];
+const DEFAULT_IDLE_RESPONSE_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+
+function sleepWatcher(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function computeTextHash(text) {
   const normalized = String(text || "").trim();
@@ -17,10 +24,9 @@ function computeTextHash(text) {
 }
 
 function redactSecrets(text) {
-  return String(text || "").replace(
-    BEARER_TOKEN_RE,
-    (_full, g1, g2) => `${g1 || g2 || ""}[redacted]`
-  );
+  return String(text || "")
+    .replace(BEARER_TOKEN_RE, (_full, g1, g2) => `${g1 || g2 || ""}[redacted]`)
+    .replace(SIGNED_URL_SIG_RE, "$1[redacted]");
 }
 
 /**
@@ -31,11 +37,14 @@ export function extractPromptAnchors(rawPromptText) {
   const safeLines = String(rawPromptText || "")
     .split(/\r?\n/)
     .map((line) => line.replace(/\s+/g, " ").trim())
-    .filter((line) => line.length >= 3 && !SENSITIVE_ANCHOR_RE.test(line));
+    .filter((line) => line.length >= 1 && !SENSITIVE_ANCHOR_RE.test(line));
   if (safeLines.length === 0) {
     return { promptAnchor: "", promptTail: "" };
   }
-  const preferredAnchor = safeLines.find((line) => line.length >= 6) || safeLines[0];
+  const preferredAnchor =
+    safeLines.find((line) => line.length >= 6) ||
+    safeLines.find((line) => line.length >= 3) ||
+    safeLines[0];
   // Cap at 36 chars (~72 CJK display columns) so TUI line-wrapping never splits the anchor.
   const promptAnchor = preferredAnchor.slice(0, 36).trim();
   const lastLine = safeLines[safeLines.length - 1];
@@ -64,6 +73,7 @@ export class RemoteStreamWatcher {
     this.logger = logger;
     this.nowFn = nowFn;
     this.active = new Map();
+    this.retryTimers = new Map();
   }
 
   activeCount() {
@@ -84,7 +94,23 @@ export class RemoteStreamWatcher {
       idleGraceMs: Number.isFinite(w.idleGraceMs) ? Math.max(1_000, w.idleGraceMs) : 10_000,
       maxConcurrent: Math.max(1, Number(w.maxConcurrent || 4)),
       maxDurationSec: Math.max(60, Number(w.maxDurationSec || 7_200)),
+      readyTimeoutSec: Math.max(15, Number(w.readyTimeoutSec || 90)),
+      maxRetries: Number.isFinite(w.maxRetries) ? Math.max(0, Number(w.maxRetries)) : 5,
+      retryDelaysMs: Array.isArray(w.retryDelaysMs)
+        ? w.retryDelaysMs
+        : DEFAULT_WATCHER_RETRY_DELAYS_MS,
+      idleResponseRetryDelaysMs: Array.isArray(w.idleResponseRetryDelaysMs)
+        ? w.idleResponseRetryDelaysMs
+        : DEFAULT_IDLE_RESPONSE_RETRY_DELAYS_MS,
     };
+  }
+
+  _clearRetryTimer(agentSessionId) {
+    const t = this.retryTimers.get(agentSessionId);
+    if (t) {
+      clearTimeout(t);
+      this.retryTimers.delete(agentSessionId);
+    }
   }
 
   start({
@@ -95,12 +121,16 @@ export class RemoteStreamWatcher {
     previousTextHash = "",
     promptAnchor = "",
     promptTail = "",
+    _retryAttempt = 0,
+    _preservedSeenActions = null,
+    _preservedLastStatusText = "",
   }) {
     const settings = this._watcherSettings();
     if (!settings.enabled || !agentSessionId || !conversationId) {
       return false;
     }
 
+    this._clearRetryTimer(agentSessionId);
     if (this.active.has(agentSessionId)) {
       this.stop(agentSessionId);
     }
@@ -137,6 +167,8 @@ export class RemoteStreamWatcher {
       conversationId,
       "--cwd",
       cwd,
+      "--ready-timeout",
+      String(settings.readyTimeoutSec),
       "--max-seconds",
       String(settings.maxDurationSec),
       "--idle-confirm-seconds",
@@ -171,18 +203,36 @@ export class RemoteStreamWatcher {
       agentSessionId,
       conversationId,
       issueIdentifier,
+      isResume: Boolean(isResume),
+      previousTextHash: resolvedPrevHash,
+      promptAnchor: cleanAnchor,
+      promptTail: cleanTail,
+      retryAttempt: _retryAttempt,
+      attached: false,
       child,
-      lastStatusText: "",
+      lastStatusText: _preservedLastStatusText || "",
       lastStatusAt: 0,
       lastActionAt: 0,
       lastAnyActivityAt: this.nowFn(),
-      seenActions: new Set(),
+      seenActions: _preservedSeenActions ? new Set(_preservedSeenActions) : new Set(),
       pendingActions: [],
       actionTimer: null,
       keepaliveTimer: null,
       killTimer: null,
+      eventChain: Promise.resolve(),
       stopped: false,
       completing: false,
+      terminalReason: null,
+    };
+
+    const enqueueEvent = (msg) => {
+      entry.eventChain = entry.eventChain
+        .then(() => this.handleWatcherEvent(agentSessionId, msg))
+        .catch((err) => {
+          this.logger.warn?.(
+            `[watcher] Event handler error session=${agentSessionId}: ${err?.message || err}`
+          );
+        });
     };
 
     entry.keepaliveTimer = setInterval(() => {
@@ -204,7 +254,7 @@ export class RemoteStreamWatcher {
         if (!trimmed) continue;
         try {
           const msg = JSON.parse(trimmed);
-          this.handleWatcherEvent(agentSessionId, msg);
+          enqueueEvent(msg);
         } catch (err) {
           this.logger.warn?.(
             `[watcher] Non-JSON line session=${agentSessionId}: ${err.message}`
@@ -220,7 +270,23 @@ export class RemoteStreamWatcher {
       }
     });
 
-    child.on("close", (code, signal) => {
+    child.on?.("error", (err) => {
+      this.logger.warn?.(
+        `[watcher] Spawn/child error session=${agentSessionId} conv=${conversationId}: ${err.message}`
+      );
+      if (entry.stopped) {
+        return;
+      }
+      entry.terminalReason = "error";
+      this._cleanupEntry(agentSessionId, entry);
+      this._maybeScheduleRetry(entry, `spawn error: ${err.message}`);
+    });
+
+    child.on?.("close", (code, signal) => {
+      if (entry.killTimer) {
+        clearTimeout(entry.killTimer);
+        entry.killTimer = null;
+      }
       if (entry.stopped) {
         return;
       }
@@ -228,21 +294,76 @@ export class RemoteStreamWatcher {
       if (stdoutBuf.trim()) {
         try {
           const msg = JSON.parse(stdoutBuf.trim());
-          this.handleWatcherEvent(agentSessionId, msg);
+          enqueueEvent(msg);
         } catch {
           // Ignore trailing partial line
         }
         stdoutBuf = "";
       }
-      this.logger.log?.(
-        `[watcher] Process exited session=${agentSessionId} conv=${conversationId} code=${code} signal=${signal || "-"}`
-      );
-      this._cleanupEntry(agentSessionId);
+      entry.eventChain = entry.eventChain.finally(() => {
+        if (entry.stopped) {
+          return;
+        }
+        this.logger.log?.(
+          `[watcher] Process exited session=${agentSessionId} conv=${conversationId} code=${code} signal=${signal || "-"}`
+        );
+        this._cleanupEntry(agentSessionId, entry);
+        if (!entry.completing && entry.terminalReason !== "timeout") {
+          const reason = entry.terminalReason || `exit code=${code} signal=${signal || "-"}`;
+          this._maybeScheduleRetry(entry, reason);
+        }
+      });
     });
 
     this.logger.log?.(
-      `[watcher] Started session=${agentSessionId} issue=${issueIdentifier || "-"} conv=${conversationId}`
+      `[watcher] Started session=${agentSessionId} issue=${issueIdentifier || "-"} conv=${conversationId}${
+        _retryAttempt > 0 ? ` (retry ${_retryAttempt}/${settings.maxRetries})` : ""
+      }`
     );
+    return true;
+  }
+
+  _maybeScheduleRetry(entry, reason) {
+    const settings = this._watcherSettings();
+    const sid = entry.agentSessionId;
+    if (
+      !settings.enabled ||
+      settings.maxRetries <= 0 ||
+      entry.retryAttempt >= settings.maxRetries ||
+      !this._isSessionActive(sid) ||
+      this.active.has(sid)
+    ) {
+      return false;
+    }
+    const nextAttempt = entry.retryAttempt + 1;
+    const delays = settings.retryDelaysMs;
+    const delayMs = Number(
+      delays[Math.min(delays.length - 1, nextAttempt - 1)] ?? 15_000
+    );
+    this.logger.warn?.(
+      `[watcher] Scheduling reconnect ${nextAttempt}/${settings.maxRetries} for session=${sid} in ${delayMs}ms (${reason})`
+    );
+    this._clearRetryTimer(sid);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(sid);
+      if (!this._isSessionActive(sid) || this.active.has(sid)) {
+        return;
+      }
+      this.start({
+        agentSessionId: sid,
+        conversationId: entry.conversationId,
+        issueIdentifier: entry.issueIdentifier,
+        isResume: entry.isResume,
+        previousTextHash: entry.previousTextHash,
+        promptAnchor: entry.promptAnchor,
+        promptTail: entry.promptTail,
+        _retryAttempt: nextAttempt,
+        _preservedSeenActions: entry.seenActions,
+        _preservedLastStatusText: entry.lastStatusText,
+      });
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.retryTimers.set(sid, timer);
     return true;
   }
 
@@ -257,6 +378,8 @@ export class RemoteStreamWatcher {
     const event = msg.event;
 
     if (event === "attached") {
+      entry.attached = true;
+      entry.retryAttempt = 0;
       this.logger.log?.(
         `[watcher] Attached session=${agentSessionId} conv=${entry.conversationId} running=${Boolean(msg.running)}`
       );
@@ -265,7 +388,7 @@ export class RemoteStreamWatcher {
 
     if (event === "status") {
       const text = typeof msg.text === "string" ? redactSecrets(msg.text).trim() : "";
-      if (!text || !this._isSessionActive(agentSessionId)) {
+      if (!text || entry.completing || !this._isSessionActive(agentSessionId)) {
         return;
       }
       if (text === entry.lastStatusText) {
@@ -289,7 +412,7 @@ export class RemoteStreamWatcher {
     }
 
     if (event === "action") {
-      if (!this._isSessionActive(agentSessionId)) {
+      if (entry.completing || !this._isSessionActive(agentSessionId)) {
         return;
       }
       const action = typeof msg.action === "string" ? msg.action.trim() : "";
@@ -299,6 +422,9 @@ export class RemoteStreamWatcher {
         return;
       }
       await this._syncPrUrlsFromText(agentSessionId, parameter);
+      if (entry.stopped || entry.completing || !this._isSessionActive(agentSessionId)) {
+        return;
+      }
       const key = `${action}\0${parameter}`;
       if (entry.seenActions.has(key)) {
         return;
@@ -350,14 +476,31 @@ export class RemoteStreamWatcher {
         if (!this._isSessionActive(agentSessionId)) {
           return;
         }
-        const sent = await this._safeSendActivity({
-          agentSessionId,
-          content: {
-            type: "response",
-            body: finalText,
-          },
-          ephemeral: false,
-        });
+        const retryDelays = settings.idleResponseRetryDelaysMs;
+        let sent = false;
+        for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+          if (entry.stopped || !this._isSessionActive(agentSessionId)) {
+            break;
+          }
+          const result = await this._sendActivityDetailed({
+            agentSessionId,
+            content: {
+              type: "response",
+              body: finalText,
+            },
+            ephemeral: false,
+          });
+          if (result.ok) {
+            sent = true;
+            break;
+          }
+          if (result.stopped || result.terminal) {
+            break;
+          }
+          if (attempt < retryDelays.length) {
+            await sleepWatcher(Math.max(0, Number(retryDelays[attempt]) || 1_000));
+          }
+        }
         if (sent) {
           this.sessionStore?.upsert?.(agentSessionId, {
             status: "complete",
@@ -373,15 +516,34 @@ export class RemoteStreamWatcher {
     }
 
     if (event === "error") {
+      const errText = String(msg.error || "unknown");
       this.logger.warn?.(
-        `[watcher] Error event session=${agentSessionId}: ${msg.error || "unknown"}`
+        `[watcher] Error event session=${agentSessionId}: ${errText}`
       );
+      const isPermanentAuthOrMissing = /not signed in|conversation not found/i.test(errText);
+      entry.terminalReason = isPermanentAuthOrMissing ? "timeout" : `error: ${errText}`;
+      const snapshotEntry = entry;
       this.stop(agentSessionId);
+      if (!isPermanentAuthOrMissing) {
+        this._maybeScheduleRetry(snapshotEntry, errText);
+      }
+      return;
+    }
+
+    if (event === "eof") {
+      this.logger.warn?.(
+        `[watcher] Stream EOF session=${agentSessionId} exitCode=${msg.exitCode ?? "-"}`
+      );
+      entry.terminalReason = `eof (exit=${msg.exitCode ?? "-"})`;
+      const snapshotEntry = entry;
+      this.stop(agentSessionId);
+      this._maybeScheduleRetry(snapshotEntry, entry.terminalReason);
       return;
     }
 
     if (event === "timeout") {
       this.logger.warn?.(`[watcher] Max watch duration reached session=${agentSessionId}`);
+      entry.terminalReason = "timeout";
       this.stop(agentSessionId);
       return;
     }
@@ -397,11 +559,12 @@ export class RemoteStreamWatcher {
 
   async _flushPendingActions(agentSessionId) {
     const entry = this.active.get(agentSessionId);
-    if (!entry || entry.stopped || entry.pendingActions.length === 0) {
+    if (!entry || entry.stopped || entry.completing || entry.pendingActions.length === 0) {
       return;
     }
     if (!this._isSessionActive(agentSessionId)) {
       entry.pendingActions.length = 0;
+      this.stop(agentSessionId);
       return;
     }
     const items = entry.pendingActions.splice(0, entry.pendingActions.length);
@@ -461,6 +624,7 @@ export class RemoteStreamWatcher {
   }
 
   stop(agentSessionId) {
+    this._clearRetryTimer(agentSessionId);
     const entry = this.active.get(agentSessionId);
     if (!entry) {
       return;
@@ -472,6 +636,7 @@ export class RemoteStreamWatcher {
       try {
         child.kill("SIGTERM");
         entry.killTimer = setTimeout(() => {
+          entry.killTimer = null;
           try {
             if (child.exitCode === null && child.signalCode === null) {
               child.kill("SIGKILL");
@@ -479,7 +644,7 @@ export class RemoteStreamWatcher {
           } catch {
             // Ignore kill failure
           }
-        }, 3_000);
+        }, 6_000);
         entry.killTimer.unref?.();
       } catch {
         // Ignore kill error
@@ -496,10 +661,15 @@ export class RemoteStreamWatcher {
     if (entry.keepaliveTimer) clearInterval(entry.keepaliveTimer);
     entry.actionTimer = null;
     entry.keepaliveTimer = null;
-    this.active.delete(agentSessionId);
+    if (this.active.get(agentSessionId) === entry) {
+      this.active.delete(agentSessionId);
+    }
   }
 
   stopAll() {
+    for (const id of Array.from(this.retryTimers.keys())) {
+      this._clearRetryTimer(id);
+    }
     for (const id of Array.from(this.active.keys())) {
       this.stop(id);
     }
@@ -526,8 +696,14 @@ export class RemoteStreamWatcher {
           agentSessionId: session.linearSessionId,
           conversationId: session.agyConversationId,
           issueIdentifier: session.issueIdentifier || "",
-          isResume: Boolean(session.lastMirroredTextHash),
+          isResume: Boolean(
+            session.lastMirroredTextHash ||
+              session.lastPromptAnchor ||
+              Number(session.turnSeq || 0) > 1
+          ),
           previousTextHash: session.lastMirroredTextHash || "",
+          promptAnchor: session.lastPromptAnchor || "",
+          promptTail: session.lastPromptTail || "",
         })
       ) {
         started += 1;
@@ -584,18 +760,31 @@ export class RemoteStreamWatcher {
     return true;
   }
 
-  async _safeSendActivity(args) {
+  async _sendActivityDetailed(args) {
     try {
       const out = await this.linearClient.createAgentActivity(args);
-      if (out && (out.ok === false || out.success === false)) {
-        return false;
+      if (out && (out.stopped || out.terminal)) {
+        this.stop(args.agentSessionId);
+        return {
+          ok: false,
+          stopped: Boolean(out.stopped),
+          terminal: Boolean(out.terminal),
+        };
       }
-      return true;
+      if (out && (out.ok === false || out.success === false)) {
+        return { ok: false, stopped: false, terminal: false };
+      }
+      return { ok: true, stopped: false, terminal: false };
     } catch (err) {
       this.logger.warn?.(
         `[watcher] Failed to create agent activity for ${args.agentSessionId}: ${err.message}`
       );
-      return false;
+      return { ok: false, stopped: false, terminal: false };
     }
+  }
+
+  async _safeSendActivity(args) {
+    const res = await this._sendActivityDetailed(args);
+    return res.ok;
   }
 }

@@ -12,7 +12,13 @@ export function writeJsonAtomic(filePath, data, mode = 0o600) {
     .slice(2)}.tmp`;
   try {
     const serialized = `${JSON.stringify(data, null, 2)}\n`;
-    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode });
+    const fd = fs.openSync(tmpPath, "w", mode);
+    try {
+      fs.writeFileSync(fd, serialized, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.chmodSync(tmpPath, mode);
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
@@ -207,11 +213,16 @@ export class KeyedQueue {
       () => task(),
       () => task()
     );
-    const tail = run.finally(() => {
-      if (this.chains.get(key) === tail) {
-        this.chains.delete(key);
-      }
-    });
+    const tail = run
+      .then(
+        () => {},
+        () => {}
+      )
+      .finally(() => {
+        if (this.chains.get(key) === tail) {
+          this.chains.delete(key);
+        }
+      });
     this.chains.set(key, tail);
     return run;
   }

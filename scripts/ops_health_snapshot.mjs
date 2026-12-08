@@ -38,6 +38,7 @@ export const DEFAULT_KIT_REVISIONS_FILE = path.join(
 export const DEFAULT_PUSH_TOKEN_FILE = "/etc/viblab-ops/push.token";
 export const DEFAULT_DASH_PUSH_URL = "http://127.0.0.1:8099/api/ops-health";
 export const PARITY_TTL_MS = 6 * 60 * 60 * 1000;
+export const PARITY_DRIFT_TTL_MS = 15 * 60 * 1000;
 export const CRIT_COOLDOWN_MS = 15 * 60 * 1000;
 export const WARN_COOLDOWN_MS = 60 * 60 * 1000;
 
@@ -154,6 +155,7 @@ export async function probeWorker(worker, fetchImpl = fetch, timeoutMs = 8000) {
       pendingJobsCount: Number(data?.pendingJobsCount || 0),
       projectsCount: Number(data?.projectsCount || 0),
       activeWatchers: Number(data?.activeWatchers || 0),
+      apps: data?.apps && typeof data.apps === "object" ? data.apps : null,
       latencyMs: Date.now() - t0,
     };
   } catch (err) {
@@ -214,10 +216,21 @@ export async function probeHindsightUi({
   ]);
 
   const localOk = local.status === 200 || local.status === 307 || local.status === 302;
-  const isAccessRedirect =
-    external.status === 302 &&
-    /cloudflareaccess\.com|\/cdn-cgi\/access\/login/i.test(external.location);
-  const accessBypassed = external.status === 200;
+  let isAccessRedirect = false;
+  if (external.status === 302 && external.location) {
+    try {
+      const parsed = new URL(external.location, externalUrl);
+      const host = parsed.hostname.toLowerCase();
+      isAccessRedirect =
+        host === "cloudflareaccess.com" ||
+        host.endsWith(".cloudflareaccess.com") ||
+        parsed.pathname.toLowerCase().startsWith("/cdn-cgi/access/login");
+    } catch {
+      isAccessRedirect = false;
+    }
+  }
+  const isRedirectStatus = [301, 302, 303, 307, 308].includes(external.status);
+  const accessBypassed = external.status === 200 || (isRedirectStatus && !isAccessRedirect);
   const accessGateOk = isAccessRedirect;
 
   return {
@@ -467,6 +480,24 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
         `排查 Oracle Runner 是否阻塞或并发不足`
       );
     }
+    if (w.apps && typeof w.apps === "object") {
+      if (w.apps.mac?.configured && !w.apps.mac?.hasToken) {
+        pushAnomaly(
+          `worker-mac-token:${w.name}`,
+          "warn",
+          `Worker ${w.name} 的 Mac Linear App 缺少 OAuth Token`,
+          `访问 ${w.url.replace(/\/health$/, "/oauth/mac/start")} 重新授权`
+        );
+      }
+      if (w.apps.claude?.configured && (!w.apps.claude?.hasToken || !w.apps.claude?.routineConfigured)) {
+        pushAnomaly(
+          `worker-claude-app:${w.name}`,
+          "warn",
+          `Worker ${w.name} 的 Claude App 未就绪 (hasToken=${Boolean(w.apps.claude?.hasToken)}, routine=${Boolean(w.apps.claude?.routineConfigured)})`,
+          `检查 Claude OAuth Token 与 Routine 密钥配置`
+        );
+      }
+    }
   }
 
   for (const s of services) {
@@ -490,7 +521,7 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
       pushAnomaly(
         "hindsight-access-bypass",
         "crit",
-        "高危：hindsight.viblab.dev 返回 HTTP 200（Cloudflare Access 门禁失效！）",
+        `高危：hindsight.viblab.dev 返回 HTTP ${hindsightUi.externalHttpStatus}（Cloudflare Access 门禁失效！）`,
         "立即检查 Cloudflare Zero Trust Access 策略并恢复 Allow Owner 限制"
       );
     } else if (!hindsightUi.accessGateOk) {
@@ -537,7 +568,14 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
         "在 Oracle 重新执行 gh auth login 恢复 WorkflowLoader"
       );
     }
-    if (parity.gitSha?.ubuntu && parity.gitSha?.linear && parity.gitSha.ubuntu !== parity.gitSha.linear) {
+    if (!parity.gitSha?.ubuntu || !parity.gitSha?.linear) {
+      pushAnomaly(
+        "parity-probe-git-sha",
+        "warn",
+        `双账号 git HEAD 探测缺失 (ubuntu=${parity.gitSha?.ubuntu}, linear=${parity.gitSha?.linear})`,
+        "检查双账号仓库路径与 sudo 探测权限"
+      );
+    } else if (parity.gitSha.ubuntu !== parity.gitSha.linear) {
       pushAnomaly(
         "parity-git-sha",
         "warn",
@@ -545,7 +583,14 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
         "对齐两侧 agy-linear-bridge git HEAD"
       );
     }
-    if (parity.agyVersion?.ubuntu && parity.agyVersion?.linear && parity.agyVersion.ubuntu !== parity.agyVersion.linear) {
+    if (!parity.agyVersion?.ubuntu || !parity.agyVersion?.linear) {
+      pushAnomaly(
+        "parity-probe-agy-version",
+        "warn",
+        `双账号 agy 版本探测缺失 (ubuntu=${parity.agyVersion?.ubuntu}, linear=${parity.agyVersion?.linear})`,
+        "检查双账号 agy 安装路径与权限"
+      );
+    } else if (parity.agyVersion.ubuntu !== parity.agyVersion.linear) {
       pushAnomaly(
         "parity-agy-version",
         "warn",
@@ -553,12 +598,40 @@ export function evaluateHealth({ workers, services, hindsightUi, hindsightApi, p
         "检查并统一双账号 agy 二进制版本"
       );
     }
+    if (parity.hindsightMemVersion) {
+      if (!parity.hindsightMemVersion.ubuntu || !parity.hindsightMemVersion.linear) {
+        pushAnomaly(
+          "parity-probe-hindsight-mem",
+          "warn",
+          `双账号 hindsight-mem 版本探测缺失 (ubuntu=${parity.hindsightMemVersion.ubuntu}, linear=${parity.hindsightMemVersion.linear})`,
+          "检查双账号 hindsight-mem 安装状态"
+        );
+      } else if (parity.hindsightMemVersion.ubuntu !== parity.hindsightMemVersion.linear) {
+        pushAnomaly(
+          "parity-hindsight-mem-version",
+          "warn",
+          `双账号 hindsight-mem 版本不一致 (ubuntu=${parity.hindsightMemVersion.ubuntu}, linear=${parity.hindsightMemVersion.linear})`,
+          "统一双账号 hindsight-mem 版本"
+        );
+      }
+    }
     if (!parity.effortXHigh?.ubuntu || !parity.effortXHigh?.linear) {
       pushAnomaly(
         "parity-effort",
         "warn",
         `双账号默认推理档位偏离 XHigh (ubuntu=${parity.effortXHigh?.ubuntu}, linear=${parity.effortXHigh?.linear})`,
         "检查双账号 settings.json model 设置"
+      );
+    }
+    if (
+      parity.projectsCount &&
+      ((parity.projectsCount.ubuntu ?? 0) < 15 || (parity.projectsCount.linear ?? 0) < 14)
+    ) {
+      pushAnomaly(
+        "parity-projects-count",
+        "warn",
+        `双账号 projects.json 项目数偏低 (ubuntu=${parity.projectsCount.ubuntu}, linear=${parity.projectsCount.linear})`,
+        "核对双账号 config/projects.json 是否被截断或未同步"
       );
     }
   }
@@ -819,11 +892,13 @@ export async function runOpsHealthCollector({
   ]);
 
   const cachedParityAt = Date.parse(prevState?.parityCache?.checkedAt || "");
+  const effectiveParityTtlMs =
+    prevState?.parityCache?.inSync === false ? PARITY_DRIFT_TTL_MS : PARITY_TTL_MS;
   const needParity =
     forceParity ||
     !prevState?.parityCache ||
     !Number.isFinite(cachedParityAt) ||
-    nowMs - cachedParityAt >= PARITY_TTL_MS;
+    nowMs - cachedParityAt >= effectiveParityTtlMs;
 
   const parity = needParity
     ? await collectParitySnapshot(runCmd, collectedAt)
@@ -877,11 +952,17 @@ export async function runOpsHealthCollector({
     webhookResult = await wakeOpenBotCritWebhook({ newCrits, snapshot, fetchImpl });
   }
 
+  const shouldPersistAlerts =
+    !noNotify && (toNotify.length === 0 && resolved.length === 0 ? true : Boolean(notifyResult?.ok));
+  const persistedActiveAlerts = shouldPersistAlerts
+    ? nextActiveAlerts
+    : prevState?.activeAlerts || {};
+
   try {
     writeJsonAtomic(stateFile, {
       updatedAt: collectedAt,
       parityCache: parity,
-      activeAlerts: nextActiveAlerts,
+      activeAlerts: persistedActiveAlerts,
       lastPushOk: pushResult.ok,
     });
   } catch (err) {

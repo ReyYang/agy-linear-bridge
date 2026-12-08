@@ -4,17 +4,31 @@ import path from "node:path";
 import { parseDotEnv } from "./config.mjs";
 
 const HEX_SLUG_RE = /^[0-9a-f]{10,16}$/i;
+const MAX_DETAIL_MODELS = 10;
+const DETAIL_CONCURRENCY = 4;
 
 /**
  * Normalize an arbitrary repo or project identifier into a valid Hindsight bank slug.
  */
 export function sanitizeBankId(name) {
-  return String(name || "")
+  const clean = String(name || "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 120);
+  if (!clean || clean === "." || clean === "..") {
+    return "";
+  }
+  return clean;
+}
+
+function neutralizeMemoryTags(text) {
+  return String(text || "").replace(/<(\/?)memory_context\b/gi, "&lt;$1memory_context");
+}
+
+function sanitizeInlineHeader(text) {
+  return neutralizeMemoryTags(String(text || "").replace(/[\r\n]+/g, " ").trim());
 }
 
 /**
@@ -126,7 +140,8 @@ function formatModelsBlock(models, maxChars) {
   for (let i = 0; i < ordered.length && remaining > 80; i += 1) {
     const m = ordered[i];
     const staleTag = m.is_stale ? " [stale]" : "";
-    const header = `### ${m.name || m.id}${staleTag}\n`;
+    const title = sanitizeInlineHeader(m.name || m.id);
+    const header = `### ${title}${staleTag}\n`;
     const modelsLeft = ordered.length - i;
     const share = Math.max(
       240,
@@ -135,7 +150,7 @@ function formatModelsBlock(models, maxChars) {
         : Math.floor(remaining / modelsLeft)
     );
     const bodyBudget = Math.max(0, Math.min(remaining, share) - header.length - 2);
-    const body = truncateText(m.content, bodyBudget);
+    const body = truncateText(neutralizeMemoryTags(m.content), bodyBudget);
     if (!body) continue;
     const block = `${header}${body}`;
     sections.push(block);
@@ -155,13 +170,13 @@ function formatRecalledBlock(recalled, maxChars) {
   let used = 0;
   for (const item of recalled) {
     if (lines.length >= 12) break;
-    const text = String(item?.text || "").trim().replace(/\s+/g, " ");
+    const text = neutralizeMemoryTags(String(item?.text || "").trim().replace(/\s+/g, " "));
     if (!text) continue;
     const normKey = text.toLowerCase();
     if (seen.has(normKey)) continue;
     seen.add(normKey);
 
-    const ctx = String(item?.context || "").trim();
+    const ctx = sanitizeInlineHeader(item?.context || "");
     const prefix = ctx ? `- [${ctx}] ` : "- ";
     const remaining = maxChars - used - (lines.length > 0 ? 1 : 0);
     if (remaining <= prefix.length + 24) break;
@@ -264,15 +279,27 @@ export class HindsightMemoryClient {
       : Array.isArray(listRes.data)
         ? listRes.data
         : [];
+    const prioritized = sortModels(rawItems.filter((item) => item && typeof item === "object")).slice(
+      0,
+      MAX_DETAIL_MODELS
+    );
 
-    const detailed = await Promise.all(
-      rawItems.map(async (item) => {
-        if (!item || typeof item !== "object") return null;
+    const detailed = new Array(prioritized.length);
+    let nextIdx = 0;
+    const worker = async () => {
+      while (nextIdx < prioritized.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        const item = prioritized[idx];
         if (item.content != null && String(item.content).trim()) {
-          return item;
+          detailed[idx] = item;
+          continue;
         }
         const mid = String(item.id || "").trim();
-        if (!mid) return item;
+        if (!mid) {
+          detailed[idx] = item;
+          continue;
+        }
         try {
           const detailRes = await this._requestJson({
             apiUrl,
@@ -282,14 +309,19 @@ export class HindsightMemoryClient {
             signal,
           });
           if (detailRes.status !== 404 && detailRes.data && typeof detailRes.data === "object") {
-            return { ...item, ...detailRes.data };
+            detailed[idx] = { ...item, ...detailRes.data };
+            continue;
           }
-        } catch {
-          // Keep metadata-only item if individual detail GET fails
+        } catch (err) {
+          this.logger.warn?.(
+            `[memory] Detail fetch failed bank=${bankId} model=${mid}: ${err?.message || err}`
+          );
         }
-        return item;
-      })
-    );
+        detailed[idx] = item;
+      }
+    };
+    const concurrency = Math.min(DETAIL_CONCURRENCY, Math.max(1, prioritized.length));
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
     return {
       initialized: true,
@@ -341,7 +373,8 @@ export class HindsightMemoryClient {
         ? Number(maxChars)
         : settings.maxChars;
 
-    const cleanBank = bank && bank !== "global" ? sanitizeBankId(bank) : "";
+    const normalizedBank = sanitizeBankId(bank);
+    const cleanBank = normalizedBank && normalizedBank !== "global" ? normalizedBank : "";
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort(new Error(`Hindsight prefetch timed out after ${effectiveTimeoutMs}ms`));
@@ -405,8 +438,13 @@ export class HindsightMemoryClient {
         );
       }
 
+      const projectModelsFailed = Boolean(cleanBank && projModelsSettled.status === "rejected");
+      const projectRecallFailed = Boolean(cleanBank && projRecallSettled.status === "rejected");
       const projectInitialized = Boolean(
         cleanBank && (projModelsRes.initialized || projRecallRes.initialized)
+      );
+      const projectPrefetchFailed = Boolean(
+        cleanBank && (projectModelsFailed || (projectRecallFailed && !projectInitialized))
       );
 
       // Default 6,000-char split: global <= 1,500, project models <= 3,000, recalled <= 1,500.
@@ -429,7 +467,7 @@ export class HindsightMemoryClient {
       if (cleanBank) {
         if (projModelsMd) {
           parts.push(`## Project Mental Models (${cleanBank})\n${projModelsMd}`);
-        } else if (!projectInitialized) {
+        } else if (!projectInitialized && !projectPrefetchFailed) {
           parts.push(
             `## Project Memory (${cleanBank})\nBank \`${cleanBank}\` is not initialized yet (no prior project memories).`
           );
@@ -452,6 +490,7 @@ export class HindsightMemoryClient {
       return {
         bank: cleanBank || "global",
         projectInitialized,
+        projectPrefetchFailed,
         markdown,
         stats: {
           globalModelsCount: globalModels.length,

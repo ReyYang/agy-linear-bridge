@@ -15,11 +15,17 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from provision_remote_projects import PtySession
+from launch_remote_agent import is_screen_loading_conversation
+from provision_remote_projects import (
+    PtySession,
+    TerminationRequested,
+    install_termination_handlers,
+)
 from watch_remote_agent import extract_snapshot
 
 
 def main() -> int:
+    install_termination_handlers()
     parser = argparse.ArgumentParser(
         description="Send Esc to cancel an active `agy --remote-agent` conversation"
     )
@@ -27,11 +33,11 @@ def main() -> int:
     parser.add_argument("--conversation", required=True)
     parser.add_argument("--project", default="")
     parser.add_argument("--cwd", default=os.getcwd())
-    parser.add_argument("--ready-timeout", type=float, default=25.0)
+    parser.add_argument("--ready-timeout", type=float, default=45.0)
     parser.add_argument("--cancel-timeout", type=float, default=10.0)
     args = parser.parse_args()
 
-    extra_args = ["--conversation", args.conversation]
+    extra_args = ["--conversation", args.conversation, "--settings", '{"statusLine":null}']
     if args.project:
         extra_args.extend(["--project", args.project])
 
@@ -48,8 +54,17 @@ def main() -> int:
                 timeout=args.ready_timeout,
             )
             sess.pump(2.0)
+            loading_deadline = time.monotonic() + 15.0
+            while (
+                time.monotonic() < loading_deadline
+                and is_screen_loading_conversation(sess.term.lines())
+            ):
+                sess.pump(0.25)
 
-            snap = extract_snapshot(sess.term.lines())
+            snap = extract_snapshot(
+                sess.term.raw_lines(),
+                viewport_lines=sess.term.viewport_lines(),
+            )
             was_running = bool(snap["isRunning"])
             still_running = was_running
             cancelled = False
@@ -62,7 +77,10 @@ def main() -> int:
 
                 while time.monotonic() < deadline:
                     sess.pump(0.5)
-                    snap = extract_snapshot(sess.term.lines())
+                    snap = extract_snapshot(
+                        sess.term.raw_lines(),
+                        viewport_lines=sess.term.viewport_lines(),
+                    )
                     if not snap["isRunning"]:
                         still_running = False
                         cancelled = True
@@ -84,6 +102,8 @@ def main() -> int:
                 )
             )
             return 0
+    except TerminationRequested:
+        return 1
     except Exception as exc:
         print(
             json.dumps(

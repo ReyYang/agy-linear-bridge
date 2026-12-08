@@ -2,16 +2,23 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { getProjectsConfig, loadProjectsConfig } from "./config.mjs";
+import {
+  assertAllowedRemoteProject,
+  getProjectsConfig,
+  loadProjectsConfig,
+} from "./config.mjs";
 import { matchProjectDeterministically } from "./router.mjs";
+import { writeJsonAtomic } from "./store.mjs";
 
 const execFileAsync = promisify(execFile);
 
-const SAFE_PROJECT_NAME_RE = /^[A-Za-z0-9._-]+$/;
-const GITHUB_REPO_OWNER_RE = /^([A-Za-z0-9_.-]+)\/[A-Za-z0-9_.-]+$/;
+const SAFE_PROJECT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const SAFE_GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const GITHUB_REPO_OWNER_RE = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/;
 const REPO_MISSING_IN_PICKER_RE =
   /Could not select GitHub repo|checkbox .* is not checked|not found in Connections picker/i;
 
+const GLOBAL_PROVISION_LOCK_KEY = "__global_provision_tui__";
 const provisionLocks = new Map();
 
 /**
@@ -20,7 +27,7 @@ const provisionLocks = new Map();
 export function inferGitHubOwner(projectsConfig, env = process.env) {
   const explicit = String(env?.GITHUB_AUTO_PROVISION_OWNER || "").trim();
   if (explicit) {
-    return explicit;
+    return SAFE_GITHUB_OWNER_RE.test(explicit) ? explicit : "";
   }
   const projects = projectsConfig?.projects || [];
   for (const proj of projects) {
@@ -35,13 +42,18 @@ export function inferGitHubOwner(projectsConfig, env = process.env) {
 }
 
 function readRawProjectsJson(projectsFile) {
-  if (!projectsFile || !fs.existsSync(projectsFile)) {
+  if (!projectsFile) {
     return null;
   }
   try {
     return JSON.parse(fs.readFileSync(projectsFile, "utf8"));
-  } catch {
-    return null;
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return null;
+    }
+    // Never silently return null on SyntaxError / permission errors: overwriting a corrupt
+    // projects.json with a blank skeleton would destroy allowedLocalRoots & deniedPathPatterns.
+    throw new Error(`Refusing to overwrite unreadable/corrupt ${projectsFile}: ${err.message}`);
   }
 }
 
@@ -56,7 +68,7 @@ function defaultSaveProjects({ projectsFile, existingKey, newEntry, remoteProjec
   if (existingKey) {
     let found = false;
     const nextList = list.map((entry) => {
-      if (entry?.key === existingKey || entry?.name === existingKey) {
+      if (entry?.key === existingKey) {
         found = true;
         return { ...entry, remoteProject: remoteProjectId };
       }
@@ -67,24 +79,23 @@ function defaultSaveProjects({ projectsFile, existingKey, newEntry, remoteProjec
     }
     raw.projects = nextList;
   } else if (newEntry) {
-    const exists = list.some(
+    const existingIdx = list.findIndex(
       (entry) =>
         entry?.key === newEntry.key ||
         String(entry?.githubRepo || "").toLowerCase() === newEntry.githubRepo.toLowerCase()
     );
-    if (!exists) {
+    if (existingIdx >= 0) {
+      list[existingIdx] = {
+        ...list[existingIdx],
+        remoteProject: remoteProjectId,
+      };
+    } else {
       list.push(newEntry);
     }
     raw.projects = list;
   }
 
-  fs.mkdirSync(path.dirname(projectsFile), { recursive: true });
-  const tmpFile = path.join(
-    path.dirname(projectsFile),
-    `.projects.json.tmp-${process.pid}-${Date.now()}`
-  );
-  fs.writeFileSync(tmpFile, JSON.stringify(raw, null, 2) + "\n", "utf8");
-  fs.renameSync(tmpFile, projectsFile);
+  writeJsonAtomic(projectsFile, raw, 0o600);
   return raw;
 }
 
@@ -103,16 +114,26 @@ function parseProvisionStdout(stdoutText) {
   if (!trimmed) {
     throw new Error("provision_remote_projects.py produced empty stdout");
   }
-  let parsed;
+  let parsed = null;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    const start = trimmed.indexOf("[");
-    const end = trimmed.lastIndexOf("]");
-    if (start === -1 || end <= start) {
+    // Scan from the last JSON array/object start backward so log noise earlier on stdout
+    // containing `[...]` cannot break JSON extraction.
+    const endArr = trimmed.lastIndexOf("]");
+    if (endArr > 0) {
+      for (let pos = trimmed.lastIndexOf("[", endArr); pos >= 0; pos = trimmed.lastIndexOf("[", pos - 1)) {
+        try {
+          parsed = JSON.parse(trimmed.slice(pos, endArr + 1));
+          break;
+        } catch {
+          if (pos === 0) break;
+        }
+      }
+    }
+    if (!parsed) {
       throw new Error(`Unexpected provision output: ${trimmed.slice(0, 300)}`);
     }
-    parsed = JSON.parse(trimmed.slice(start, end + 1));
   }
   const first = Array.isArray(parsed) ? parsed[0] : parsed;
   const id = String(first?.id || "").trim();
@@ -127,28 +148,31 @@ function parseProvisionStdout(stdoutText) {
   };
 }
 
-async function runWithRepoLock(repoKey, fn) {
-  const prev = provisionLocks.get(repoKey) || Promise.resolve();
+async function runWithProvisionLock(lockKey, fn) {
+  const prev = provisionLocks.get(lockKey) || Promise.resolve();
   let release;
   const current = new Promise((resolve) => {
     release = resolve;
   });
   const chained = prev.then(() => current);
-  provisionLocks.set(repoKey, chained);
+  provisionLocks.set(lockKey, chained);
   await prev;
   try {
     return await fn();
   } finally {
     release();
-    if (provisionLocks.get(repoKey) === chained) {
-      provisionLocks.delete(repoKey);
+    if (provisionLocks.get(lockKey) === chained) {
+      provisionLocks.delete(lockKey);
     }
   }
 }
 
 function inspectAutoProvisionTarget(issueContext, projectsConfig, rawCfg) {
   const matched = matchProjectDeterministically(issueContext, projectsConfig);
-  if (matched) {
+  if (matched?.ambiguousLabels) {
+    return { action: "skip" };
+  }
+  if (matched?.project) {
     const rawEntry = Array.isArray(rawCfg?.projects)
       ? rawCfg.projects.find((p) => p?.key === matched.project.key)
       : null;
@@ -158,19 +182,32 @@ function inspectAutoProvisionTarget(issueContext, projectsConfig, rawCfg) {
     if (rawRemote) {
       return { action: "ready" };
     }
-    if (matched.project.githubRepo) {
+    const repo = String(matched.project.githubRepo || "").trim();
+    const projectName = String(matched.project.name || matched.project.key || "").trim();
+    if (
+      repo &&
+      GITHUB_REPO_OWNER_RE.test(repo) &&
+      SAFE_PROJECT_NAME_RE.test(projectName) &&
+      projectName !== "." &&
+      projectName !== ".."
+    ) {
       return {
         action: "provision",
         existingKey: matched.project.key,
-        projectName: matched.project.name || matched.project.key,
-        githubRepo: matched.project.githubRepo,
+        projectName,
+        githubRepo: repo,
       };
     }
     return { action: "skip" };
   }
 
   const rawProjectName = String(issueContext?.project?.name || "").trim();
-  if (!rawProjectName || !SAFE_PROJECT_NAME_RE.test(rawProjectName)) {
+  if (
+    !rawProjectName ||
+    rawProjectName === "." ||
+    rawProjectName === ".." ||
+    !SAFE_PROJECT_NAME_RE.test(rawProjectName)
+  ) {
     return { action: "skip" };
   }
   const owner = inferGitHubOwner(projectsConfig);
@@ -208,6 +245,15 @@ export async function ensureProjectProvisioned({
     return { status: "skip", projectsConfig };
   }
 
+  assertAllowedRemoteProject(
+    {
+      key: initialTarget.existingKey || initialTarget.projectName,
+      name: initialTarget.projectName,
+      githubRepo: initialTarget.githubRepo,
+    },
+    projectsConfig
+  );
+
   if (!provisionFn) {
     const scriptPath = resolveProvisionScriptPath(config);
     if (!projectsFile || !fs.existsSync(scriptPath)) {
@@ -215,8 +261,9 @@ export async function ensureProjectProvisioned({
     }
   }
 
-  const lockKey = initialTarget.githubRepo.toLowerCase();
-  return runWithRepoLock(lockKey, async () => {
+  // Serialize provisioning globally because the TUI script shares cloud project list state
+  // and mutates projects.json on disk.
+  return runWithProvisionLock(GLOBAL_PROVISION_LOCK_KEY, async () => {
     const freshConfig = projectsFile && fs.existsSync(projectsFile)
       ? getProjectsConfig(config)
       : projectsConfig;
@@ -229,6 +276,15 @@ export async function ensureProjectProvisioned({
     if (target.action === "skip") {
       return { status: "skip", projectsConfig: freshConfig };
     }
+
+    assertAllowedRemoteProject(
+      {
+        key: target.existingKey || target.projectName,
+        name: target.projectName,
+        githubRepo: target.githubRepo,
+      },
+      freshConfig
+    );
 
     await sendThought?.(
       `🔧 First-time project setup: linking Antigravity cloud sandbox for \`${target.githubRepo}\`...`
@@ -254,7 +310,7 @@ export async function ensureProjectProvisioned({
               "--spec",
               JSON.stringify([{ name: projectName, repo: githubRepo }]),
             ],
-            { timeout: 120_000, maxBuffer: 2 * 1024 * 1024, env }
+            { timeout: 240_000, maxBuffer: 2 * 1024 * 1024, env }
           );
           return parseProvisionStdout(stdout);
         } catch (err) {

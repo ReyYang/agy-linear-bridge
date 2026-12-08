@@ -5,8 +5,9 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { ensureProjectProvisioned } from "./auto-provision.mjs";
-import { getProjectsConfig } from "./config.mjs";
+import { getProjectsConfig, parseDotEnv } from "./config.mjs";
 import {
   buildDispatchPrompt,
   buildFollowUpPrompt,
@@ -36,7 +37,22 @@ function tryRealPath(targetPath) {
   try {
     return fs.realpathSync(abs);
   } catch {
-    return abs;
+    const trailing = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return abs;
+      }
+      trailing.unshift(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = fs.realpathSync(cur);
+        return path.join(realAncestor, ...trailing);
+      } catch {
+        // continue walking up
+      }
+    }
   }
 }
 
@@ -132,26 +148,58 @@ export function assertAllowedRemoteProject(project, projectsConfig = null) {
   }
 }
 
+function isPlainJsonObject(val) {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
 function parseAgyJsonOutput(stdoutText) {
   const text = String(stdoutText || "").trim();
   if (!text) {
     return null;
   }
   try {
-    return JSON.parse(text);
+    const parsed = JSON.parse(text);
+    return isPlainJsonObject(parsed) ? parsed : null;
   } catch {
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lines = text.split(/\r?\n/);
     for (let i = lines.length - 1; i >= 0; i -= 1) {
-      if (lines[i].startsWith("{")) {
+      const trimmed = lines[i].trim();
+      if (trimmed.startsWith("{")) {
         try {
-          return JSON.parse(lines[i]);
+          const parsed = JSON.parse(trimmed);
+          if (isPlainJsonObject(parsed)) return parsed;
         } catch {
-          // continue scanning backwards
+          try {
+            const multi = JSON.parse(lines.slice(i).join("\n").trim());
+            if (isPlainJsonObject(multi)) return multi;
+          } catch {
+            // continue scanning backwards
+          }
         }
       }
     }
   }
   return null;
+}
+
+const MAX_LOCAL_CLI_STDOUT_CHARS = 4 * 1024 * 1024;
+const MAX_LOCAL_CLI_STDERR_CHARS = 64 * 1024;
+
+function appendCapped(existing, chunk, maxChars) {
+  if (!chunk) return existing;
+  const combined = existing + chunk;
+  if (combined.length <= maxChars) return combined;
+  return combined.slice(combined.length - maxChars);
+}
+
+function makeTimeoutSignal(ms) {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
+function sleepRunner(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const ANTIGRAVITY_EXTERNAL_URL = {
@@ -247,6 +295,7 @@ export class EdgeLinearProxy {
   }
 
   async _postSessionUpdate(agentSessionId, payload) {
+    const signal = makeTimeoutSignal(25_000);
     const res = await this.fetchImpl(
       `${this.edgeBaseUrl}/api/runner/sessions/${encodeURIComponent(agentSessionId)}/activity`,
       {
@@ -256,6 +305,7 @@ export class EdgeLinearProxy {
           Authorization: `Bearer ${this.runnerSecret}`,
         },
         body: JSON.stringify(payload),
+        ...(signal ? { signal } : {}),
       }
     );
     if (res.status === 409) {
@@ -265,12 +315,15 @@ export class EdgeLinearProxy {
       } catch {
         errData = null;
       }
-      const nextStatus = errData?.terminal ? errData.status || "complete" : "stopped";
+      if (!errData || typeof errData !== "object") {
+        return { ok: false };
+      }
+      const nextStatus = errData.terminal ? errData.status || "complete" : "stopped";
       this.sessionMirror?.upsert(agentSessionId, { status: nextStatus });
       return {
         ok: false,
-        stopped: Boolean(errData?.stopped || !errData?.terminal),
-        terminal: Boolean(errData?.terminal),
+        stopped: Boolean(errData.stopped || !errData.terminal),
+        terminal: Boolean(errData.terminal),
       };
     }
     if (!res.ok) {
@@ -403,6 +456,7 @@ export class EdgeRunner {
         logger,
       });
     this.running = false;
+    this._stopped = false;
     this._timer = null;
     this.activeJobs = new Map();
     this.activeLocalJobs = new Map();
@@ -434,13 +488,20 @@ export class EdgeRunner {
   }
 
   _getActiveWatchedSessionIds() {
+    const ids = new Set();
     if (this.watcher?.active instanceof Map) {
-      return Array.from(this.watcher.active.keys());
+      for (const sid of this.watcher.active.keys()) {
+        ids.add(sid);
+      }
+    } else {
+      for (const s of this.sessionMirror.list()) {
+        if (s.status === "active") ids.add(s.linearSessionId);
+      }
     }
-    return this.sessionMirror
-      .list()
-      .filter((s) => s.status === "active")
-      .map((s) => s.linearSessionId);
+    for (const sid of this.activeLocalJobs.keys()) {
+      ids.add(sid);
+    }
+    return Array.from(ids);
   }
 
   _hydrateActiveSessions(activeSessions) {
@@ -458,17 +519,26 @@ export class EdgeRunner {
         continue;
       }
       const existing = this.sessionMirror.get(sid);
-      if (existing && existing.status !== "active") {
-        continue;
+      if (existing && existing.status === "stopped") {
+        const localMs = Date.parse(existing.updatedAt || "");
+        const remoteMs = Date.parse(sess.updatedAt || "");
+        if (!Number.isFinite(remoteMs) || (Number.isFinite(localMs) && localMs >= remoteMs)) {
+          continue;
+        }
       }
       const hadExisting = Boolean(existing);
       this.sessionMirror.upsert(sid, { ...sess, status: "active" });
+      const isResumeTurn = Boolean(
+        sess.lastMirroredTextHash || sess.lastPromptAnchor || Number(sess.turnSeq || 0) > 1
+      );
       const started = this.watcher.start({
         agentSessionId: sid,
         conversationId: convId,
         issueIdentifier: sess.issueIdentifier || "",
-        isResume: true,
+        isResume: isResumeTurn,
         previousTextHash: sess.lastMirroredTextHash || "",
+        promptAnchor: sess.lastPromptAnchor || "",
+        promptTail: sess.lastPromptTail || "",
       });
       if (started === false) {
         if (!hadExisting) {
@@ -525,6 +595,7 @@ export class EdgeRunner {
       this._needsHydration && this.config.watcher?.enabled !== false
     );
 
+    const pollSignal = makeTimeoutSignal(20_000);
     const res = await this.fetchImpl(`${this.edgeBaseUrl}/api/runner/poll`, {
       method: "POST",
       headers: this._headers(),
@@ -544,6 +615,7 @@ export class EdgeRunner {
             }
           : {}),
       }),
+      ...(pollSignal ? { signal: pollSignal } : {}),
     });
 
     if (!res.ok) {
@@ -552,6 +624,9 @@ export class EdgeRunner {
     }
 
     const data = await res.json();
+    if (this._stopped) {
+      return 0;
+    }
     if (requestHydration) {
       this._needsHydration = false;
       if (Array.isArray(data.activeSessions) && data.activeSessions.length > 0) {
@@ -567,6 +642,10 @@ export class EdgeRunner {
       : []) {
       this.sessionMirror.upsert(stopId, { status: "complete" });
       this.watcher.stop(stopId);
+      const activeLocal = this.activeLocalJobs.get(stopId);
+      if (activeLocal) {
+        activeLocal.cancel("Session no longer active on Edge");
+      }
     }
 
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
@@ -636,6 +715,12 @@ export class EdgeRunner {
         return;
       }
 
+      if (agentSessionId && session && session.status !== "stopped") {
+        this.sessionMirror.upsert(agentSessionId, session);
+      } else if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+        this.sessionMirror.upsert(agentSessionId, { status: "queued" });
+      }
+
       if (kind === "dispatch_linear") {
         await this._handleLinearDispatchJob(jobId, agentSessionId, payload, session);
         return;
@@ -652,6 +737,18 @@ export class EdgeRunner {
         lastError: `Unsupported job kind: ${kind}`,
       });
     } catch (err) {
+      if (err?.code === "RUNNER_SHUTTING_DOWN") {
+        this.logger.info?.(
+          `[runner] Job ${jobId} (${kind}) interrupted by shutdown for session=${agentSessionId}; leaving lease to expire for retry`
+        );
+        return;
+      }
+      if (err?.code === "REPORT_COMPLETE_FAILED") {
+        this.logger.error?.(
+          `[runner] Job ${jobId} (${kind}) succeeded locally/remotely but final Edge report failed for session=${agentSessionId}: ${err.message}`
+        );
+        return;
+      }
       if (
         err?.code === "LOCAL_STOPPED" ||
         this.sessionMirror.get(agentSessionId)?.status === "stopped"
@@ -700,12 +797,17 @@ export class EdgeRunner {
             status: "active",
             lastError: err.message,
           });
+          const isResumeTurn = Boolean(
+            session.lastMirroredTextHash || session.lastPromptAnchor || Number(session.turnSeq || 0) > 1
+          );
           this.watcher.start({
             agentSessionId,
             conversationId: session.agyConversationId,
             issueIdentifier: session.issueIdentifier || payload?.issueContext?.identifier || "",
-            isResume: true,
+            isResume: isResumeTurn,
             previousTextHash: session.lastMirroredTextHash || "",
+            ...(session.lastPromptAnchor ? { promptAnchor: session.lastPromptAnchor } : {}),
+            ...(session.lastPromptTail ? { promptTail: session.lastPromptTail } : {}),
           });
         }
         return;
@@ -772,15 +874,20 @@ export class EdgeRunner {
         sessionCallback: null,
       });
 
+      const matchedProject =
+        projectsConfig.projects.find((p) => p.key === existing.projectKey) || null;
       const localResult = await this._executeLocalBridge({
         project: {
-          localBridgeUrl: existing.localBridgeUrl,
-          localCwd: existing.localCwd,
-          localSession: existing.localSession,
+          ...(matchedProject || {}),
+          localBridgeUrl: existing.localBridgeUrl || matchedProject?.localBridgeUrl,
+          localCwd: existing.localCwd || matchedProject?.localCwd,
+          localSession: existing.localSession || matchedProject?.localSession,
         },
+        projectsConfig,
         prompt,
         conversationId: existing.agyConversationId,
         mode: existing.localMode || "auto",
+        agentSessionId,
       });
 
       const convId = localResult.conversationId || existing.agyConversationId;
@@ -822,8 +929,8 @@ export class EdgeRunner {
       });
 
       const modelChoice = resolveModelSelection({
-        commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
-        issueLabels: issueContext?.labels || [],
+        commentText: comment?.body || "",
+        issueLabels: issueContext?.labels ? issueContext.labels : undefined,
         project: matchedProject,
         projectsConfig,
         launcherConfig: this.config.launcher,
@@ -888,19 +995,22 @@ export class EdgeRunner {
         sessionCallback,
         watcherMirrorsCompletion: false,
       });
-      const { promptAnchor, promptTail } = extractPromptAnchors(
-        comment?.body || event.promptContext || ""
-      );
+      const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
 
       const modelChoice = resolveModelSelection({
-        commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
-        issueLabels: issueContext?.labels || [],
+        commentText: comment?.body || "",
+        issueLabels: issueContext?.labels ? issueContext.labels : undefined,
         project: matchedProject,
         projectsConfig,
         launcherConfig: this.config.launcher,
         existingSession: existing,
         isResume: true,
       });
+
+      if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+        await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
+        return;
+      }
 
       this.watcher.stop(agentSessionId);
       const launchResult = await this.launcher.resume({
@@ -922,6 +1032,8 @@ export class EdgeRunner {
         resolvedLabelModel: labelSnapshot.model || "",
         resolvedLabelEffort: labelSnapshot.effort || "",
         ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
+        lastPromptAnchor: promptAnchor,
+        lastPromptTail: promptTail,
         status: sessionCallback ? "active" : "resumed",
         lastError: null,
       };
@@ -945,8 +1057,16 @@ export class EdgeRunner {
             }),
       });
 
+      if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+        if (convId && typeof this.launcher.cancel === "function") {
+          await this.launcher
+            .cancel({ conversationId: convId, issueIdentifier: issueIdentifier || agentSessionId })
+            .catch(() => {});
+        }
+        return;
+      }
+
       if (
-        !completeResp?.sessionStopped &&
         !completeResp?.sessionAlreadyTerminal &&
         sessionCallback &&
         convId
@@ -968,10 +1088,9 @@ export class EdgeRunner {
     const matched = matchProjectDeterministically(issueContext, projectsConfig);
     const matchedEntry = matched?.project || null;
     const preloadedWorkflow = matchedEntry ? await this._loadWorkflowSafe(matchedEntry) : null;
+    const currentCommentText = [event.promptBody, event.comment?.body].filter(Boolean).join("\n\n");
     const execChoice = resolveExecutionSelection({
-      commentText: [event.promptBody, event.comment?.body, event.promptContext]
-        .filter(Boolean)
-        .join("\n\n"),
+      commentText: currentCommentText,
       issueTitle: issueContext?.title || "",
       issueDescription: issueContext?.description || "",
       issueLabels: issueContext?.labels || [],
@@ -1022,9 +1141,7 @@ export class EdgeRunner {
         "accept-edits";
 
       const modelChoice = resolveModelSelection({
-        commentText: [event.promptBody, event.comment?.body, event.promptContext]
-          .filter(Boolean)
-          .join("\n\n"),
+        commentText: currentCommentText,
         issueTitle: issueContext?.title || "",
         issueDescription: issueContext?.description || "",
         issueLabels: issueContext?.labels || [],
@@ -1105,9 +1222,8 @@ export class EdgeRunner {
       return;
     }
 
-    // Dedicated local-agent mode: bypass cloud routing and execute every Linear session on local Mac agy bridge.
-    if (projectsConfig.defaultExecution === "local" && execChoice.execution === "local") {
-      const matchedEntry = matchProjectDeterministically(issueContext, projectsConfig)?.project || null;
+    // Dedicated local-agent mode or project-level execution=local: bypass cloud routing.
+    if (execChoice.execution === "local") {
       const localProject = {
         key: matchedEntry?.key || "local-mac",
         name: matchedEntry?.name || issueContext?.project?.name || "Local Mac",
@@ -1123,11 +1239,12 @@ export class EdgeRunner {
           "http://127.0.0.1:18765",
         localCwd: matchedEntry?.localCwd || projectsConfig.defaultLocalCwd || "",
         localSession: matchedEntry?.localSession || projectsConfig.defaultLocalSession || "",
+        localTimeoutSec: matchedEntry?.localTimeoutSec,
         mode: matchedEntry?.mode || projectsConfig.defaultMode || "auto",
       };
       const memoryBank = matchedEntry ? resolveMemoryBank(matchedEntry) : "";
       const [workflow, memoryContext] = await Promise.all([
-        this._loadWorkflowSafe(localProject),
+        matchedEntry ? Promise.resolve(preloadedWorkflow) : this._loadWorkflowSafe(localProject),
         this._prefetchMemorySafe({ bank: memoryBank, issueContext }),
       ]);
       const localFm = workflow?.frontmatter || {};
@@ -1162,8 +1279,10 @@ export class EdgeRunner {
 
       const localResult = await this._executeLocalBridge({
         project: localProject,
+        projectsConfig,
         prompt,
         mode: resolvedLocalMode,
+        agentSessionId,
       });
 
       await this._reportJobComplete(jobId, {
@@ -1337,7 +1456,7 @@ export class EdgeRunner {
       return;
     }
 
-    if (decision.project?.execution === "local") {
+    if (decision.project?.execution === "local" && execChoice.execution !== "remote") {
       const memoryBank = resolveMemoryBank(decision.project);
       const [workflow, memoryContext] = await Promise.all([
         this._loadWorkflowSafe(decision.project),
@@ -1376,8 +1495,10 @@ export class EdgeRunner {
 
       const localResult = await this._executeLocalBridge({
         project: decision.project,
+        projectsConfig: effectiveProjectsConfig,
         prompt,
         mode: resolvedMode,
+        agentSessionId,
       });
 
       await this._reportJobComplete(jobId, {
@@ -1440,11 +1561,11 @@ export class EdgeRunner {
     if (typeof fm.reviewAutoResume === "boolean") {
       workflowPolicy.reviewAutoResume = fm.reviewAutoResume;
     }
-    if (Number.isFinite(Number(fm.maxCiFixRounds))) {
-      workflowPolicy.maxCiFixRounds = Math.max(0, Number(fm.maxCiFixRounds));
+    if (typeof fm.maxCiFixRounds === "number" && Number.isFinite(fm.maxCiFixRounds)) {
+      workflowPolicy.maxCiFixRounds = Math.max(0, fm.maxCiFixRounds);
     }
-    if (Number.isFinite(Number(fm.maxReviewRounds))) {
-      workflowPolicy.maxReviewRounds = Math.max(0, Number(fm.maxReviewRounds));
+    if (typeof fm.maxReviewRounds === "number" && Number.isFinite(fm.maxReviewRounds)) {
+      workflowPolicy.maxReviewRounds = Math.max(0, fm.maxReviewRounds);
     }
 
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
@@ -1470,9 +1591,7 @@ export class EdgeRunner {
       this.config.launcher.remoteMode;
 
     const modelChoice = resolveModelSelection({
-      commentText: [event.promptBody, event.comment?.body, event.promptContext]
-        .filter(Boolean)
-        .join("\n\n"),
+      commentText: currentCommentText,
       issueTitle: issueContext?.title || "",
       issueDescription: issueContext?.description || "",
       issueLabels: issueContext?.labels || [],
@@ -1482,6 +1601,11 @@ export class EdgeRunner {
       launcherConfig: this.config.launcher,
       isResume: false,
     });
+
+    if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
+      return;
+    }
 
     const launchResult = await this.launcher.launchNew({
       remoteProject,
@@ -1494,6 +1618,7 @@ export class EdgeRunner {
 
     const convId = launchResult.conversationId || null;
     const initialExternalUrls = [ANTIGRAVITY_EXTERNAL_URL];
+    const { promptTail: turn1PromptTail } = extractPromptAnchors(prompt);
     const sessionPatch = {
       issueId: issueContext?.id || event.issue?.id || null,
       issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
@@ -1516,6 +1641,8 @@ export class EdgeRunner {
       aceUvmId: launchResult.aceUvmId || null,
       externalUrls: initialExternalUrls,
       matchedBy: decision.matchedBy,
+      lastPromptAnchor: "",
+      lastPromptTail: turn1PromptTail,
       status: sessionCallback ? "active" : "dispatched",
       lastError: null,
     };
@@ -1546,8 +1673,19 @@ export class EdgeRunner {
           }),
     });
 
+    if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      if (convId && typeof this.launcher.cancel === "function") {
+        await this.launcher
+          .cancel({
+            conversationId: convId,
+            issueIdentifier: sessionPatch.issueIdentifier || agentSessionId,
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
     if (
-      !completeResp?.sessionStopped &&
       !completeResp?.sessionAlreadyTerminal &&
       sessionCallback &&
       convId
@@ -1557,6 +1695,7 @@ export class EdgeRunner {
         agentSessionId,
         conversationId: convId,
         issueIdentifier: sessionPatch.issueIdentifier || "",
+        promptTail: turn1PromptTail,
       });
     }
   }
@@ -1565,18 +1704,17 @@ export class EdgeRunner {
     let url =
       project.localBridgeUrl ||
       process.env.LOCAL_AGY_BRIDGE_URL ||
-      "http://127.0.0.1:18765";
+      "";
     let token = process.env.LOCAL_AGY_BRIDGE_TOKEN || "";
     const envCandidates = resolveDefaultLocalBridgeEnvPaths();
     const envPath = envCandidates.find((p) => fs.existsSync(p)) || envCandidates[0];
-    if (!token && envPath && fs.existsSync(envPath)) {
-      for (const line of fs.readFileSync(envPath, "utf8").split("\n")) {
-        const t = line.trim();
-        if (t.startsWith("AGY_BRIDGE_TOKEN=")) token = t.slice(17).trim();
-        else if (t.startsWith("AGY_BRIDGE_URL=") && !project.localBridgeUrl) {
-          url = t.slice(15).trim();
-        }
-      }
+    if ((!token || !url) && envPath && fs.existsSync(envPath)) {
+      const parsed = parseDotEnv(fs.readFileSync(envPath, "utf8"));
+      if (!token && parsed.AGY_BRIDGE_TOKEN) token = parsed.AGY_BRIDGE_TOKEN.trim();
+      if (!url && parsed.AGY_BRIDGE_URL) url = parsed.AGY_BRIDGE_URL.trim();
+    }
+    if (!url) {
+      url = "http://127.0.0.1:18765";
     }
     if (!token) {
       throw new Error(
@@ -1586,7 +1724,7 @@ export class EdgeRunner {
     return { url: url.replace(/\/+$/, ""), token };
   }
 
-  _postJsonLongTimeout(urlStr, headers, bodyStr, timeoutMs) {
+  _postJsonLongTimeout(urlStr, headers, bodyStr, timeoutMs, onCancelRegister = null) {
     return new Promise((resolve, reject) => {
       const target = new URL(urlStr);
       const lib = target.protocol === "https:" ? https : http;
@@ -1614,6 +1752,13 @@ export class EdgeRunner {
           res.on("error", reject);
         }
       );
+      if (typeof onCancelRegister === "function") {
+        onCancelRegister((reason, code = "LOCAL_STOPPED") => {
+          const err = new Error(reason || "Session stopped by user");
+          err.code = code;
+          req.destroy(err);
+        });
+      }
       req.setTimeout(timeoutMs, () => {
         req.destroy(new Error(`Local agy bridge timed out after ${Math.round(timeoutMs / 1000)}s`));
       });
@@ -1623,9 +1768,21 @@ export class EdgeRunner {
     });
   }
 
-  async _executeLocalBridge({ project = {}, prompt, conversationId = null, mode = "auto" }) {
+  async _executeLocalBridge({
+    project = {},
+    projectsConfig = null,
+    prompt,
+    conversationId = null,
+    mode = "auto",
+    agentSessionId = "",
+  }) {
+    if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      const err = new Error("Session already stopped");
+      err.code = "LOCAL_STOPPED";
+      throw err;
+    }
     const { url, token } = this._loadLocalBridgeConfig(project);
-    const timeoutSec = resolveLocalTimeoutSec(project, null, 3600);
+    const timeoutSec = resolveLocalTimeoutSec(project, projectsConfig, 3600);
     const headers = {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
@@ -1640,26 +1797,42 @@ export class EdgeRunner {
       timeoutSec,
     });
     const httpTimeoutMs = ((timeoutSec > 0 ? timeoutSec : 86400) + 120) * 1000;
-    // Avoid Node/undici's 300s default headersTimeout for long-running local `agy` tasks.
-    const res =
-      this._isDefaultFetch
-        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, httpTimeoutMs)
+    let cancelFn = null;
+    const handle = {
+      cancel(reason = "Session stopped by user", opts = {}) {
+        cancelFn?.(reason, opts?.code || "LOCAL_STOPPED");
+      },
+    };
+    if (agentSessionId) {
+      this.activeLocalJobs.set(agentSessionId, handle);
+    }
+    try {
+      // Avoid Node/undici's 300s default headersTimeout for long-running local `agy` tasks.
+      const res = this._isDefaultFetch
+        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, httpTimeoutMs, (fn) => {
+            cancelFn = fn;
+          })
         : await this.fetchImpl(`${url}/run`, {
             method: "POST",
             headers,
             body: bodyStr,
           });
-    const text = await res.text();
-    let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      throw new Error(`Local agy bridge invalid JSON (HTTP ${res.status}): ${text.slice(0, 200)}`);
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        throw new Error(`Local agy bridge invalid JSON (HTTP ${res.status}): ${text.slice(0, 200)}`);
+      }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Local agy bridge HTTP ${res.status}`);
+      }
+      return data;
+    } finally {
+      if (agentSessionId && this.activeLocalJobs.get(agentSessionId) === handle) {
+        this.activeLocalJobs.delete(agentSessionId);
+      }
     }
-    if (!res.ok || !data.ok) {
-      throw new Error(data.error || `Local agy bridge HTTP ${res.status}`);
-    }
-    return data;
   }
 
   async _executeLocalCli({
@@ -1672,10 +1845,26 @@ export class EdgeRunner {
     effort = "",
     agentSessionId = "",
   }) {
+    if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      const err = new Error("Session already stopped");
+      err.code = "LOCAL_STOPPED";
+      throw err;
+    }
     const validatedCwd = assertAllowedLocalCwd(
       project.localCwd || project.localPath || projectsConfig?.defaultLocalCwd,
       projectsConfig
     );
+    if (this.spawnImpl === spawn) {
+      let cwdStat;
+      try {
+        cwdStat = fs.statSync(validatedCwd);
+      } catch {
+        throw new Error(`Local execution blocked: localCwd does not exist ("${validatedCwd}")`);
+      }
+      if (!cwdStat.isDirectory()) {
+        throw new Error(`Local execution blocked: localCwd is not a directory ("${validatedCwd}")`);
+      }
+    }
     const agyBin = this.config?.launcher?.agyBin || "agy";
     const timeoutSec = resolveLocalTimeoutSec(project, projectsConfig, 3600);
     const args = ["-p", prompt, "--output-format", "json", "--disable-slash-commands"];
@@ -1708,6 +1897,8 @@ export class EdgeRunner {
       });
       let stdout = "";
       let stderr = "";
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
       let settled = false;
       let timer = null;
       let killTimer = null;
@@ -1716,10 +1907,6 @@ export class EdgeRunner {
         if (timer) {
           clearTimeout(timer);
           timer = null;
-        }
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
         }
         if (agentSessionId && this.activeLocalJobs.get(agentSessionId) === handle) {
           this.activeLocalJobs.delete(agentSessionId);
@@ -1741,15 +1928,15 @@ export class EdgeRunner {
       };
       const terminateProcessTree = () => {
         killLocalGroup("SIGTERM");
+        if (killTimer) clearTimeout(killTimer);
         killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) {
-            killLocalGroup("SIGKILL");
-          }
+          killTimer = null;
+          killLocalGroup("SIGKILL");
         }, 3_000);
         killTimer.unref?.();
       };
       handle = {
-        cancel(reason = "Session stopped by user") {
+        cancel(reason = "Session stopped by user", opts = {}) {
           if (settled) {
             return;
           }
@@ -1757,10 +1944,19 @@ export class EdgeRunner {
           cleanup();
           terminateProcessTree();
           const err = new Error(reason);
-          err.code = "LOCAL_STOPPED";
+          err.code = opts?.code || "LOCAL_STOPPED";
           reject(err);
         },
       };
+
+      child.on("error", (err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      });
+
       if (agentSessionId) {
         if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
           handle.cancel("Session already stopped");
@@ -1781,30 +1977,39 @@ export class EdgeRunner {
       }
 
       child.stdout?.on("data", (chunk) => {
-        stdout += String(chunk);
+        const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
+        stdout = appendCapped(stdout, text, MAX_LOCAL_CLI_STDOUT_CHARS);
       });
       child.stderr?.on("data", (chunk) => {
-        stderr += String(chunk);
+        const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
+        stderr = appendCapped(stderr, text, MAX_LOCAL_CLI_STDERR_CHARS);
       });
-      child.on("error", (err) => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
-      });
-      child.on("close", (code) => {
+      child.on("close", (code, signal) => {
+        stdout = appendCapped(stdout, stdoutDecoder.end(), MAX_LOCAL_CLI_STDOUT_CHARS);
+        stderr = appendCapped(stderr, stderrDecoder.end(), MAX_LOCAL_CLI_STDERR_CHARS);
         if (settled) {
           cleanup();
           return;
         }
         settled = true;
         cleanup();
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
         const parsed = parseAgyJsonOutput(stdout);
-        if (code !== 0 && !parsed) {
+        if (signal) {
           reject(
             new Error(
-              `Local agy CLI exited with code ${code}: ${(stderr || stdout).trim().slice(0, 300)}`
+              `Local agy CLI terminated by signal ${signal}: ${(stderr || stdout).trim().slice(0, 300)}`
+            )
+          );
+          return;
+        }
+        if (parsed && parsed.error) {
+          reject(
+            new Error(
+              typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error)
             )
           );
           return;
@@ -1815,6 +2020,14 @@ export class EdgeRunner {
               parsed.error ||
                 parsed.response ||
                 `Local agy CLI finished with status ${parsed.status}`
+            )
+          );
+          return;
+        }
+        if (code !== 0 && String(parsed?.status || "").toUpperCase() !== "SUCCESS") {
+          reject(
+            new Error(
+              `Local agy CLI exited with code ${code}: ${(stderr || stdout).trim().slice(0, 300)}`
             )
           );
           return;
@@ -1846,6 +2059,11 @@ export class EdgeRunner {
         agentSessionId,
         lastError: "Missing agyConversationId on session for GitHub feedback resume",
       });
+      return;
+    }
+
+    if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
       return;
     }
 
@@ -1882,6 +2100,8 @@ export class EdgeRunner {
       agyConversationId: convId,
       ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
       ...(branchName ? { prBranch: branchName } : {}),
+      lastPromptAnchor: promptAnchor,
+      lastPromptTail: promptTail,
       status: sessionCallback ? "active" : "resumed",
       lastError: null,
     };
@@ -1892,8 +2112,16 @@ export class EdgeRunner {
       sessionPatch,
     });
 
+    if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      if (convId && typeof this.launcher.cancel === "function") {
+        await this.launcher
+          .cancel({ conversationId: convId, issueIdentifier: existing.issueIdentifier || agentSessionId })
+          .catch(() => {});
+      }
+      return;
+    }
+
     if (
-      !completeResp?.sessionStopped &&
       !completeResp?.sessionAlreadyTerminal &&
       sessionCallback &&
       convId
@@ -1912,19 +2140,46 @@ export class EdgeRunner {
   }
 
   async _reportJobComplete(jobId, body) {
-    const res = await this.fetchImpl(
-      `${this.edgeBaseUrl}/api/runner/jobs/${encodeURIComponent(jobId)}/complete`,
-      {
-        method: "POST",
-        headers: this._headers(),
-        body: JSON.stringify({ runnerId: this.runnerId, ...body }),
+    const maxAttempts = 3;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const signal = makeTimeoutSignal(30_000);
+        const res = await this.fetchImpl(
+          `${this.edgeBaseUrl}/api/runner/jobs/${encodeURIComponent(jobId)}/complete`,
+          {
+            method: "POST",
+            headers: this._headers(),
+            body: JSON.stringify({ runnerId: this.runnerId, ...body }),
+            ...(signal ? { signal } : {}),
+          }
+        );
+        if (res.ok) {
+          return res.json();
+        }
+        const txt = await res.text().catch(() => "");
+        const err = new Error(`Failed completing job ${jobId} (${res.status}): ${txt}`);
+        err.code = "REPORT_COMPLETE_FAILED";
+        err.status = res.status;
+        if ((res.status === 429 || res.status >= 500) && attempt + 1 < maxAttempts) {
+          lastErr = err;
+          await sleepRunner(300 * 2 ** attempt);
+          continue;
+        }
+        throw err;
+      } catch (err) {
+        if (err && !err.code) {
+          err.code = "REPORT_COMPLETE_FAILED";
+        }
+        lastErr = err;
+        if (attempt + 1 < maxAttempts && (!err?.status || err.status === 429 || err.status >= 500)) {
+          await sleepRunner(300 * 2 ** attempt);
+          continue;
+        }
+        throw err;
       }
-    );
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`Failed completing job ${jobId} (${res.status}): ${txt}`);
     }
-    return res.json();
+    throw lastErr || Object.assign(new Error(`Failed completing job ${jobId}`), { code: "REPORT_COMPLETE_FAILED" });
   }
 
   _computeNextPollDelay(claimedCount = 0) {
@@ -1966,10 +2221,11 @@ export class EdgeRunner {
     return this.pollIntervalMs;
   }
 
-  start() {
+  start({ skipImmediatePoll = false, initialClaimedCount = 0 } = {}) {
     if (this.running) {
       return;
     }
+    this._stopped = false;
     this.running = true;
     let consecutiveErrors = 0;
 
@@ -1993,18 +2249,25 @@ export class EdgeRunner {
       }
     };
 
-    loop();
+    if (skipImmediatePoll) {
+      const firstDelay = this._computeNextPollDelay(initialClaimedCount);
+      this._timer = setTimeout(loop, firstDelay);
+    } else {
+      loop();
+    }
   }
 
   stop() {
+    this._stopped = true;
     this.running = false;
     if (this._timer) {
       clearTimeout(this._timer);
       this._timer = null;
     }
     this.watcher.stopAll();
+    this.launcher?.stopAll?.();
     for (const handle of this.activeLocalJobs.values()) {
-      handle.cancel("Runner shutting down");
+      handle.cancel("Runner shutting down", { code: "RUNNER_SHUTTING_DOWN" });
     }
     this.activeLocalJobs.clear();
   }

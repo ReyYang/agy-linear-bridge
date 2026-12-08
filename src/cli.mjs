@@ -36,17 +36,29 @@ async function cmdServe(config) {
   );
   watcher.restoreActiveSessions();
 
-  const shutdown = (signal) => {
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[agy-linear-bridge] Received ${signal}, shutting down...`);
+    const forceTimer = setTimeout(() => process.exit(0), 7000);
+    forceTimer.unref();
     watcher.stopAll();
-    server.close(() => {
-      process.exit(0);
+    await new Promise((resolve) => {
+      server.close(() => resolve());
     });
-    setTimeout(() => process.exit(0), 5000).unref();
+    // Allow watcher/child SIGTERM -> SIGKILL cleanup timers to finish cleanly
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    clearTimeout(forceTimer);
+    process.exit(0);
   };
 
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
 }
 
 async function cmdRunner(config) {
@@ -56,21 +68,45 @@ async function cmdRunner(config) {
     );
   }
   const runner = new EdgeRunner({ config });
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[agy-linear-bridge:runner] Received ${signal}, draining active jobs and stopping watchers...`);
+    const forceTimer = setTimeout(() => process.exit(0), 12_000);
+    forceTimer.unref();
+    try {
+      runner.stop();
+      await Promise.race([
+        runner.drainActiveJobs(),
+        new Promise((resolve) => setTimeout(resolve, 6_000)),
+      ]);
+      // Give child process SIGTERM handlers / process-group cleanup a short window to exit cleanly
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+    } catch {
+      // Ignore drain errors on shutdown
+    }
+    clearTimeout(forceTimer);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
+  });
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
+  });
+
   // Perform one immediate non-blocking poll so auth/connectivity errors surface right on startup
   // without stalling heartbeats or lease extensions if jobs are already queued.
-  await runner.pollOnce({ waitForJobs: false });
-  runner.start();
+  const initialCount = await runner.pollOnce({ waitForJobs: false });
+  if (shuttingDown) {
+    return;
+  }
+  runner.start({ skipImmediatePoll: true, initialClaimedCount: initialCount });
   console.log(
     `[agy-linear-bridge:runner] Connected to edge=${config.edge.baseUrl} runnerId=${runner.runnerId} (outbound-only, zero local ports)`
   );
-
-  const shutdown = (signal) => {
-    console.log(`[agy-linear-bridge:runner] Received ${signal}, stopping watchers...`);
-    runner.stop();
-    process.exit(0);
-  };
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
 async function cmdEdgeSeed(config) {
@@ -156,6 +192,7 @@ async function cmdRouteTest(config, restArgs) {
     projectsConfig: config.projectsConfig,
     routerConfig: config.router,
     agyBin: config.launcher.agyBin,
+    disableG1Credits: Boolean(config.launcher?.disableG1Credits),
   });
 
   console.log(JSON.stringify(decision, null, 2));

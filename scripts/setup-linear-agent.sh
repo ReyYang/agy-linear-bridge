@@ -93,9 +93,10 @@ confirm() {
 # quotes or a plain dotenv double-quoted value undone.
 _existing() {
   [[ -f "$ENV_FILE" ]] || return 1
-  local line value sq="'\\''"; line=$(grep -E "^${1}=" "$ENV_FILE" | tail -n1) || return 1
+  local line value q="'" sq="'\\''"
+  line=$(grep -E "^${1}=" "$ENV_FILE" | tail -n1) || return 1
   value="${line#*=}"
-  if [[ "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; value="${value//"$sq"/\'}"
+  if [[ "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; value="${value//"$sq"/$q}"
   elif [[ "$value" == \"*\" ]]; then
     value="${value:1:${#value}-2}"
     [[ "$value" == *[\\\$\"]* ]] && return 1   # escapes, $ or ": can't decode safely; ask again
@@ -138,13 +139,20 @@ ask_secret() {
 # line) and sets $KEY. Idempotent. Creates ENV_FILE at mode 0600; writes through
 # a symlink and keeps an existing file's mode.
 write_env() {
-  local key="$1" value="$2" tmp sq="'\\''"
+  local key="$1" value="$2" tmp env_dir q="'" sq="'\\''"
   [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE")
-  tmp=$(mktemp)
+  env_dir="$(dirname "$ENV_FILE")"
+  tmp=$(umask 077 && mktemp "${env_dir}/.env.tmp.XXXXXX")
+  trap 'rm -f "${tmp:-}"' RETURN
   grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
-  printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$tmp"
-  cat "$tmp" > "$ENV_FILE"
-  rm -f "$tmp"
+  printf "%s='%s'\n" "$key" "${value//"$q"/$sq}" >> "$tmp"
+  if [[ -L "$ENV_FILE" ]]; then
+    cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$ENV_FILE"
+  fi
+  trap - RETURN
   printf -v "$key" '%s' "$value"
   WRITTEN_ENV+=("$key")
   printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
@@ -249,7 +257,7 @@ pause "Press Enter after the browser confirms installation..."
 
 stage "Verify Live Linear Agent Identity"
 say "Checking stored actor=app token against Linear GraphQL viewer query..."
-if node "$repo_root/src/cli.mjs" verify-identity; then
+if AGY_BRIDGE_ENV_FILE="$ENV_FILE" node "$repo_root/src/cli.mjs" verify-identity; then
   say "Verified Linear App actor identity!"
 else
   SKIPPED+=("Verify identity: start server + open ${PUBLIC_BASE_URL}/oauth/start, then run 'npm run verify-identity'")

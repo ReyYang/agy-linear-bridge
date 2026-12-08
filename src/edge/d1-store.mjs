@@ -104,14 +104,18 @@ export async function ensureEdgeSchema(db) {
     ready = (async () => {
       await db.batch(EDGE_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
       // Safe migration for pre-existing live D1 `runner_jobs` tables lacking `target`.
-      try {
-        await db
-          .prepare("ALTER TABLE runner_jobs ADD COLUMN target TEXT NOT NULL DEFAULT 'cloud'")
-          .run();
-      } catch (err) {
-        const msg = String(err?.message || err || "");
-        if (!/duplicate column|already exists/i.test(msg)) {
-          throw err;
+      const colsRes = await db.prepare("PRAGMA table_info(runner_jobs)").all();
+      const hasTarget = (colsRes?.results || []).some((c) => c?.name === "target");
+      if (!hasTarget) {
+        try {
+          await db
+            .prepare("ALTER TABLE runner_jobs ADD COLUMN target TEXT NOT NULL DEFAULT 'cloud'")
+            .run();
+        } catch (err) {
+          const msg = String(err?.message || err || "");
+          if (!/duplicate column|already exists/i.test(msg)) {
+            throw err;
+          }
         }
       }
       await db
@@ -171,7 +175,9 @@ function rowToSession(row) {
   if (!row) {
     return null;
   }
-  const extra = parseJsonSafe(row.extra_json, {});
+  const rawExtra = parseJsonSafe(row.extra_json, {});
+  const extra =
+    rawExtra && typeof rawExtra === "object" && !Array.isArray(rawExtra) ? rawExtra : {};
   const workflowPolicy = parseJsonSafe(row.workflow_policy_json, undefined);
   const externalUrls = parseJsonSafe(row.external_urls_json, undefined);
   return {
@@ -221,9 +227,20 @@ export class D1TokenStore {
     return row ? parseJsonSafe(row.value_json, null) : null;
   }
 
-  async save(tokenData) {
+  async save(tokenData, { force = false } = {}) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
+    if (!force && tokenData?.expiresAt) {
+      const existing = await this.load();
+      if (
+        existing?.accessToken &&
+        existing?.expiresAt &&
+        existing.expiresAt > tokenData.expiresAt &&
+        existing.accessToken !== tokenData.accessToken
+      ) {
+        return existing;
+      }
+    }
     await this.db
       .prepare(
         `INSERT INTO kv_state (key, value_json, updated_at)
@@ -235,6 +252,36 @@ export class D1TokenStore {
       .bind(this.key, JSON.stringify(tokenData), now)
       .run();
     return tokenData;
+  }
+
+  async acquireRefreshLock(ownerId, ttlMs = 15_000) {
+    await ensureEdgeSchema(this.db);
+    const now = this.nowFn();
+    const lockKey = `oauth_refresh_lock:${this.key}`;
+    const lockVal = JSON.stringify({ ownerId: String(ownerId || "") });
+    const ins = await this.db
+      .prepare("INSERT OR IGNORE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
+      .bind(lockKey, lockVal, now)
+      .run();
+    if (Number(ins?.meta?.changes ?? ins?.changes ?? 0) > 0) {
+      return true;
+    }
+    const staleCutoff = now - Math.max(1_000, Number(ttlMs) || 15_000);
+    const upd = await this.db
+      .prepare("UPDATE kv_state SET value_json = ?, updated_at = ? WHERE key = ? AND updated_at < ?")
+      .bind(lockVal, now, lockKey, staleCutoff)
+      .run();
+    return Number(upd?.meta?.changes ?? upd?.changes ?? 0) > 0;
+  }
+
+  async releaseRefreshLock(ownerId) {
+    await ensureEdgeSchema(this.db);
+    const lockKey = `oauth_refresh_lock:${this.key}`;
+    const lockVal = JSON.stringify({ ownerId: String(ownerId || "") });
+    await this.db
+      .prepare("DELETE FROM kv_state WHERE key = ? AND value_json = ?")
+      .bind(lockKey, lockVal)
+      .run();
   }
 
   async clear() {
@@ -282,13 +329,12 @@ export class D1OAuthStateStore {
     await ensureEdgeSchema(this.db);
     const key = `oauth_state:${state}`;
     const row = await this.db
-      .prepare("SELECT value_json FROM kv_state WHERE key = ?")
+      .prepare("DELETE FROM kv_state WHERE key = ? RETURNING value_json")
       .bind(key)
       .first();
     if (!row) {
       return null;
     }
-    await this.db.prepare("DELETE FROM kv_state WHERE key = ?").bind(key).run();
     const parsed = parseJsonSafe(row.value_json, null);
     if (!parsed || parsed.expiresAt < this.nowFn()) {
       return null;
@@ -335,92 +381,88 @@ export class D1BridgeStore {
     await ensureEdgeSchema(this.db);
     const id = String(agentSessionId);
     const nowIso = new Date(this.nowFn()).toISOString();
-    const prev = (await this.getSession(id)) || {
-      linearSessionId: id,
-      createdAt: nowIso,
-      status: "queued",
-      ciFixAttempts: 0,
-    };
-
-    const merged = {
-      ...prev,
-      ...patch,
-      linearSessionId: id,
-      createdAt: prev.createdAt || nowIso,
-      updatedAt: nowIso,
-    };
-
-    const extra = {};
-    for (const [k, v] of Object.entries(merged)) {
-      if (!SESSION_DIRECT_KEYS.has(k) && v !== undefined) {
-        extra[k] = v;
-      }
-    }
-
-    const prNumber =
-      merged.prNumber !== null &&
-      merged.prNumber !== undefined &&
-      Number.isFinite(Number(merged.prNumber))
-        ? Number(merged.prNumber)
-        : null;
+    const safePatch = patch && typeof patch === "object" ? patch : {};
 
     await this.db
       .prepare(
-        `INSERT INTO sessions (
-          agent_session_id, issue_id, issue_identifier, project_key, project_name,
-          remote_project, github_repo, suggested_branch_name, agy_conversation_id, ace_uvm_id,
-          pr_url, pr_repo, pr_number, pr_branch, status, ci_fix_attempts, last_ci_fix_sha,
-          workflow_policy_json, external_urls_json, extra_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(agent_session_id) DO UPDATE SET
-          issue_id = excluded.issue_id,
-          issue_identifier = excluded.issue_identifier,
-          project_key = excluded.project_key,
-          project_name = excluded.project_name,
-          remote_project = excluded.remote_project,
-          github_repo = excluded.github_repo,
-          suggested_branch_name = excluded.suggested_branch_name,
-          agy_conversation_id = excluded.agy_conversation_id,
-          ace_uvm_id = excluded.ace_uvm_id,
-          pr_url = excluded.pr_url,
-          pr_repo = excluded.pr_repo,
-          pr_number = excluded.pr_number,
-          pr_branch = excluded.pr_branch,
-          status = excluded.status,
-          ci_fix_attempts = excluded.ci_fix_attempts,
-          last_ci_fix_sha = excluded.last_ci_fix_sha,
-          workflow_policy_json = excluded.workflow_policy_json,
-          external_urls_json = excluded.external_urls_json,
-          extra_json = excluded.extra_json,
-          updated_at = excluded.updated_at`
+        `INSERT OR IGNORE INTO sessions (
+          agent_session_id, status, ci_fix_attempts, created_at, updated_at
+        ) VALUES (?, ?, 0, ?, ?)`
       )
-      .bind(
-        id,
-        sqlVal(merged.issueId ?? null),
-        sqlVal(merged.issueIdentifier ?? null),
-        sqlVal(merged.projectKey ?? null),
-        sqlVal(merged.projectName ?? null),
-        sqlVal(merged.remoteProject ?? null),
-        sqlVal(merged.githubRepo ?? null),
-        sqlVal(merged.suggestedBranchName ?? null),
-        sqlVal(merged.agyConversationId ?? null),
-        sqlVal(merged.aceUvmId ?? null),
-        sqlVal(merged.prUrl ?? null),
-        sqlVal(merged.prRepo ?? null),
-        prNumber,
-        sqlVal(merged.prBranch ?? null),
-        String(merged.status || "queued"),
-        Number(merged.ciFixAttempts || 0),
-        sqlVal(merged.lastCiFixSha ?? null),
-        merged.workflowPolicy !== undefined ? JSON.stringify(merged.workflowPolicy) : null,
-        merged.externalUrls !== undefined ? JSON.stringify(merged.externalUrls) : null,
-        Object.keys(extra).length > 0 ? JSON.stringify(extra) : null,
-        merged.createdAt,
-        merged.updatedAt
-      )
+      .bind(id, String(safePatch.status || "queued"), nowIso, nowIso)
       .run();
 
-    return merged;
+    const setClauses = ["updated_at = ?"];
+    const bindArgs = [nowIso];
+
+    const directColumnMap = [
+      ["issueId", "issue_id", (v) => sqlVal(v ?? null)],
+      ["issueIdentifier", "issue_identifier", (v) => sqlVal(v ?? null)],
+      ["projectKey", "project_key", (v) => sqlVal(v ?? null)],
+      ["projectName", "project_name", (v) => sqlVal(v ?? null)],
+      ["remoteProject", "remote_project", (v) => sqlVal(v ?? null)],
+      ["githubRepo", "github_repo", (v) => sqlVal(v ?? null)],
+      ["suggestedBranchName", "suggested_branch_name", (v) => sqlVal(v ?? null)],
+      ["agyConversationId", "agy_conversation_id", (v) => sqlVal(v ?? null)],
+      ["aceUvmId", "ace_uvm_id", (v) => sqlVal(v ?? null)],
+      ["prUrl", "pr_url", (v) => sqlVal(v ?? null)],
+      ["prRepo", "pr_repo", (v) => sqlVal(v ?? null)],
+      [
+        "prNumber",
+        "pr_number",
+        (v) =>
+          v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v)) && Number(v) > 0
+            ? Number(v)
+            : null,
+      ],
+      ["prBranch", "pr_branch", (v) => sqlVal(v ?? null)],
+      ["status", "status", (v) => String(v || "queued")],
+      ["ciFixAttempts", "ci_fix_attempts", (v) => Number(v || 0)],
+      ["lastCiFixSha", "last_ci_fix_sha", (v) => sqlVal(v ?? null)],
+      [
+        "workflowPolicy",
+        "workflow_policy_json",
+        (v) => (v !== undefined && v !== null ? JSON.stringify(v) : null),
+      ],
+      [
+        "externalUrls",
+        "external_urls_json",
+        (v) => (v !== undefined && v !== null ? JSON.stringify(v) : null),
+      ],
+    ];
+
+    for (const [key, col, serialize] of directColumnMap) {
+      if (Object.prototype.hasOwnProperty.call(safePatch, key) && safePatch[key] !== undefined) {
+        setClauses.push(`${col} = ?`);
+        bindArgs.push(serialize(safePatch[key]));
+      }
+    }
+
+    const extraEntries = Object.entries(safePatch).filter(
+      ([k, v]) => !SESSION_DIRECT_KEYS.has(k) && v !== undefined
+    );
+    if (extraEntries.length > 0) {
+      const jsonArgs = [];
+      const jsonBindValues = [];
+      for (const [k, v] of extraEntries) {
+        const escapedKey = k.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+        const jsonPath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) ? `$.${k}` : `$."${escapedKey}"`;
+        jsonArgs.push("?, json(?)");
+        jsonBindValues.push(jsonPath, JSON.stringify(v));
+      }
+      setClauses.push(
+        `extra_json = json_set(CASE WHEN json_valid(extra_json) AND json_type(extra_json) = 'object' THEN extra_json ELSE '{}' END, ${jsonArgs.join(", ")})`
+      );
+      bindArgs.push(...jsonBindValues);
+    }
+
+    bindArgs.push(id);
+    await this.db
+      .prepare(`UPDATE sessions SET ${setClauses.join(", ")} WHERE agent_session_id = ?`)
+      .bind(...bindArgs)
+      .run();
+
+    return this.getSession(id);
   }
 
   async countSessions() {
@@ -449,7 +491,7 @@ export class D1BridgeStore {
          ORDER BY updated_at DESC
          LIMIT ?`
       )
-      .bind(cutoffIso, safeLimit * 3)
+      .bind(cutoffIso, Math.max(50, safeLimit * 5))
       .all();
 
     return (res?.results || [])
@@ -485,6 +527,7 @@ export class D1BridgeStore {
     prNumbers = [],
     branch = "",
     issueIdentifiers = [],
+    allowWithoutConversation = false,
   } = {}) {
     await ensureEdgeSchema(this.db);
 
@@ -507,7 +550,13 @@ export class D1BridgeStore {
         .filter(Boolean)
     );
 
-    const sessionMatchSql = `(agy_conversation_id IS NOT NULL OR extra_json LIKE '%"claudeSessionId"%')`;
+    const sessionMatchSql = allowWithoutConversation
+      ? "1 = 1"
+      : `(agy_conversation_id IS NOT NULL OR (json_valid(extra_json) AND (json_extract(extra_json, '$.claudeSessionId') IS NOT NULL OR json_extract(extra_json, '$.execution') = 'claude-routine')))`;
+    const repoSql = normRepo
+      ? ` AND ((pr_repo IS NOT NULL AND LOWER(pr_repo) = ?) OR (pr_repo IS NULL AND github_repo IS NOT NULL AND LOWER(github_repo) = ?) OR (pr_repo IS NULL AND github_repo IS NULL))`
+      : "";
+    const repoBinds = normRepo ? [normRepo, normRepo] : [];
 
     if (prNums.size > 0) {
       const numList = Array.from(prNums).slice(0, 20);
@@ -516,11 +565,11 @@ export class D1BridgeStore {
         .prepare(
           `SELECT * FROM sessions
            WHERE ${sessionMatchSql}
-             AND pr_number IN (${placeholders})
-           ORDER BY updated_at DESC
+             AND pr_number IN (${placeholders})${repoSql}
+           ORDER BY CASE WHEN status = 'stopped' THEN 1 ELSE 0 END, updated_at DESC
            LIMIT 20`
         )
-        .bind(...numList)
+        .bind(...numList, ...repoBinds)
         .all();
       const tier1 = (res1?.results || [])
         .map(rowToSession)
@@ -541,11 +590,11 @@ export class D1BridgeStore {
         .prepare(
           `SELECT * FROM sessions
            WHERE ${sessionMatchSql}
-             AND (LOWER(pr_branch) = ? OR LOWER(suggested_branch_name) = ?)
-           ORDER BY updated_at DESC
+             AND (LOWER(pr_branch) = ? OR LOWER(suggested_branch_name) = ?)${repoSql}
+           ORDER BY CASE WHEN status = 'stopped' THEN 1 ELSE 0 END, updated_at DESC
            LIMIT 20`
         )
-        .bind(normBranch, normBranch)
+        .bind(normBranch, normBranch, ...repoBinds)
         .all();
       const tier2 = (res2?.results || [])
         .map(rowToSession)
@@ -566,15 +615,19 @@ export class D1BridgeStore {
     if (idSet.size > 0) {
       const idList = Array.from(idSet).slice(0, 20);
       const placeholders = idList.map(() => "?").join(", ");
+      const tier3RepoSql = normRepo
+        ? ` AND (github_repo IS NULL OR LOWER(github_repo) = ?)`
+        : "";
+      const tier3RepoBinds = normRepo ? [normRepo] : [];
       const res3 = await this.db
         .prepare(
           `SELECT * FROM sessions
            WHERE ${sessionMatchSql}
-             AND UPPER(issue_identifier) IN (${placeholders})
-           ORDER BY updated_at DESC
+             AND UPPER(issue_identifier) IN (${placeholders})${tier3RepoSql}
+           ORDER BY CASE WHEN status = 'stopped' THEN 1 ELSE 0 END, updated_at DESC
            LIMIT 20`
         )
-        .bind(...idList)
+        .bind(...idList, ...tier3RepoBinds)
         .all();
       const tier3 = (res3?.results || [])
         .map(rowToSession)
@@ -638,7 +691,7 @@ export class D1BridgeStore {
       )
       .bind(clean, String(source || "webhook"), now)
       .run();
-    const changes = Number(res?.meta?.changes ?? res?.changes ?? 1);
+    const changes = Number(res?.meta?.changes ?? res?.changes ?? 0);
     return changes > 0;
   }
 
@@ -672,9 +725,24 @@ export class D1BridgeStore {
     };
   }
 
-  async cancelPendingJobsForSession(agentSessionId) {
+  async cancelPendingJobsForSession(agentSessionId, { kinds = null } = {}) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
+    const kindList = Array.isArray(kinds)
+      ? kinds.map((k) => String(k || "").trim()).filter(Boolean)
+      : [];
+    if (kindList.length > 0) {
+      const placeholders = kindList.map(() => "?").join(", ");
+      await this.db
+        .prepare(
+          `UPDATE runner_jobs
+           SET status = 'cancelled', updated_at = ?
+           WHERE agent_session_id = ? AND status = 'pending' AND kind IN (${placeholders})`
+        )
+        .bind(now, String(agentSessionId), ...kindList)
+        .run();
+      return;
+    }
     await this.db
       .prepare(
         `UPDATE runner_jobs
@@ -738,20 +806,22 @@ export class D1BridgeStore {
                AND active.id != runner_jobs.id
            )
          )`;
+    const candidateLimit = Math.max(limit * 4, 20);
     const bindArgs = stopOnly
-      ? [...targetList, now, limit * 2]
-      : [...targetList, now, now, limit * 2];
+      ? [...targetList, now, candidateLimit]
+      : [...targetList, now, now, candidateLimit];
     const candidatesRes = await this.db
       .prepare(
         `SELECT * FROM runner_jobs
          WHERE ${whereClause}
-         ORDER BY created_at ASC
+         ORDER BY CASE WHEN kind = 'stop_session' THEN 0 ELSE 1 END, created_at ASC
          LIMIT ?`
       )
       .bind(...bindArgs)
       .all();
 
     const claimed = [];
+    const deadLettered = [];
     const claimedNonStopSessions = new Set();
     for (const row of candidatesRes?.results || []) {
       if (claimed.length >= limit) {
@@ -761,12 +831,22 @@ export class D1BridgeStore {
         continue;
       }
       if (Number(row.attempts || 0) >= 5) {
-        await this.db
+        const dlRes = await this.db
           .prepare(
-            "UPDATE runner_jobs SET status = 'failed', last_error = 'Exceeded max claim attempts', updated_at = ? WHERE id = ?"
+            `UPDATE runner_jobs
+             SET status = 'failed', lease_until = NULL, last_error = 'Exceeded max claim attempts', updated_at = ?
+             WHERE id = ? AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))`
           )
-          .bind(now, row.id)
+          .bind(now, row.id, now)
           .run();
+        if (Number(dlRes?.meta?.changes ?? dlRes?.changes ?? 0) > 0) {
+          deadLettered.push({
+            id: row.id,
+            agentSessionId: row.agent_session_id,
+            kind: row.kind,
+            target: row.target || "cloud",
+          });
+        }
         continue;
       }
 
@@ -779,9 +859,21 @@ export class D1BridgeStore {
                lease_until = ?,
                attempts = attempts + 1,
                updated_at = ?
-           WHERE id = ? AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))`
+           WHERE id = ?
+             AND (status = 'pending' OR (status = 'claimed' AND lease_until < ?))
+             AND (
+               kind = 'stop_session'
+               OR NOT EXISTS (
+                 SELECT 1 FROM runner_jobs active
+                 WHERE active.agent_session_id = runner_jobs.agent_session_id
+                   AND active.kind != 'stop_session'
+                   AND active.status = 'claimed'
+                   AND active.lease_until >= ?
+                   AND active.id != runner_jobs.id
+               )
+             )`
         )
-        .bind(String(runnerId || "runner"), leaseUntil, now, row.id, now)
+        .bind(String(runnerId || "runner"), leaseUntil, now, row.id, now, now)
         .run();
 
       const changes = Number(upd?.meta?.changes ?? upd?.changes ?? 0);
@@ -801,6 +893,7 @@ export class D1BridgeStore {
       }
     }
 
+    claimed.deadLettered = deadLettered;
     return claimed;
   }
 
@@ -829,18 +922,30 @@ export class D1BridgeStore {
     return updated;
   }
 
-  async completeJob(jobId, { status = "completed", lastError = null } = {}) {
+  async completeJob(jobId, { status = "completed", lastError = null, runnerId = null } = {}) {
     await ensureEdgeSchema(this.db);
     const now = this.nowFn();
     const finalStatus = status === "failed" ? "failed" : "completed";
-    await this.db
-      .prepare(
-        `UPDATE runner_jobs
-         SET status = ?, lease_until = NULL, last_error = ?, updated_at = ?
-         WHERE id = ?`
-      )
-      .bind(finalStatus, sqlVal(lastError), now, String(jobId))
-      .run();
+    const cleanRunnerId = runnerId ? String(runnerId).trim() : null;
+    const res = cleanRunnerId
+      ? await this.db
+          .prepare(
+            `UPDATE runner_jobs
+             SET status = ?, lease_until = NULL, last_error = ?, updated_at = ?
+             WHERE id = ? AND status = 'claimed' AND (claimed_by = ? OR claimed_by IS NULL)`
+          )
+          .bind(finalStatus, sqlVal(lastError), now, String(jobId), cleanRunnerId)
+          .run()
+      : await this.db
+          .prepare(
+            `UPDATE runner_jobs
+             SET status = ?, lease_until = NULL, last_error = ?, updated_at = ?
+             WHERE id = ? AND status IN ('claimed', 'pending')`
+          )
+          .bind(finalStatus, sqlVal(lastError), now, String(jobId))
+          .run();
+    const applied = Number(res?.meta?.changes ?? res?.changes ?? 0) > 0;
+    return { applied };
   }
 
   async checkAndRecordIssueDispatch({
@@ -860,6 +965,23 @@ export class D1BridgeStore {
       .prepare("DELETE FROM issue_dispatch_guard WHERE created_at < ?")
       .bind(cutoff)
       .run();
+    const ins = await this.db
+      .prepare(
+        `INSERT INTO issue_dispatch_guard (id, issue_key, app_key, created_at)
+         SELECT ?, ?, ?, ?
+         WHERE (SELECT COUNT(*) FROM issue_dispatch_guard WHERE issue_key = ? AND created_at >= ?) < ?`
+      )
+      .bind(
+        crypto.randomUUID(),
+        cleanIssue,
+        normalizeTarget(appKey),
+        now,
+        cleanIssue,
+        cutoff,
+        maxDispatches
+      )
+      .run();
+    const inserted = Number(ins?.meta?.changes ?? ins?.changes ?? 0) > 0;
     const row = await this.db
       .prepare(
         "SELECT COUNT(*) AS cnt FROM issue_dispatch_guard WHERE issue_key = ? AND created_at >= ?"
@@ -867,16 +989,7 @@ export class D1BridgeStore {
       .bind(cleanIssue, cutoff)
       .first();
     const count = Number(row?.cnt || 0);
-    if (count >= maxDispatches) {
-      return { allowed: false, count, limit: maxDispatches };
-    }
-    await this.db
-      .prepare(
-        "INSERT INTO issue_dispatch_guard (id, issue_key, app_key, created_at) VALUES (?, ?, ?, ?)"
-      )
-      .bind(crypto.randomUUID(), cleanIssue, normalizeTarget(appKey), now)
-      .run();
-    return { allowed: true, count: count + 1, limit: maxDispatches };
+    return { allowed: inserted, count, limit: maxDispatches };
   }
 
   async countPendingJobs({ target = null } = {}) {

@@ -175,10 +175,9 @@ export function parseAgentSessionEvent(payload) {
   const triggerActor = normalizeActor(
     agentActivity?.creator ||
       agentActivity?.user ||
-      session.comment?.user ||
+      payload.actor ||
       payload.creator ||
-      (action === "created" ? session.creator : null) ||
-      session.creator ||
+      (action === "created" ? session.comment?.user || session.creator : null) ||
       null
   );
 
@@ -203,11 +202,19 @@ export function parseAgentSessionEvent(payload) {
 }
 
 /**
- * Derive a per-session HMAC bearer token so a Remote Agent can post Linear AgentActivity updates.
+ * Derive a per-session (and optionally per-turn) HMAC bearer token so a Remote Agent can post Linear AgentActivity updates.
  */
-export function createSessionCallbackToken({ agentSessionId, secret }) {
+export function createSessionCallbackToken({ agentSessionId, secret, turnSeq = null }) {
   if (!agentSessionId || !secret) {
     throw new Error("agentSessionId and secret are required for session callback token");
+  }
+  const seq = Number(turnSeq);
+  if (Number.isInteger(seq) && seq > 0) {
+    const mac = crypto
+      .createHmac("sha256", String(secret))
+      .update(`session-callback:v2:${String(agentSessionId)}:${seq}`)
+      .digest("hex");
+    return `t${seq}.${mac}`;
   }
   return crypto
     .createHmac("sha256", String(secret))
@@ -216,21 +223,45 @@ export function createSessionCallbackToken({ agentSessionId, secret }) {
 }
 
 /**
- * Constant-time verification of a per-session callback bearer token.
+ * Constant-time verification of a per-session callback bearer token (supports both v1 and turn-scoped v2).
  */
-export function verifySessionCallbackToken({ agentSessionId, token, secret }) {
+export function parseAndVerifySessionCallbackToken({ agentSessionId, token, secret }) {
   if (!agentSessionId || !secret || typeof token !== "string") {
-    return false;
+    return { valid: false, version: null, turnSeq: null };
   }
   const clean = token.trim().toLowerCase();
+  const v2Match = clean.match(/^t([1-9]\d*)\.([0-9a-f]+)$/);
+  if (v2Match) {
+    const turnSeq = Number(v2Match[1]);
+    const macHex = v2Match[2];
+    if (!Number.isSafeInteger(turnSeq) || macHex.length % 2 !== 0) {
+      return { valid: false, version: 2, turnSeq: null };
+    }
+    const expected = createSessionCallbackToken({ agentSessionId, secret, turnSeq });
+    const expectedHex = expected.slice(expected.indexOf(".") + 1);
+    const tokenBuf = Buffer.from(macHex, "hex");
+    const expectedBuf = Buffer.from(expectedHex, "hex");
+    const valid =
+      tokenBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(tokenBuf, expectedBuf);
+    return { valid, version: 2, turnSeq: valid ? turnSeq : null };
+  }
+
   if (!/^[0-9a-f]+$/.test(clean) || clean.length % 2 !== 0) {
-    return false;
+    return { valid: false, version: null, turnSeq: null };
   }
   const expected = createSessionCallbackToken({ agentSessionId, secret });
   const tokenBuf = Buffer.from(clean, "hex");
   const expectedBuf = Buffer.from(expected, "hex");
-  return (
+  const valid =
     tokenBuf.length === expectedBuf.length &&
-    crypto.timingSafeEqual(tokenBuf, expectedBuf)
-  );
+    crypto.timingSafeEqual(tokenBuf, expectedBuf);
+  return { valid, version: 1, turnSeq: null };
+}
+
+/**
+ * Constant-time verification of a per-session callback bearer token.
+ */
+export function verifySessionCallbackToken({ agentSessionId, token, secret }) {
+  return parseAndVerifySessionCallbackToken({ agentSessionId, token, secret }).valid;
 }

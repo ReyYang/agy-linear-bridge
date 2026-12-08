@@ -16,9 +16,9 @@ import {
   createSessionCallbackToken,
   isAutomatedActor,
   parseAgentSessionEvent,
+  parseAndVerifySessionCallbackToken,
   sanitizeOutgoingMentions,
   verifyLinearWebhook,
-  verifySessionCallbackToken,
 } from "../webhook.mjs";
 import {
   buildClaudeRoutineDispatchText,
@@ -245,14 +245,15 @@ export function resolvePmWebhookTarget(pmWebhook, event = {}) {
   return { url, secret, routeName: "default" };
 }
 
-function buildSessionCallback(publicBaseUrl, secret, agentSessionId) {
+function buildSessionCallback(publicBaseUrl, secret, agentSessionId, turnSeq = null) {
   if (!publicBaseUrl || !secret || !agentSessionId) {
     return null;
   }
   return {
     agentSessionId,
     callbackUrl: `${publicBaseUrl}/api/sessions/${encodeURIComponent(agentSessionId)}/activity`,
-    callbackToken: createSessionCallbackToken({ agentSessionId, secret }),
+    callbackToken: createSessionCallbackToken({ agentSessionId, secret, turnSeq }),
+    ...(Number.isInteger(turnSeq) && turnSeq > 0 ? { turnSeq } : {}),
   };
 }
 
@@ -380,6 +381,7 @@ export async function maybeAutoTransitionIssueState({
 
     if (phase === "start") {
       const canMoveFromStart =
+        currentType === "triage" ||
         currentType === "backlog" ||
         currentType === "unstarted" ||
         currentType === "completed" ||
@@ -451,6 +453,7 @@ function createAppRegistry({ cfg, env, fetchImpl, nowFn }) {
       tokenStore,
       fetchImpl,
       nowFn,
+      sharedLockKey: `${tokenKey}:${linearConfig.clientId || "default"}`,
     });
     const linearClient = new LinearClient({ tokenManager, fetchImpl });
     return {
@@ -736,6 +739,27 @@ export function createEdgeWorkerHandler({
         if (request.method === "POST" && appRoute.action === "webhook_linear") {
           const deliveryId = request.headers.get("linear-delivery") || "";
           const rawBody = await readBoundedBytes(request);
+          const sigVerification = verifyLinearWebhook({
+            rawBody,
+            signatureHeader: request.headers.get("linear-signature"),
+            payload: null,
+            webhookSecret: app.linearConfig.webhookSecret,
+            maxAgeMs: 0,
+            nowMs: nowFn(),
+          });
+          if (!sigVerification.ok) {
+            logError("linear_webhook_rejected", {
+              appKey: app.appKey,
+              status: sigVerification.status,
+              reason: sigVerification.reason,
+              deliveryId,
+            });
+            return Response.json(
+              { ok: false, error: sigVerification.reason },
+              { status: sigVerification.status }
+            );
+          }
+
           let payload;
           try {
             payload = JSON.parse(rawBody.toString("utf8"));
@@ -1009,6 +1033,15 @@ async function dispatchClaudeRoutineFromLinear({
   });
 
   const issueContext = await loadIssueContextSafe(linearClient, event, appKey);
+  const latestBeforeFire = await store.getSession(agentSessionId);
+  if (
+    latestBeforeFire?.status === "stopped" &&
+    latestBeforeFire?.stoppedAt &&
+    latestBeforeFire.stoppedAt !== existing?.stoppedAt
+  ) {
+    return;
+  }
+
   const isFollowUp = Boolean(
     action === "prompted" && (existing?.claudeSessionId || existing?.prUrl)
   );
@@ -1016,6 +1049,7 @@ async function dispatchClaudeRoutineFromLinear({
     issueContext?.id || existing?.issueId || event.issue?.id || null;
   const suggestedBranchName =
     String(issueContext?.branchName || existing?.suggestedBranchName || "").trim() || null;
+  const turnSeq = Number(latestBeforeFire?.turnSeq || existing?.turnSeq || 0) + 1;
 
   await store.upsertSession(agentSessionId, {
     appKey: "claude",
@@ -1026,6 +1060,8 @@ async function dispatchClaudeRoutineFromLinear({
       issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
     status: isFollowUp ? "queued_followup" : "active",
+    turnSeq,
+    terminalTurnSeq: null,
     lastActivityType: null,
     lastError: null,
   });
@@ -1039,7 +1075,7 @@ async function dispatchClaudeRoutineFromLinear({
     cfg,
   });
 
-  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId);
+  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId, turnSeq);
   const text = buildClaudeRoutineDispatchText({
     event,
     issueContext,
@@ -1054,11 +1090,31 @@ async function dispatchClaudeRoutineFromLinear({
       text,
       fetchImpl,
     });
+    const afterFire = await store.getSession(agentSessionId);
     const mergedExternalUrls = fired.sessionUrl
-      ? mergeExternalUrls(existing?.externalUrls || [], [
+      ? mergeExternalUrls(afterFire?.externalUrls || existing?.externalUrls || [], [
           { label: "Claude Code Cloud", url: fired.sessionUrl },
         ])
       : undefined;
+
+    if (
+      afterFire?.status === "stopped" ||
+      Number(afterFire?.turnSeq || 0) > turnSeq ||
+      Number(afterFire?.terminalTurnSeq || 0) >= turnSeq
+    ) {
+      await store.upsertSession(agentSessionId, {
+        claudeSessionId: fired.sessionId || afterFire?.claudeSessionId || null,
+        claudeSessionUrl: fired.sessionUrl || afterFire?.claudeSessionUrl || null,
+        ...(mergedExternalUrls ? { externalUrls: mergedExternalUrls } : {}),
+      });
+      if (mergedExternalUrls && mergedExternalUrls.length > 0) {
+        await safeUpdateSession(linearClient, {
+          id: agentSessionId,
+          externalUrls: mergedExternalUrls,
+        });
+      }
+      return;
+    }
 
     await store.upsertSession(agentSessionId, {
       claudeSessionId: fired.sessionId || existing?.claudeSessionId || null,
@@ -1087,8 +1143,14 @@ async function dispatchClaudeRoutineFromLinear({
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const afterErr = await store.getSession(agentSessionId);
+    if (afterErr?.status === "stopped" || Number(afterErr?.turnSeq || 0) > turnSeq) {
+      return;
+    }
     await store.upsertSession(agentSessionId, {
       status: "error",
+      lastActivityType: "error",
+      terminalTurnSeq: turnSeq,
       lastError: msg,
     });
     await safeCreateActivity(linearClient, {
@@ -1129,14 +1191,14 @@ async function processLinearWebhookOnEdge({
       lastError: null,
     });
 
-    if (!isClaudeApp && existing?.agyConversationId && runnerConfigured) {
+    if (!isClaudeApp && runnerConfigured) {
       await store.enqueueJob({
         agentSessionId,
         kind: "stop_session",
         target: existing?.target || target,
         payload: {
           agentSessionId,
-          conversationId: existing.agyConversationId,
+          conversationId: existing?.agyConversationId || null,
           issueIdentifier: issueIdentifier || "",
         },
       });
@@ -1180,6 +1242,15 @@ async function processLinearWebhookOnEdge({
       count: guard.count,
       limit: guard.limit,
     });
+    await store.upsertSession(agentSessionId, {
+      appKey,
+      target,
+      issueId: existing?.issueId || event.issue?.id || null,
+      issueIdentifier: existing?.issueIdentifier || event.issue?.identifier || null,
+      status: "complete",
+      lastActivityType: "response",
+      lastError: `Anti-loop circuit breaker tripped (${guard.limit} dispatches / 10m)`,
+    });
     await safeCreateActivity(linearClient, {
       agentSessionId,
       content: {
@@ -1216,29 +1287,46 @@ async function processLinearWebhookOnEdge({
   });
 
   const issueContext = await loadIssueContextSafe(linearClient, event, appKey);
+  const latest = await store.getSession(agentSessionId);
+  if (
+    latest?.status === "stopped" &&
+    latest?.stoppedAt &&
+    latest.stoppedAt !== existing?.stoppedAt
+  ) {
+    return;
+  }
+
+  // Clear stale pending stop_session jobs before enqueuing a fresh user dispatch/follow-up
+  await store.cancelPendingJobsForSession(agentSessionId, { kinds: ["stop_session"] });
+
+  const effectiveExisting = latest || existing;
   const isFollowUp = Boolean(
-    action === "prompted" && (existing?.agyConversationId || existing?.claudeSessionId)
+    action === "prompted" &&
+      (effectiveExisting?.agyConversationId || effectiveExisting?.claudeSessionId)
   );
-  const wasActive = Boolean(isFollowUp && existing?.status === "active");
+  const wasActive = Boolean(isFollowUp && effectiveExisting?.status === "active");
+  const turnSeq = Number(effectiveExisting?.turnSeq || 0) + 1;
 
   const resolvedIssueId =
-    issueContext?.id || existing?.issueId || event.issue?.id || null;
+    issueContext?.id || effectiveExisting?.issueId || event.issue?.id || null;
   const suggestedBranchName =
-    String(issueContext?.branchName || existing?.suggestedBranchName || "").trim() || null;
+    String(issueContext?.branchName || effectiveExisting?.suggestedBranchName || "").trim() || null;
 
   await store.upsertSession(agentSessionId, {
     appKey,
     target,
     issueId: resolvedIssueId,
     issueIdentifier:
-      issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
+      issueContext?.identifier || effectiveExisting?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
     status: wasActive ? "active" : isFollowUp ? "queued_followup" : "queued",
+    turnSeq,
+    terminalTurnSeq: null,
     lastActivityType: null,
     lastError: null,
   });
 
-  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId);
+  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId, turnSeq);
   await store.enqueueJob({
     agentSessionId,
     kind: "dispatch_linear",
@@ -1247,6 +1335,7 @@ async function processLinearWebhookOnEdge({
       event,
       issueContext,
       sessionCallback,
+      turnSeq,
       ...(wasActive ? { preserveActiveOnFailure: true } : {}),
     },
   });
@@ -1271,6 +1360,7 @@ async function dispatchClaudeRoutineGitHubFeedback({
   attempts,
   maxRounds,
   baseUrls,
+  turnSeq = null,
   fetchImpl = fetch,
 }) {
   const { linearClient, callbackSecret } = app;
@@ -1284,6 +1374,8 @@ async function dispatchClaudeRoutineGitHubFeedback({
   if (!routineReady) {
     await store.upsertSession(agentSessionId, {
       status: "error",
+      lastActivityType: "error",
+      ...(turnSeq ? { terminalTurnSeq: turnSeq } : {}),
       lastError: "Claude Routine is not configured",
     });
     await safeCreateActivity(linearClient, {
@@ -1296,7 +1388,12 @@ async function dispatchClaudeRoutineGitHubFeedback({
     return;
   }
 
-  const sessionCallback = buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId);
+  const sessionCallback = buildSessionCallback(
+    publicBaseUrl,
+    callbackSecret,
+    agentSessionId,
+    turnSeq
+  );
   const text = buildClaudeRoutineGitHubFeedbackText({
     ghEvent,
     session,
@@ -1311,9 +1408,31 @@ async function dispatchClaudeRoutineGitHubFeedback({
       text,
       fetchImpl,
     });
+    const afterFire = await store.getSession(agentSessionId);
     const mergedExternalUrls = fired.sessionUrl
-      ? mergeExternalUrls(baseUrls, [{ label: "Claude Code Cloud", url: fired.sessionUrl }])
+      ? mergeExternalUrls(afterFire?.externalUrls || baseUrls, [
+          { label: "Claude Code Cloud", url: fired.sessionUrl },
+        ])
       : undefined;
+
+    if (
+      afterFire?.status === "stopped" ||
+      (turnSeq && Number(afterFire?.turnSeq || 0) > turnSeq) ||
+      (turnSeq && Number(afterFire?.terminalTurnSeq || 0) >= turnSeq)
+    ) {
+      await store.upsertSession(agentSessionId, {
+        claudeSessionId: fired.sessionId || afterFire?.claudeSessionId || null,
+        claudeSessionUrl: fired.sessionUrl || afterFire?.claudeSessionUrl || null,
+        ...(mergedExternalUrls ? { externalUrls: mergedExternalUrls } : {}),
+      });
+      if (mergedExternalUrls && mergedExternalUrls.length > 0) {
+        await safeUpdateSession(linearClient, {
+          id: agentSessionId,
+          externalUrls: mergedExternalUrls,
+        });
+      }
+      return;
+    }
 
     await store.upsertSession(agentSessionId, {
       claudeSessionId: fired.sessionId || session.claudeSessionId || null,
@@ -1343,8 +1462,14 @@ async function dispatchClaudeRoutineGitHubFeedback({
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const afterErr = await store.getSession(agentSessionId);
+    if (afterErr?.status === "stopped" || (turnSeq && Number(afterErr?.turnSeq || 0) > turnSeq)) {
+      return;
+    }
     await store.upsertSession(agentSessionId, {
       status: "error",
+      lastActivityType: "error",
+      ...(turnSeq ? { terminalTurnSeq: turnSeq } : {}),
       lastError: msg,
     });
     await safeCreateActivity(linearClient, {
@@ -1372,6 +1497,7 @@ async function processGitHubWebhookOnEdge({
     prNumbers: ghEvent.prNumbers,
     branch: ghEvent.branch,
     issueIdentifiers: ghEvent.issueIdentifiers,
+    allowWithoutConversation: ghEvent.kind === "pr_sync" || ghEvent.kind === "pr_merged",
   });
   if (!session) {
     return;
@@ -1393,7 +1519,9 @@ async function processGitHubWebhookOnEdge({
         : [];
 
   if (ghEvent.kind === "pr_sync") {
-    const isNewPr = session.prUrl !== ghEvent.prUrl;
+    const isNewPr =
+      String(session.prUrl || "").trim().toLowerCase() !==
+      String(ghEvent.prUrl || "").trim().toLowerCase();
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
@@ -1402,6 +1530,7 @@ async function processGitHubWebhookOnEdge({
       prRepo: ghEvent.repo,
       prNumber: ghEvent.prNumber,
       prBranch: ghEvent.branch || session.prBranch || null,
+      prMerged: false,
       externalUrls,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
@@ -1430,11 +1559,13 @@ async function processGitHubWebhookOnEdge({
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
+    await store.cancelPendingJobsForSession(agentSessionId, { kinds: ["github_feedback"] });
     await store.upsertSession(agentSessionId, {
       prUrl: ghEvent.prUrl,
       prRepo: ghEvent.repo,
       prNumber: ghEvent.prNumber,
       prBranch: ghEvent.branch || session.prBranch || null,
+      prMerged: true,
       externalUrls,
     });
     await maybeAutoTransitionIssueState({
@@ -1465,8 +1596,12 @@ async function processGitHubWebhookOnEdge({
     return;
   }
 
-  const hasRemoteSession = Boolean(session.agyConversationId || session.claudeSessionId);
+  if (session.prMerged === true) {
+    return;
+  }
+
   const isClaudeRoutineSession = target === "claude" || session.execution === "claude-routine";
+  const hasRemoteSession = Boolean(session.agyConversationId || isClaudeRoutineSession);
 
   if (ghEvent.kind === "ci_failure") {
     if (
@@ -1478,8 +1613,17 @@ async function processGitHubWebhookOnEdge({
     ) {
       return;
     }
-    if (ghEvent.headSha && session.lastCiFixSha === ghEvent.headSha) {
-      return;
+    if (ghEvent.headSha) {
+      if (session.lastCiFixSha === ghEvent.headSha) {
+        return;
+      }
+      const isNewCiSha = await store.markDeliverySeen(
+        `github_ci:${agentSessionId}:${ghEvent.headSha}`,
+        "github_ci"
+      );
+      if (!isNewCiSha) {
+        return;
+      }
     }
 
     const rawMax = session.workflowPolicy?.maxCiFixRounds ?? cfg.github.maxCiFixRounds ?? 3;
@@ -1502,6 +1646,8 @@ async function processGitHubWebhookOnEdge({
       });
       await store.upsertSession(agentSessionId, {
         status: "awaiting_clarification",
+        lastActivityType: "elicitation",
+        terminalTurnSeq: Number(session.turnSeq || 0) || null,
         lastCiFixSha: ghEvent.headSha || session.lastCiFixSha || null,
       });
       await notifyPmWebhook({
@@ -1526,11 +1672,14 @@ async function processGitHubWebhookOnEdge({
 
     const attempts = prevAttempts + 1;
     const wasActive = session?.status === "active";
+    const turnSeq = Number(session.turnSeq || 0) + 1;
     await store.upsertSession(agentSessionId, {
       ciFixAttempts: attempts,
       lastCiFixSha: ghEvent.headSha || null,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       status: isClaudeRoutineSession || wasActive ? "active" : "queued_followup",
+      turnSeq,
+      terminalTurnSeq: null,
       lastActivityType: null,
     });
 
@@ -1545,6 +1694,7 @@ async function processGitHubWebhookOnEdge({
         attempts,
         maxRounds,
         baseUrls,
+        turnSeq,
         fetchImpl,
       });
       return;
@@ -1566,7 +1716,8 @@ async function processGitHubWebhookOnEdge({
         ghEvent,
         attempts,
         maxRounds,
-        sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId),
+        turnSeq,
+        sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId, turnSeq),
         ...(wasActive ? { preserveActiveOnFailure: true } : {}),
       },
     });
@@ -1618,6 +1769,7 @@ async function processGitHubWebhookOnEdge({
       await store.upsertSession(agentSessionId, {
         status: "awaiting_clarification",
         lastActivityType: "elicitation",
+        terminalTurnSeq: Number(session.turnSeq || 0) || null,
       });
       await notifyPmWebhook({
         cfg,
@@ -1639,6 +1791,7 @@ async function processGitHubWebhookOnEdge({
 
     const attempts = prevAttempts + 1;
     const wasActive = session?.status === "active";
+    const turnSeq = Number(session.turnSeq || 0) + 1;
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
@@ -1650,6 +1803,8 @@ async function processGitHubWebhookOnEdge({
       reviewFixAttempts: attempts,
       externalUrls,
       status: isClaudeRoutineSession || wasActive ? "active" : "queued_followup",
+      turnSeq,
+      terminalTurnSeq: null,
       lastActivityType: null,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
@@ -1665,6 +1820,7 @@ async function processGitHubWebhookOnEdge({
         attempts,
         maxRounds,
         baseUrls: externalUrls,
+        turnSeq,
         fetchImpl,
       });
       return;
@@ -1686,7 +1842,8 @@ async function processGitHubWebhookOnEdge({
         ghEvent,
         attempts,
         maxRounds,
-        sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId),
+        turnSeq,
+        sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId, turnSeq),
         ...(wasActive ? { preserveActiveOnFailure: true } : {}),
       },
     });
@@ -1726,7 +1883,12 @@ async function handleCloudSessionCallback({
   const authHeader = request.headers.get("authorization") || "";
   const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
   const token = bearerMatch ? bearerMatch[1].trim() : "";
-  if (!token || !verifySessionCallbackToken({ agentSessionId, token, secret: callbackSecret })) {
+  const tokenCheck = parseAndVerifySessionCallbackToken({
+    agentSessionId,
+    token,
+    secret: callbackSecret,
+  });
+  if (!token || !tokenCheck.valid) {
     return Response.json(
       { ok: false, error: "Unauthorized session callback token" },
       { status: 401 }
@@ -1739,11 +1901,27 @@ async function handleCloudSessionCallback({
       { status: 409 }
     );
   }
-  if (existingSession?.status === "complete" || existingSession?.status === "error") {
+  const currentTurnSeq = Number(existingSession?.turnSeq || 0);
+  if (tokenCheck.turnSeq && currentTurnSeq > tokenCheck.turnSeq) {
+    return Response.json(
+      {
+        ok: false,
+        staleTurn: true,
+        terminal: true,
+        error: `Stale callback turn (${tokenCheck.turnSeq} < ${currentTurnSeq})`,
+      },
+      { status: 409 }
+    );
+  }
+  if (
+    existingSession?.status === "complete" ||
+    existingSession?.status === "error"
+  ) {
     return Response.json(
       {
         ok: false,
         terminal: true,
+        status: existingSession.status,
         error: `Session has already reached terminal state (${existingSession.status})`,
       },
       { status: 409 }
@@ -1762,6 +1940,20 @@ async function handleCloudSessionCallback({
   const type = typeof payload?.type === "string" ? payload.type.trim() : "";
   if (!allowedTypes.has(type)) {
     return Response.json({ ok: false, error: `Invalid activity type "${type}"` }, { status: 400 });
+  }
+  if (
+    existingSession?.status === "awaiting_clarification" &&
+    (type === "thought" || type === "action")
+  ) {
+    return Response.json(
+      {
+        ok: false,
+        terminal: true,
+        status: existingSession.status,
+        error: `Session is awaiting clarification; late ${type} activity rejected`,
+      },
+      { status: 409 }
+    );
   }
 
   let content;
@@ -1832,7 +2024,7 @@ async function handleCloudSessionCallback({
     mergedExternalUrls !== undefined ||
     payload.summary !== undefined
   ) {
-    await linearClient.updateAgentSession({
+    await safeUpdateSession(linearClient, {
       id: agentSessionId,
       plan: payload.plan,
       externalUrls: mergedExternalUrls,
@@ -1854,12 +2046,31 @@ async function handleCloudSessionCallback({
     thought: "active",
     action: "active",
   };
-  await store.upsertSession(agentSessionId, {
-    ...sessionPatch,
-    status: statusMap[type],
-    lastActivityType: type,
-    ...(type === "response" ? { completionSource: "callback" } : {}),
-  });
+  const isTerminalType = type === "response" || type === "error" || type === "elicitation";
+  const latestAfterPost = await store.getSession(agentSessionId);
+  const latestTurnSeq = Number(latestAfterPost?.turnSeq || 0);
+  const effectiveTurnSeq = tokenCheck.turnSeq || currentTurnSeq || latestTurnSeq || null;
+  const supersededByStopOrTurn =
+    latestAfterPost?.status === "stopped" ||
+    (effectiveTurnSeq && latestTurnSeq > effectiveTurnSeq) ||
+    (!isTerminalType &&
+      (latestAfterPost?.status === "complete" ||
+        latestAfterPost?.status === "error" ||
+        latestAfterPost?.status === "awaiting_clarification"));
+
+  if (supersededByStopOrTurn) {
+    if (Object.keys(sessionPatch).length > 0) {
+      await store.upsertSession(agentSessionId, sessionPatch);
+    }
+  } else {
+    await store.upsertSession(agentSessionId, {
+      ...sessionPatch,
+      status: statusMap[type],
+      lastActivityType: type,
+      ...(isTerminalType && effectiveTurnSeq ? { terminalTurnSeq: effectiveTurnSeq } : {}),
+      ...(type === "response" ? { completionSource: "callback" } : {}),
+    });
+  }
 
   if (type === "response") {
     scheduleBackground(
@@ -1954,6 +2165,40 @@ async function handleRunnerApi({
       maxJobs: body.maxJobs !== undefined ? Number(body.maxJobs) : 2,
       targets: activeTargets,
     });
+    if (Array.isArray(rawJobs.deadLettered) && rawJobs.deadLettered.length > 0) {
+      for (const dl of rawJobs.deadLettered) {
+        if (dl.kind === "stop_session" || !dl.agentSessionId) continue;
+        scheduleBackground(
+          ctx,
+          (async () => {
+            const sess = await store.getSession(dl.agentSessionId);
+            if (
+              !sess ||
+              sess.status === "stopped" ||
+              sess.status === "complete" ||
+              sess.status === "error" ||
+              sess.status === "awaiting_clarification"
+            ) {
+              return;
+            }
+            const dlApp = resolveAppForSession(apps, sess);
+            await store.upsertSession(dl.agentSessionId, {
+              status: "error",
+              lastActivityType: "error",
+              ...(sess.turnSeq ? { terminalTurnSeq: sess.turnSeq } : {}),
+              lastError: "Runner job exceeded maximum claim attempts (5)",
+            });
+            await safeCreateActivity(dlApp.linearClient, {
+              agentSessionId: dl.agentSessionId,
+              content: {
+                type: "error",
+                body: "❌ Runner job failed after 5 repeated claim/lease timeout attempts. Please retry in Linear.",
+              },
+            });
+          })()
+        );
+      }
+    }
     const jobs = [];
     for (const job of rawJobs) {
       const session = await store.getSession(job.agentSessionId);
@@ -1996,6 +2241,9 @@ async function handleRunnerApi({
         ...(s.resolvedMode ? { resolvedMode: s.resolvedMode } : {}),
         ...(s.memoryBank ? { memoryBank: s.memoryBank } : {}),
         ...(s.lastMirroredTextHash ? { lastMirroredTextHash: s.lastMirroredTextHash } : {}),
+        ...(s.lastPromptAnchor ? { lastPromptAnchor: s.lastPromptAnchor } : {}),
+        ...(s.lastPromptTail ? { lastPromptTail: s.lastPromptTail } : {}),
+        ...(s.turnSeq ? { turnSeq: s.turnSeq } : {}),
         ...(s.completionSource ? { completionSource: s.completionSource } : {}),
         status: s.status,
         updatedAt: s.updatedAt,
@@ -2012,13 +2260,44 @@ async function handleRunnerApi({
 
   const completeMatch = url.pathname.match(/^\/api\/runner\/jobs\/([^/]+)\/complete$/);
   if (completeMatch) {
-    const jobId = decodeURIComponent(completeMatch[1]).trim();
+    let jobId = "";
+    try {
+      jobId = decodeURIComponent(completeMatch[1]).trim();
+    } catch {
+      return Response.json({ ok: false, error: "Malformed jobId" }, { status: 400 });
+    }
     const agentSessionId = String(body.agentSessionId || "").trim();
     const existingJob = await store.getJob(jobId);
-    await store.completeJob(jobId, {
+    const completion = await store.completeJob(jobId, {
       status: body.status === "failed" ? "failed" : "completed",
       lastError: body.lastError || null,
+      runnerId: body.runnerId || null,
     });
+
+    if (
+      !completion.applied &&
+      existingJob &&
+      (existingJob.status === "completed" ||
+        existingJob.status === "failed" ||
+        existingJob.status === "cancelled" ||
+        (existingJob.status === "claimed" &&
+          body.runnerId &&
+          existingJob.claimedBy &&
+          existingJob.claimedBy !== String(body.runnerId).trim()))
+    ) {
+      const cur = agentSessionId ? await store.getSession(agentSessionId) : null;
+      return Response.json({
+        ok: true,
+        staleCompletion: true,
+        sessionStopped: cur?.status === "stopped",
+        sessionAlreadyTerminal: Boolean(
+          cur &&
+            (cur.status === "complete" ||
+              cur.status === "error" ||
+              cur.status === "awaiting_clarification")
+        ),
+      });
+    }
 
     const TERMINAL_STATUSES = new Set(["complete", "error", "awaiting_clarification"]);
     const TERMINAL_ACTIVITIES = new Set(["response", "error", "elicitation"]);
@@ -2030,19 +2309,33 @@ async function handleRunnerApi({
       const sessionApp = resolveAppForSession(apps, current);
       if (current?.status === "stopped") {
         sessionStopped = true;
-        const newConv = body.sessionPatch?.agyConversationId;
+        const newConv = body.sessionPatch?.agyConversationId || null;
+        const effectiveConv = newConv || current.agyConversationId || null;
         if (newConv && newConv !== current.agyConversationId) {
           await store.upsertSession(agentSessionId, {
             agyConversationId: newConv,
             status: "stopped",
           });
+        }
+        const isWorkJob =
+          existingJob?.kind === "dispatch_linear" || existingJob?.kind === "github_feedback";
+        const isRemoteLaunchOrResume =
+          isWorkJob &&
+          body.status !== "failed" &&
+          body.sessionPatch?.execution !== "local" &&
+          body.sessionPatch?.execution !== "local-cli" &&
+          Boolean(effectiveConv);
+        if (
+          (newConv && newConv !== current.agyConversationId) ||
+          isRemoteLaunchOrResume
+        ) {
           await store.enqueueJob({
             agentSessionId,
             kind: "stop_session",
             target: current?.target || sessionApp.target,
             payload: {
               agentSessionId,
-              conversationId: newConv,
+              conversationId: effectiveConv,
               issueIdentifier: current.issueIdentifier || "",
             },
           });
@@ -2050,11 +2343,18 @@ async function handleRunnerApi({
       } else {
         const currentUpdatedMs = Date.parse(current?.updatedAt || "");
         const jobCreatedMs = Number(existingJob?.createdAt || 0);
+        const jobTurnSeq = Number(existingJob?.payload?.turnSeq || 0);
+        const terminalTurnSeq = Number(current?.terminalTurnSeq || 0);
+        const currentTurnSeq = Number(current?.turnSeq || 0);
+        const hasTurnEpoch = jobTurnSeq > 0;
+        const isTurnSuperseded = hasTurnEpoch && currentTurnSeq > jobTurnSeq;
         sessionAlreadyTerminal = Boolean(
           current &&
             TERMINAL_STATUSES.has(current.status) &&
             TERMINAL_ACTIVITIES.has(current.lastActivityType) &&
-            (!jobCreatedMs || (Number.isFinite(currentUpdatedMs) && currentUpdatedMs >= jobCreatedMs))
+            (hasTurnEpoch
+              ? terminalTurnSeq >= jobTurnSeq
+              : !jobCreatedMs || (Number.isFinite(currentUpdatedMs) && currentUpdatedMs >= jobCreatedMs))
         );
 
         const existingUrls =
@@ -2069,15 +2369,30 @@ async function handleRunnerApi({
         );
 
         if (body.sessionPatch && typeof body.sessionPatch === "object") {
-          const patchToApply = sessionAlreadyTerminal
-            ? Object.fromEntries(
-                Object.entries(body.sessionPatch).filter(
-                  ([key]) => key !== "status" && key !== "lastActivityType" && key !== "lastError"
+          const patchToApply =
+            sessionAlreadyTerminal || isTurnSuperseded
+              ? Object.fromEntries(
+                  Object.entries(body.sessionPatch).filter(
+                    ([key]) =>
+                      key !== "status" &&
+                      key !== "lastActivityType" &&
+                      key !== "lastError" &&
+                      key !== "turnSeq" &&
+                      key !== "terminalTurnSeq"
+                  )
                 )
-              )
-            : { ...body.sessionPatch };
+              : { ...body.sessionPatch };
           if (preserveActiveOnFailure && patchToApply.status === "error") {
             patchToApply.status = "active";
+          }
+          if (
+            !sessionAlreadyTerminal &&
+            !isTurnSuperseded &&
+            hasTurnEpoch &&
+            TERMINAL_STATUSES.has(patchToApply.status) &&
+            patchToApply.terminalTurnSeq === undefined
+          ) {
+            patchToApply.terminalTurnSeq = jobTurnSeq;
           }
           if (existingUrls.length > 0 && Array.isArray(patchToApply.externalUrls)) {
             patchToApply.externalUrls = mergeExternalUrls(existingUrls, patchToApply.externalUrls);
@@ -2099,7 +2414,7 @@ async function handleRunnerApi({
               (u) => !existingSet.has(String(u?.url || "").trim().toLowerCase())
             );
             if (
-              sessionAlreadyTerminal &&
+              (sessionAlreadyTerminal || isTurnSuperseded) &&
               !addsNewUrl &&
               updatePayload.plan === undefined &&
               updatePayload.summary === undefined
@@ -2114,7 +2429,12 @@ async function handleRunnerApi({
             });
           }
         }
-        if (!sessionAlreadyTerminal && body.linearActivity && typeof body.linearActivity === "object") {
+        if (
+          !sessionAlreadyTerminal &&
+          !isTurnSuperseded &&
+          body.linearActivity &&
+          typeof body.linearActivity === "object"
+        ) {
           const activityPayload =
             preserveActiveOnFailure && body.linearActivity?.content?.type === "error"
               ? {
@@ -2125,46 +2445,48 @@ async function handleRunnerApi({
                   },
                 }
               : body.linearActivity;
-          await safeCreateActivity(sessionApp.linearClient, {
+          const actResult = await safeCreateActivity(sessionApp.linearClient, {
             agentSessionId,
             ...activityPayload,
           });
           const actType = activityPayload?.content?.type;
-          if (actType === "response") {
-            scheduleBackground(
-              ctx,
-              maybeAutoTransitionIssueState({
-                linearClient: sessionApp.linearClient,
-                issueId: body.sessionPatch?.issueId || current?.issueId,
-                phase: "complete",
-                cfg,
-              })
-            );
-          }
-          if (actType === "response" || actType === "error" || actType === "elicitation") {
-            scheduleBackground(
-              ctx,
-              notifyPmWebhook({
-                cfg,
-                fetchImpl,
-                ...pmWebhookOptions,
-                event: {
-                  kind: `agent_${actType}`,
-                  agentSessionId,
-                  issueIdentifier:
-                    body.sessionPatch?.issueIdentifier || current?.issueIdentifier || "",
-                  projectKey: body.sessionPatch?.projectKey || current?.projectKey || null,
-                  githubRepo:
-                    body.sessionPatch?.githubRepo ||
-                    body.sessionPatch?.prRepo ||
-                    current?.githubRepo ||
-                    current?.prRepo ||
-                    null,
-                  prUrl: body.sessionPatch?.prUrl || current?.prUrl || null,
-                  summary: String(body.linearActivity?.content?.body || "").slice(0, 600),
-                },
-              })
-            );
+          if (actResult) {
+            if (actType === "response") {
+              scheduleBackground(
+                ctx,
+                maybeAutoTransitionIssueState({
+                  linearClient: sessionApp.linearClient,
+                  issueId: body.sessionPatch?.issueId || current?.issueId,
+                  phase: "complete",
+                  cfg,
+                })
+              );
+            }
+            if (actType === "response" || actType === "error" || actType === "elicitation") {
+              scheduleBackground(
+                ctx,
+                notifyPmWebhook({
+                  cfg,
+                  fetchImpl,
+                  ...pmWebhookOptions,
+                  event: {
+                    kind: `agent_${actType}`,
+                    agentSessionId,
+                    issueIdentifier:
+                      body.sessionPatch?.issueIdentifier || current?.issueIdentifier || "",
+                    projectKey: body.sessionPatch?.projectKey || current?.projectKey || null,
+                    githubRepo:
+                      body.sessionPatch?.githubRepo ||
+                      body.sessionPatch?.prRepo ||
+                      current?.githubRepo ||
+                      current?.prRepo ||
+                      null,
+                    prUrl: body.sessionPatch?.prUrl || current?.prUrl || null,
+                    summary: String(body.linearActivity?.content?.body || "").slice(0, 600),
+                  },
+                })
+              );
+            }
           }
         }
       }
@@ -2175,7 +2497,12 @@ async function handleRunnerApi({
 
   const proxyActMatch = url.pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/activity$/);
   if (proxyActMatch) {
-    const agentSessionId = decodeURIComponent(proxyActMatch[1]).trim();
+    let agentSessionId = "";
+    try {
+      agentSessionId = decodeURIComponent(proxyActMatch[1]).trim();
+    } catch {
+      return Response.json({ ok: false, error: "Malformed agentSessionId" }, { status: 400 });
+    }
     const current = await store.getSession(agentSessionId);
     const sessionApp = resolveAppForSession(apps, current);
     if (current?.status === "stopped") {
@@ -2184,12 +2511,11 @@ async function handleRunnerApi({
         { status: 409 }
       );
     }
-    if (
-      body.activity?.content?.type === "response" &&
-      (current?.status === "complete" ||
-        current?.status === "error" ||
-        current?.status === "awaiting_clarification")
-    ) {
+    const isCurrentTerminal =
+      current?.status === "complete" ||
+      current?.status === "error" ||
+      current?.status === "awaiting_clarification";
+    if (body.activity && typeof body.activity === "object" && isCurrentTerminal) {
       return Response.json(
         {
           ok: false,
@@ -2201,10 +2527,22 @@ async function handleRunnerApi({
       );
     }
 
+    const existingUrls =
+      Array.isArray(current?.externalUrls) && current.externalUrls.length > 0
+        ? current.externalUrls
+        : [];
+    let mergedSessionUpdate = body.sessionUpdate;
     if (body.sessionUpdate && typeof body.sessionUpdate === "object") {
+      mergedSessionUpdate = { ...body.sessionUpdate };
+      if (existingUrls.length > 0 && Array.isArray(mergedSessionUpdate.externalUrls)) {
+        mergedSessionUpdate.externalUrls = mergeExternalUrls(
+          existingUrls,
+          mergedSessionUpdate.externalUrls
+        );
+      }
       await safeUpdateSession(sessionApp.linearClient, {
         id: agentSessionId,
-        ...body.sessionUpdate,
+        ...mergedSessionUpdate,
       });
     }
     let agentActivityId = null;
@@ -2216,17 +2554,46 @@ async function handleRunnerApi({
       });
       agentActivityId = act?.agentActivity?.id || null;
     }
-    if (body.sessionPatch && typeof body.sessionPatch === "object") {
-      await store.upsertSession(agentSessionId, body.sessionPatch);
+
+    const actType = body.activity?.content?.type;
+    const derivedPatch = {};
+    if (actType === "response" || actType === "error" || actType === "elicitation") {
+      const statusByType = {
+        response: "complete",
+        error: "error",
+        elicitation: "awaiting_clarification",
+      };
+      derivedPatch.status = statusByType[actType];
+      derivedPatch.lastActivityType = actType;
+      if (current?.turnSeq) {
+        derivedPatch.terminalTurnSeq = current.turnSeq;
+      }
+    }
+    const combinedPatch = {
+      ...derivedPatch,
+      ...(body.sessionPatch && typeof body.sessionPatch === "object" ? body.sessionPatch : {}),
+    };
+    if (existingUrls.length > 0 && Array.isArray(combinedPatch.externalUrls)) {
+      combinedPatch.externalUrls = mergeExternalUrls(existingUrls, combinedPatch.externalUrls);
+    }
+    if (Object.keys(combinedPatch).length > 0) {
+      const latestBeforePatch = await store.getSession(agentSessionId);
+      if (latestBeforePatch?.status === "stopped") {
+        delete combinedPatch.status;
+        delete combinedPatch.lastActivityType;
+        delete combinedPatch.terminalTurnSeq;
+      }
+      if (Object.keys(combinedPatch).length > 0) {
+        await store.upsertSession(agentSessionId, combinedPatch);
+      }
     }
     if (body.activity && typeof body.activity === "object") {
-      const actType = body.activity?.content?.type;
       if (actType === "response") {
         scheduleBackground(
           ctx,
           maybeAutoTransitionIssueState({
             linearClient: sessionApp.linearClient,
-            issueId: body.sessionPatch?.issueId || current?.issueId,
+            issueId: combinedPatch.issueId || current?.issueId,
             phase: "complete",
             cfg,
           })
@@ -2242,16 +2609,15 @@ async function handleRunnerApi({
             event: {
               kind: `agent_${actType}`,
               agentSessionId,
-              issueIdentifier:
-                body.sessionPatch?.issueIdentifier || current?.issueIdentifier || "",
-              projectKey: body.sessionPatch?.projectKey || current?.projectKey || null,
+              issueIdentifier: combinedPatch.issueIdentifier || current?.issueIdentifier || "",
+              projectKey: combinedPatch.projectKey || current?.projectKey || null,
               githubRepo:
-                body.sessionPatch?.githubRepo ||
-                body.sessionPatch?.prRepo ||
+                combinedPatch.githubRepo ||
+                combinedPatch.prRepo ||
                 current?.githubRepo ||
                 current?.prRepo ||
                 null,
-              prUrl: body.sessionPatch?.prUrl || current?.prUrl || null,
+              prUrl: combinedPatch.prUrl || current?.prUrl || null,
               summary: String(body.activity?.content?.body || "").slice(0, 600),
             },
           })

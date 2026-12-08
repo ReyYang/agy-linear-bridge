@@ -321,16 +321,26 @@ export function buildClaudeRoutineDispatchText({
     }
   }
 
-  const combined = [
-    headerText,
-    existingPrText,
-    variableSections.join("\n"),
-    tailText,
-  ]
+  const variableTextRaw = variableSections.join("\n");
+  const prefixText = [headerText, existingPrText].filter((p) => Boolean(p && p.trim())).join("\n");
+  const remainingForVariable = Math.max(
+    0,
+    MAX_ROUTINE_FIRE_TEXT_CHARS - prefixText.length - tailText.length - 8
+  );
+  const boundedVariableText = truncateBlock(variableTextRaw, remainingForVariable);
+
+  const combined = [prefixText, boundedVariableText, tailText]
     .filter((part) => Boolean(part && part.trim()))
     .join("\n");
 
-  return truncateRoutineText(combined, MAX_ROUTINE_FIRE_TEXT_CHARS);
+  if (combined.length <= MAX_ROUTINE_FIRE_TEXT_CHARS) {
+    return combined;
+  }
+  const hardPrefixCap = Math.max(0, MAX_ROUTINE_FIRE_TEXT_CHARS - tailText.length - 4);
+  return `${truncateRoutineText(prefixText, hardPrefixCap)}\n${tailText}`.slice(
+    0,
+    MAX_ROUTINE_FIRE_TEXT_CHARS
+  );
 }
 
 /**
@@ -344,7 +354,9 @@ export function buildClaudeRoutineGitHubFeedbackText({
   sessionCallback = null,
 } = {}) {
   const repo = String(ghEvent?.repo || session?.prRepo || session?.githubRepo || "").trim();
-  const branch = String(ghEvent?.branch || session?.prBranch || "").trim();
+  const branch = String(
+    ghEvent?.branch || session?.prBranch || session?.suggestedBranchName || ""
+  ).trim();
   const prNumber = ghEvent?.prNumber ?? session?.prNumber ?? null;
   const prUrl = String(ghEvent?.prUrl || session?.prUrl || "").trim();
   const issueLabel = String(session?.issueIdentifier || "").trim();
@@ -380,6 +392,7 @@ export function buildClaudeRoutineGitHubFeedbackText({
       "## Review Feedback Details",
       ghEvent?.reviewer ? `- **Reviewer**: @${ghEvent.reviewer}` : null,
       ghEvent?.state ? `- **Review State**: ${ghEvent.state}` : null,
+      ghEvent?.reviewId ? `- **Review ID**: ${ghEvent.reviewId}` : null,
       ghEvent?.filePath
         ? `- **Location**: \`${ghEvent.filePath}${ghEvent?.line ? `:${ghEvent.line}` : ""}\``
         : null,
@@ -389,6 +402,18 @@ export function buildClaudeRoutineGitHubFeedbackText({
     );
     if (ghEvent?.body) {
       detailLines.push("", "### Reviewer Comment", truncateBlock(ghEvent.body, 8_000));
+    }
+    if (repo && prNumber) {
+      detailLines.push(
+        "",
+        "### Fetch Complete Inline Review Comments (GitHub REST)",
+        `- Always inspect all inline comments on this PR/review via REST before fixing: \`gh api repos/${repo}/pulls/${prNumber}/comments\`${
+          ghEvent?.reviewId
+            ? ` and \`gh api repos/${repo}/pulls/${prNumber}/reviews/${ghEvent.reviewId}/comments\``
+            : ""
+        }.`,
+        "- If you reply to GitHub PR/review comments, include the hidden marker `<!-- agy-agent-reply -->` so your own reply does not re-trigger another review loop."
+      );
     }
   }
 
@@ -412,13 +437,25 @@ export function buildClaudeRoutineGitHubFeedbackText({
     );
   }
 
-  const combined = [
-    headerLines.join("\n"),
-    detailLines.filter((l) => l !== null).join("\n"),
-    ruleLines.join("\n"),
-  ].join("\n");
+  const headerText = headerLines.join("\n");
+  const ruleText = ruleLines.join("\n");
+  const detailTextRaw = detailLines.filter((l) => l !== null).join("\n");
+  const detailBudget = Math.max(
+    0,
+    MAX_ROUTINE_FIRE_TEXT_CHARS - headerText.length - ruleText.length - 8
+  );
+  const boundedDetails = truncateBlock(detailTextRaw, detailBudget);
 
-  return truncateRoutineText(combined, MAX_ROUTINE_FIRE_TEXT_CHARS);
+  const combined = [headerText, boundedDetails, ruleText]
+    .filter((part) => Boolean(part && part.trim()))
+    .join("\n");
+
+  return combined.length <= MAX_ROUTINE_FIRE_TEXT_CHARS
+    ? combined
+    : `${truncateRoutineText(headerText, Math.max(0, MAX_ROUTINE_FIRE_TEXT_CHARS - ruleText.length - 4))}\n${ruleText}`.slice(
+        0,
+        MAX_ROUTINE_FIRE_TEXT_CHARS
+      );
 }
 
 function redactToken(message, token) {
@@ -454,6 +491,10 @@ export async function fireClaudeRoutine({
   }
 
   const safeText = truncateRoutineText(String(text || ""), MAX_ROUTINE_FIRE_TEXT_CHARS);
+  const signal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(20_000)
+      : undefined;
   const res = await fetchImpl(resolvedUrl, {
     method: "POST",
     headers: {
@@ -463,6 +504,7 @@ export async function fireClaudeRoutine({
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ text: safeText }),
+    ...(signal ? { signal } : {}),
   });
 
   const rawBody = await res.text();

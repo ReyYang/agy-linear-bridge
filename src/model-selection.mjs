@@ -1,5 +1,7 @@
 const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const MODEL_ID_SAFE_RE = /^[A-Za-z0-9._-]+$/;
+const KNOWN_MODEL_PREFIX_RE =
+  /^(?:claude-|gemini-|gpt-|o[134]-|sol-|deepseek-|qwen-|llama-|mistral-|antigravity-)/i;
 
 /**
  * Friendly shorthands mapped to exact `agy models` IDs and family templates.
@@ -61,10 +63,15 @@ for (const entry of FAMILY_EFFORT_BASES.values()) {
 }
 
 /**
- * Strip fenced markdown code blocks so usage examples inside issue bodies do not hijack routing.
+ * Strip fenced code blocks, inline code spans, and markdown blockquotes so usage examples
+ * or quoted replies inside issue bodies do not hijack routing.
  */
 function stripFencedCode(raw) {
-  return String(raw || "").replace(/```[\s\S]*?```/g, " ");
+  return String(raw || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`[^`\n]+`/g, " ")
+    .replace(/^\s*>.*$/gm, " ");
 }
 
 /**
@@ -91,6 +98,23 @@ export function shouldPassEffortFlag(model, effort) {
   return true;
 }
 
+function applyFamilyEffort(base, familyEfforts, requestedEffort, fallbackSuffix = "high") {
+  if (requestedEffort && familyEfforts.has(requestedEffort)) {
+    return { model: `${base}-${requestedEffort}`, effort: requestedEffort };
+  }
+  if (requestedEffort === "max") {
+    const top = familyEfforts.has("xhigh") ? "xhigh" : "high";
+    return { model: `${base}-${top}`, effort: top };
+  }
+  if (requestedEffort === "xhigh" && !familyEfforts.has("xhigh")) {
+    return { model: `${base}-high`, effort: "high" };
+  }
+  return {
+    model: `${base}-${fallbackSuffix}`,
+    effort: fallbackSuffix,
+  };
+}
+
 /**
  * Resolve a model shorthand alias or full model ID, applying `effort` to family shorthands when compatible.
  */
@@ -104,28 +128,28 @@ export function normalizeModelSpec(rawModel, rawEffort = "") {
   const lowered = spec.toLowerCase();
   const family = FAMILY_EFFORT_BASES.get(lowered);
   if (family) {
-    if (effort && family.efforts.has(effort)) {
-      return { model: `${family.base}-${effort}`, effort };
-    }
-    if (effort && effort === "max" && family.efforts.has("xhigh")) {
-      return { model: `${family.base}-xhigh`, effort };
-    }
-    return {
-      model: `${family.base}-high`,
-      effort: effort || "high",
-    };
+    return applyFamilyEffort(family.base, family.efforts, effort, "high");
   }
 
   const fixed = FIXED_MODEL_ALIASES.get(lowered);
   if (fixed) {
-    const suffixMatch = fixed.match(/-(low|medium|high|xhigh)$/);
-    return {
-      model: fixed,
-      effort: effort || (suffixMatch ? suffixMatch[1] : ""),
-    };
+    const fixedSuffix = fixed.match(/^(.+)-(low|medium|high|xhigh)$/i);
+    if (fixedSuffix) {
+      const base = fixedSuffix[1];
+      const currentSuffix = fixedSuffix[2].toLowerCase();
+      const familyEfforts = RESOLVED_FAMILY_EFFORTS.get(base.toLowerCase());
+      if (familyEfforts) {
+        return applyFamilyEffort(base, familyEfforts, effort, currentSuffix);
+      }
+      return {
+        model: fixed,
+        effort: effort || currentSuffix,
+      };
+    }
+    return { model: fixed, effort };
   }
 
-  if (!MODEL_ID_SAFE_RE.test(spec)) {
+  if (!MODEL_ID_SAFE_RE.test(spec) || !KNOWN_MODEL_PREFIX_RE.test(spec)) {
     return { model: "", effort };
   }
 
@@ -135,50 +159,51 @@ export function normalizeModelSpec(rawModel, rawEffort = "") {
     const currentSuffix = suffixMatch[2].toLowerCase();
     const familyEfforts = RESOLVED_FAMILY_EFFORTS.get(base.toLowerCase());
     if (familyEfforts) {
-      if (effort && familyEfforts.has(effort)) {
-        return { model: `${base}-${effort}`, effort };
-      }
-      if (effort === "max" && familyEfforts.has("xhigh")) {
-        return { model: `${base}-xhigh`, effort };
-      }
-      return { model: spec, effort: effort || currentSuffix };
+      return applyFamilyEffort(base, familyEfforts, effort, currentSuffix);
     }
   }
 
   return { model: spec, effort };
 }
 
-function parseSingleTextDirective(text) {
+function parseSingleTextDirectiveRaw(text) {
   const cleaned = stripFencedCode(text);
   if (!cleaned.trim()) {
-    return { model: "", effort: "" };
+    return { rawModel: "", rawEffort: "" };
   }
 
   let rawModel = "";
   let rawEffort = "";
 
-  // Match bracketed directives: [model: opus], [model: hydrogen, effort: xhigh], [model=carbon]
-  const bracketRe = /\[([^\]]{2,120})\]/g;
+  // Match bracketed directives: [model: opus], [model: opus] [effort: low], [model: hydrogen, effort: xhigh]
+  const bracketRe = /\[([^\]]{2,160})\]/g;
   for (const match of cleaned.matchAll(bracketRe)) {
     const inside = match[1];
-    const modelPair = inside.match(/\bmodel\s*[:=]\s*([A-Za-z0-9._-]+)/i);
-    const effortPair = inside.match(/\beffort\s*[:=]\s*(low|medium|high|xhigh|max)\b/i);
-    if (modelPair?.[1]) {
-      rawModel = modelPair[1];
+    if (!rawModel) {
+      const modelPair = inside.match(
+        /\bmodel\s*[:=]\s*([A-Za-z0-9._-]+)(?=$|\s|[,;.)\]])/i
+      );
+      if (modelPair?.[1] && normalizeModelSpec(modelPair[1]).model) {
+        rawModel = modelPair[1];
+      }
+    }
+    if (!rawEffort) {
+      const effortPair = inside.match(/\beffort\s*[:=]\s*(low|medium|high|xhigh|max)\b/i);
       if (effortPair?.[1]) {
         rawEffort = effortPair[1];
       }
-      break;
     }
-    if (!rawEffort && effortPair?.[1]) {
-      rawEffort = effortPair[1];
+    if (rawModel && rawEffort) {
+      break;
     }
   }
 
   // Fallback to CLI-style flags in comment text: `--model opus --effort medium`
   if (!rawModel) {
-    const flagModel = cleaned.match(/(?:^|\s)--model(?:=|\s+)([A-Za-z0-9._-]+)/i);
-    if (flagModel?.[1]) {
+    const flagModel = cleaned.match(
+      /(?:^|\s)--model(?:=|\s+)([A-Za-z0-9._-]+)(?=$|\s|[,;.)\]])/i
+    );
+    if (flagModel?.[1] && normalizeModelSpec(flagModel[1]).model) {
       rawModel = flagModel[1];
     }
   }
@@ -191,75 +216,82 @@ function parseSingleTextDirective(text) {
     }
   }
 
-  return normalizeModelSpec(rawModel, rawEffort);
+  return { rawModel, rawEffort: normalizeEffort(rawEffort) };
+}
+
+function parseLabelDirectivesRaw(labels = []) {
+  const rawLabelList = Array.isArray(labels)
+    ? labels
+    : Array.isArray(labels?.nodes)
+      ? labels.nodes
+      : [];
+  const normalizedLabels = rawLabelList
+    .map((l) => (typeof l === "string" ? l : l?.name || ""))
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let rawModel = "";
+  let rawEffort = "";
+  for (const label of normalizedLabels) {
+    const mMatch = label.match(/^model\s*[:=]\s*([A-Za-z0-9._-]+)$/i);
+    if (mMatch?.[1] && !rawModel && normalizeModelSpec(mMatch[1]).model) {
+      rawModel = mMatch[1];
+    }
+    const eMatch = label.match(/^effort\s*[:=]\s*(low|medium|high|xhigh|max)$/i);
+    if (eMatch?.[1] && !rawEffort) {
+      rawEffort = normalizeEffort(eMatch[1]);
+    }
+  }
+  return { rawModel, rawEffort };
+}
+
+function parseModelDirectiveDetailed({ texts = [], labels = [] } = {}) {
+  let rawModel = "";
+  let explicitEffort = "";
+  let source = null;
+
+  for (const text of texts) {
+    const parsed = parseSingleTextDirectiveRaw(text);
+    if (parsed.rawModel && !rawModel) {
+      rawModel = parsed.rawModel;
+      source = "directive";
+    }
+    if (parsed.rawEffort && !explicitEffort) {
+      explicitEffort = parsed.rawEffort;
+      source = source || "directive";
+    }
+    if (rawModel && explicitEffort) {
+      break;
+    }
+  }
+
+  if (!rawModel || !explicitEffort) {
+    const fromLabels = parseLabelDirectivesRaw(labels);
+    if (fromLabels.rawModel && !rawModel) {
+      rawModel = fromLabels.rawModel;
+      source = "label";
+    }
+    if (fromLabels.rawEffort && !explicitEffort) {
+      explicitEffort = fromLabels.rawEffort;
+      source = source || "label";
+    }
+  }
+
+  const norm = normalizeModelSpec(rawModel, explicitEffort);
+  return {
+    model: norm.model,
+    effort: norm.effort,
+    explicitEffort,
+    source: norm.model || norm.effort ? source : null,
+  };
 }
 
 /**
  * Extract model and reasoning effort overrides from text blocks and Linear issue labels.
  */
 export function parseModelDirective({ texts = [], labels = [] } = {}) {
-  let pickedModel = "";
-  let pickedEffort = "";
-  let source = null;
-
-  for (const text of texts) {
-    const parsed = parseSingleTextDirective(text);
-    if (parsed.model && !pickedModel) {
-      pickedModel = parsed.model;
-      if (parsed.effort && !pickedEffort) {
-        pickedEffort = parsed.effort;
-      }
-      source = "directive";
-      break;
-    }
-    if (parsed.effort && !pickedEffort) {
-      pickedEffort = parsed.effort;
-      source = source || "directive";
-    }
-  }
-
-  if (!pickedModel || !pickedEffort) {
-    const rawLabelList = Array.isArray(labels)
-      ? labels
-      : Array.isArray(labels?.nodes)
-        ? labels.nodes
-        : [];
-    const normalizedLabels = rawLabelList
-      .map((l) => (typeof l === "string" ? l : l?.name || ""))
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    let labelModelRaw = "";
-    let labelEffortRaw = "";
-    for (const label of normalizedLabels) {
-      const mMatch = label.match(/^model\s*[:=]\s*([A-Za-z0-9._-]+)$/i);
-      if (mMatch?.[1] && !labelModelRaw) {
-        labelModelRaw = mMatch[1];
-      }
-      const eMatch = label.match(/^effort\s*[:=]\s*(low|medium|high|xhigh|max)$/i);
-      if (eMatch?.[1] && !labelEffortRaw) {
-        labelEffortRaw = eMatch[1];
-      }
-    }
-
-    if (labelModelRaw && !pickedModel) {
-      const norm = normalizeModelSpec(labelModelRaw, pickedEffort || labelEffortRaw);
-      pickedModel = norm.model;
-      if (norm.effort && !pickedEffort) {
-        pickedEffort = norm.effort;
-      }
-      source = "label";
-    } else if (labelEffortRaw && !pickedEffort) {
-      pickedEffort = normalizeEffort(labelEffortRaw);
-      source = source || "label";
-    }
-  }
-
-  return {
-    model: pickedModel,
-    effort: pickedEffort,
-    source,
-  };
+  const { model, effort, source } = parseModelDirectiveDetailed({ texts, labels });
+  return { model, effort, source };
 }
 
 /**
@@ -269,7 +301,7 @@ export function resolveModelSelection({
   commentText = "",
   issueTitle = "",
   issueDescription = "",
-  issueLabels = [],
+  issueLabels = undefined,
   workflowFrontmatter = {},
   project = null,
   projectsConfig = null,
@@ -277,7 +309,7 @@ export function resolveModelSelection({
   existingSession = null,
   isResume = false,
 } = {}) {
-  const commentDirective = parseModelDirective({ texts: [commentText] });
+  const commentDirective = parseModelDirectiveDetailed({ texts: [commentText] });
   if (commentDirective.model) {
     return {
       model: commentDirective.model,
@@ -286,16 +318,27 @@ export function resolveModelSelection({
     };
   }
 
+  const hasLabelSnapshot = issueLabels !== undefined && issueLabels !== null;
+
   if (isResume) {
-    const labelDirective = parseModelDirective({ labels: issueLabels });
+    const labelDirective = hasLabelSnapshot
+      ? parseModelDirectiveDetailed({ labels: issueLabels })
+      : { model: "", effort: "", explicitEffort: "", source: null };
     const prevLabelModel = String(existingSession?.resolvedLabelModel || "").trim();
     const prevLabelEffort = normalizeEffort(existingSession?.resolvedLabelEffort);
-    const labelModelChanged = Boolean(
-      labelDirective.model && labelDirective.model !== prevLabelModel
-    );
-    const labelModelCleared = Boolean(!labelDirective.model && prevLabelModel);
-    const labelModelUnsetButFresh = Boolean(labelDirective.model && !prevLabelModel);
     const sessionFromComment = existingSession?.resolvedModelSource === "comment";
+    const labelModelChanged = Boolean(
+      hasLabelSnapshot && labelDirective.model && labelDirective.model !== prevLabelModel
+    );
+    const labelModelCleared = Boolean(
+      hasLabelSnapshot && !labelDirective.model && prevLabelModel && !sessionFromComment
+    );
+    const labelEffortCleared = Boolean(
+      hasLabelSnapshot && !labelDirective.explicitEffort && prevLabelEffort && !sessionFromComment
+    );
+    const labelModelUnsetButFresh = Boolean(
+      hasLabelSnapshot && labelDirective.model && !prevLabelModel
+    );
 
     const prevModel = String(existingSession?.resolvedModel || "").trim();
     const prevEffort = normalizeEffort(existingSession?.resolvedEffort);
@@ -309,15 +352,16 @@ export function resolveModelSelection({
       normalizeEffort(projectsConfig?.defaultEffort) ||
       normalizeEffort(launcherConfig?.defaultEffort);
 
-    const activeLabelEffort = labelModelCleared
+    const labelEffortValue = labelDirective.explicitEffort || labelDirective.effort;
+    const activeLabelEffort = labelModelCleared || labelEffortCleared
       ? ""
-      : labelDirective.effort && (labelDirective.effort !== prevLabelEffort || !sessionFromComment)
-        ? labelDirective.effort
+      : labelEffortValue && (labelEffortValue !== prevLabelEffort || !sessionFromComment)
+        ? labelEffortValue
         : "";
     const resumeEffort =
-      commentDirective.effort ||
+      commentDirective.explicitEffort ||
       activeLabelEffort ||
-      (labelModelCleared ? cfgEffort : "") ||
+      (labelModelCleared || labelEffortCleared ? cfgEffort : "") ||
       prevEffort ||
       cfgEffort;
 
@@ -326,8 +370,10 @@ export function resolveModelSelection({
       (labelModelChanged || labelModelUnsetButFresh || !sessionFromComment)
     ) {
       const targetEffort =
-        commentDirective.effort ||
-        (labelDirective.effort || resumeEffort);
+        commentDirective.explicitEffort ||
+        labelDirective.explicitEffort ||
+        labelDirective.effort ||
+        resumeEffort;
       const norm = normalizeModelSpec(labelDirective.model, targetEffort);
       return {
         model: norm.model,
@@ -336,18 +382,21 @@ export function resolveModelSelection({
       };
     }
 
-    if (labelModelCleared && cfgModel) {
-      const norm = normalizeModelSpec(cfgModel, resumeEffort);
-      return {
-        model: norm.model,
-        effort: norm.effort,
-        source: "default",
-      };
+    if (labelModelCleared) {
+      if (cfgModel) {
+        const norm = normalizeModelSpec(cfgModel, resumeEffort);
+        return {
+          model: norm.model,
+          effort: norm.effort,
+          source: "default",
+        };
+      }
+      return { model: "", effort: resumeEffort, source: resumeEffort ? "effort-only" : null };
     }
 
     if (prevModel) {
       const norm = normalizeModelSpec(prevModel, resumeEffort);
-      const source = commentDirective.effort
+      const source = commentDirective.explicitEffort
         ? "comment-effort+session"
         : activeLabelEffort && activeLabelEffort !== prevEffort
           ? "label-effort+session"
@@ -369,9 +418,9 @@ export function resolveModelSelection({
     return { model: "", effort: resumeEffort, source: resumeEffort ? "effort-only" : null };
   }
 
-  const issueDirective = parseModelDirective({
+  const issueDirective = parseModelDirectiveDetailed({
     texts: [issueTitle, issueDescription],
-    labels: issueLabels,
+    labels: issueLabels || [],
   });
 
   const fmModelRaw =
@@ -393,12 +442,13 @@ export function resolveModelSelection({
     typeof launcherConfig?.defaultEffort === "string" ? launcherConfig.defaultEffort.trim() : "";
 
   const chosenEffort =
-    commentDirective.effort ||
-    issueDirective.effort ||
+    commentDirective.explicitEffort ||
+    issueDirective.explicitEffort ||
     normalizeEffort(fmEffortRaw) ||
     normalizeEffort(projEffortRaw) ||
     normalizeEffort(cfgDefaultEffortRaw) ||
-    normalizeEffort(envDefaultEffortRaw);
+    normalizeEffort(envDefaultEffortRaw) ||
+    issueDirective.effort;
 
   const candidates = [
     { raw: issueDirective.model, source: issueDirective.source || "issue" },

@@ -18,9 +18,11 @@ import {
 import { SessionStore, TokenStore } from "./store.mjs";
 import { RemoteStreamWatcher } from "./watcher.mjs";
 import {
+  isAutomatedActor,
   parseAgentSessionEvent,
+  parseAndVerifySessionCallbackToken,
+  sanitizeOutgoingMentions,
   verifyLinearWebhook,
-  verifySessionCallbackToken,
 } from "./webhook.mjs";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -54,19 +56,30 @@ function readRawBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
+        settled = true;
         const err = new Error("Request body too large");
         err.statusCode = 413;
+        req.pause();
         reject(err);
-        req.destroy();
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -102,10 +115,25 @@ export function createBridgeServer({
   exchangeCodeFn = exchangeAuthorizationCode,
 }) {
   const seenGithubDeliveries = new Set();
+  const seenLinearDeliveries = new Set();
+  const rememberBounded = (set, key, max = 500) => {
+    if (!key) return true;
+    if (set.has(key)) return false;
+    set.add(key);
+    if (set.size > max) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    return true;
+  };
+  const knownAppUserIds = String(process.env.LINEAR_KNOWN_APP_USER_IDS || "")
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const server = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      const url = new URL(req.url || "/", "http://127.0.0.1");
 
       if (req.method === "GET" && url.pathname === "/health") {
         sendJson(res, 200, {
@@ -156,7 +184,8 @@ export function createBridgeServer({
 
         const code = url.searchParams.get("code");
         const state = url.searchParams.get("state");
-        if (!code || !state || !stateStore.consume(state)) {
+        const consumedState = state ? await stateStore.consume(state) : null;
+        if (!code || !state || !consumedState) {
           sendHtml(
             res,
             400,
@@ -209,15 +238,31 @@ export function createBridgeServer({
         req.method === "POST" &&
         (url.pathname === "/webhooks/linear" || url.pathname === "/oauth/callback/webhooks/linear")
       ) {
-        const deliveryId = req.headers["linear-delivery"] || "-";
+        const deliveryId = String(req.headers["linear-delivery"] || "").trim();
         const linearEventHeader = req.headers["linear-event"] || "-";
         const rawBody = await readRawBody(req);
+
+        const sigVerification = verifyLinearWebhook({
+          rawBody,
+          signatureHeader: req.headers["linear-signature"],
+          payload: null,
+          webhookSecret: config.linear.webhookSecret,
+          maxAgeMs: 0,
+        });
+        if (!sigVerification.ok) {
+          logger.warn?.(
+            `[webhook] ${sigVerification.status} rejected path=${url.pathname} reason="${sigVerification.reason}" delivery=${deliveryId || "-"} event=${linearEventHeader}`
+          );
+          sendJson(res, sigVerification.status, { ok: false, error: sigVerification.reason });
+          return;
+        }
+
         let payload;
         try {
           payload = JSON.parse(rawBody.toString("utf8"));
         } catch {
           logger.warn?.(
-            `[webhook] 400 Invalid JSON path=${url.pathname} delivery=${deliveryId} event=${linearEventHeader}`
+            `[webhook] 400 Invalid JSON path=${url.pathname} delivery=${deliveryId || "-"} event=${linearEventHeader}`
           );
           sendJson(res, 400, { ok: false, error: "Invalid JSON body" });
           return;
@@ -233,15 +278,27 @@ export function createBridgeServer({
 
         if (!verification.ok) {
           logger.warn?.(
-            `[webhook] ${verification.status} rejected path=${url.pathname} reason="${verification.reason}" delivery=${deliveryId} event=${linearEventHeader}`
+            `[webhook] ${verification.status} rejected path=${url.pathname} reason="${verification.reason}" delivery=${deliveryId || "-"} event=${linearEventHeader}`
           );
           sendJson(res, verification.status, { ok: false, error: verification.reason });
           return;
         }
 
+        if (deliveryId && !rememberBounded(seenLinearDeliveries, deliveryId)) {
+          sendJson(res, 200, { ok: true, accepted: false, duplicate: true });
+          return;
+        }
+
         const event = parseAgentSessionEvent(payload);
+        if (event && !event.isStopSignal && isAutomatedActor(event.triggerActor, knownAppUserIds)) {
+          logger.log?.(
+            `[webhook] 200 ignored non_human_actor session=${event.agentSessionId} delivery=${deliveryId || "-"}`
+          );
+          sendJson(res, 200, { ok: true, accepted: false, ignored: "non_human_actor" });
+          return;
+        }
         logger.log?.(
-          `[webhook] 200 accepted=${Boolean(event)} path=${url.pathname} type=${payload?.type || "-"} action=${payload?.action || "-"} session=${event?.agentSessionId || "-"} issue=${event?.issue?.identifier || "-"} delivery=${deliveryId}`
+          `[webhook] 200 accepted=${Boolean(event)} path=${url.pathname} type=${payload?.type || "-"} action=${payload?.action || "-"} session=${event?.agentSessionId || "-"} issue=${event?.issue?.identifier || "-"} delivery=${deliveryId || "-"}`
         );
         // Respond 200 immediately to obey Linear's 5-second webhook timeout.
         sendJson(res, 200, { ok: true, accepted: Boolean(event) });
@@ -344,10 +401,12 @@ export function createBridgeServer({
           const authHeader = String(req.headers.authorization || "");
           const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
           const token = bearerMatch ? bearerMatch[1].trim() : "";
-          if (
-            !token ||
-            !verifySessionCallbackToken({ agentSessionId, token, secret: callbackSecret })
-          ) {
+          const tokenCheck = parseAndVerifySessionCallbackToken({
+            agentSessionId,
+            token,
+            secret: callbackSecret,
+          });
+          if (!token || !tokenCheck.valid) {
             logger.warn?.(`[callback] 401 rejected session=${agentSessionId}`);
             sendJson(res, 401, { ok: false, error: "Unauthorized session callback token" });
             return;
@@ -359,6 +418,16 @@ export function createBridgeServer({
               ok: false,
               stopped: true,
               error: "Session has been stopped",
+            });
+            return;
+          }
+          const currentTurnSeq = Number(existingSession?.turnSeq || 0);
+          if (tokenCheck.turnSeq && currentTurnSeq > tokenCheck.turnSeq) {
+            sendJson(res, 409, {
+              ok: false,
+              staleTurn: true,
+              terminal: true,
+              error: `Stale callback turn (${tokenCheck.turnSeq} < ${currentTurnSeq})`,
             });
             return;
           }
@@ -386,6 +455,18 @@ export function createBridgeServer({
             sendJson(res, 400, {
               ok: false,
               error: `Invalid activity type "${type}"`,
+            });
+            return;
+          }
+          if (
+            existingSession?.status === "awaiting_clarification" &&
+            (type === "thought" || type === "action")
+          ) {
+            sendJson(res, 409, {
+              ok: false,
+              terminal: true,
+              status: existingSession.status,
+              error: `Session is awaiting clarification; late ${type} activity rejected`,
             });
             return;
           }
@@ -428,6 +509,9 @@ export function createBridgeServer({
 
           let mergedExternalUrls;
           const sessionPatch = {};
+          if (typeof payload.prBranch === "string" && payload.prBranch.trim()) {
+            sessionPatch.prBranch = payload.prBranch.trim();
+          }
           if (urlAdditions.length > 0) {
             const baseUrls =
               Array.isArray(existingSession?.externalUrls) &&
@@ -451,17 +535,27 @@ export function createBridgeServer({
             mergedExternalUrls !== undefined ||
             payload.summary !== undefined
           ) {
-            await linearClient.updateAgentSession({
-              id: agentSessionId,
-              plan: payload.plan,
-              externalUrls: mergedExternalUrls,
-              summary: payload.summary,
-            });
+            try {
+              await linearClient.updateAgentSession({
+                id: agentSessionId,
+                plan: payload.plan,
+                externalUrls: mergedExternalUrls,
+                summary: payload.summary,
+              });
+            } catch (err) {
+              logger.warn?.(
+                `[callback] updateAgentSession warning session=${agentSessionId}: ${err.message}`
+              );
+            }
           }
 
+          const sanitizedContent =
+            typeof content.body === "string"
+              ? { ...content, body: sanitizeOutgoingMentions(content.body) }
+              : content;
           const act = await linearClient.createAgentActivity({
             agentSessionId,
-            content,
+            content: sanitizedContent,
             ephemeral: typeof payload.ephemeral === "boolean" ? payload.ephemeral : undefined,
           });
 
@@ -472,13 +566,19 @@ export function createBridgeServer({
             thought: "active",
             action: "active",
           };
-          sessionStore.upsert(agentSessionId, {
-            ...sessionPatch,
-            status: statusMap[type],
-            lastActivityType: type,
-          });
+          const latestSession = sessionStore.get(agentSessionId);
+          if (latestSession?.status !== "stopped") {
+            sessionStore.upsert(agentSessionId, {
+              ...sessionPatch,
+              status: statusMap[type],
+              lastActivityType: type,
+              ...(type === "response" ? { completionSource: "callback" } : {}),
+            });
+          } else if (Object.keys(sessionPatch).length > 0) {
+            sessionStore.upsert(agentSessionId, sessionPatch);
+          }
           watcher?.noteExternalActivity(agentSessionId);
-          if (type === "response" || type === "error") {
+          if (type === "response" || type === "error" || type === "elicitation") {
             watcher?.stop(agentSessionId);
           }
 

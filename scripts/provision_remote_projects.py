@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import ctypes
 import errno
 import fcntl
 import json
@@ -22,6 +23,43 @@ import termios
 import time
 import unicodedata
 from pathlib import Path
+
+PR_SET_PDEATHSIG = 1
+
+
+class TerminationRequested(BaseException):
+    """Raised immediately on SIGTERM/SIGINT so PTY context managers unwind and kill child PGIDs."""
+
+
+def install_termination_handlers() -> None:
+    """Install signal handlers that unwind blocking PTY loops into cleanup handlers."""
+
+    def _handle_term(signum: int, _frame) -> None:
+        raise TerminationRequested(f"Received signal {signum}")
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+
+
+def make_pty_child_preexec(slave_fd: int, parent_pid: int):
+    """Create a preexec_fn that gives `agy` a real controlling TTY and Linux PDEATHSIG."""
+
+    def _preexec() -> None:
+        os.setsid()
+        try:
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        except OSError:
+            pass
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL(None)
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+                if os.getppid() != parent_pid:
+                    os._exit(1)
+            except Exception:
+                pass
+
+    return _preexec
 
 USING_CLOUD_PROJECT_RE = re.compile(
     r'Using cloud project "([^"]+)" \(id=([0-9a-f-]+)\)', re.IGNORECASE
@@ -54,6 +92,7 @@ class MiniTerm:
         self.scrollback: list[str] = []
         self.r = 0
         self.c = 0
+        self._pending_wrap = False
         self._saved_cursor = (0, 0)
         self.partial = ""
         self._last_char = " "
@@ -87,29 +126,51 @@ class MiniTerm:
             self.grid[r][c + 1] = " "
         self.grid[r][c] = " "
 
+    def _newline(self) -> None:
+        self._pending_wrap = False
+        if self.r < self.rows - 1:
+            self.r += 1
+        else:
+            self._scroll_up(1)
+
     def _write_char(self, ch: str) -> None:
-        """Write one printable character respecting East Asian wide-character cell widths."""
+        """Write one printable character respecting East Asian wide widths and DECAWM auto-wrap."""
         width = _char_display_width(ch)
         if width == 0:
             return
         if not (0 <= self.r < self.rows and 0 <= self.c < self.cols):
             return
+        if self._pending_wrap:
+            self.c = 0
+            self._newline()
         self._last_char = ch
         if width == 2:
             if self.c == self.cols - 1:
                 self._clear_cell(self.r, self.c)
-                self.grid[self.r][self.c] = ch
-                self.c = min(self.cols - 1, self.c + 1)
+                self.c = 0
+                self._newline()
+            if self.cols == 1:
+                self._clear_cell(self.r, 0)
+                self.grid[self.r][0] = ch
+                self._pending_wrap = True
                 return
             self._clear_cell(self.r, self.c)
             self._clear_cell(self.r, self.c + 1)
             self.grid[self.r][self.c] = ch
             self.grid[self.r][self.c + 1] = ""
-            self.c = min(self.cols - 1, self.c + 2)
+            if self.c + 2 >= self.cols:
+                self.c = self.cols - 1
+                self._pending_wrap = True
+            else:
+                self.c += 2
             return
         self._clear_cell(self.r, self.c)
         self.grid[self.r][self.c] = ch
-        self.c = min(self.cols - 1, self.c + 1)
+        if self.c + 1 >= self.cols:
+            self.c = self.cols - 1
+            self._pending_wrap = True
+        else:
+            self.c += 1
 
     def feed(self, text: str) -> None:
         s = self.partial + text
@@ -124,40 +185,49 @@ class MiniTerm:
                     break
                 nxt = s[i + 1]
                 if nxt == "[":
-                    m = re.match(r"\x1b\[([0-9;?=<>\s]*)([A-Za-z@`])", s[i:])
+                    m = re.match(r"\x1b\[([0-9;:?=<>\s!\"#$%&'()*+,-./]*)([A-Za-z@`~])", s[i:])
                     if not m:
-                        if n - i < 32:
+                        if n - i < 64:
                             self.partial = s[i:]
                             break
                         i += 2
                         continue
                     params, cmd = m.group(1), m.group(2)
+                    clean_params = params.lstrip("?><=")
+                    raw_parts = clean_params.split(";") if clean_params else []
                     nums = [int(x) for x in re.findall(r"\d+", params)]
                     if cmd in ("H", "f"):
-                        self.r = max(
-                            0, min(self.rows - 1, (nums[0] - 1 if len(nums) >= 1 else 0))
-                        )
-                        self.c = max(
-                            0, min(self.cols - 1, (nums[1] - 1 if len(nums) >= 2 else 0))
-                        )
+                        row_val = int(raw_parts[0]) if len(raw_parts) >= 1 and raw_parts[0].isdigit() else 1
+                        col_val = int(raw_parts[1]) if len(raw_parts) >= 2 and raw_parts[1].isdigit() else 1
+                        self.r = max(0, min(self.rows - 1, row_val - 1))
+                        self.c = max(0, min(self.cols - 1, col_val - 1))
+                        self._pending_wrap = False
                     elif cmd == "A":
                         self.r = max(0, self.r - (nums[0] if nums else 1))
+                        self._pending_wrap = False
                     elif cmd == "B":
                         self.r = min(self.rows - 1, self.r + (nums[0] if nums else 1))
+                        self._pending_wrap = False
                     elif cmd == "C":
                         self.c = min(self.cols - 1, self.c + (nums[0] if nums else 1))
+                        self._pending_wrap = False
                     elif cmd == "D":
                         self.c = max(0, self.c - (nums[0] if nums else 1))
+                        self._pending_wrap = False
                     elif cmd == "E":
                         self.r = min(self.rows - 1, self.r + (nums[0] if nums else 1))
                         self.c = 0
+                        self._pending_wrap = False
                     elif cmd == "F":
                         self.r = max(0, self.r - (nums[0] if nums else 1))
                         self.c = 0
+                        self._pending_wrap = False
                     elif cmd == "G":
                         self.c = max(0, min(self.cols - 1, (nums[0] - 1 if nums else 0)))
+                        self._pending_wrap = False
                     elif cmd == "d":
                         self.r = max(0, min(self.rows - 1, (nums[0] - 1 if nums else 0)))
+                        self._pending_wrap = False
                     elif cmd == "h":
                         if params.startswith("?") and any(
                             p in ("1049", "1047", "47") for p in params[1:].split(";")
@@ -166,7 +236,9 @@ class MiniTerm:
                             self.scrollback.clear()
                             self.r = 0
                             self.c = 0
+                            self._pending_wrap = False
                     elif cmd == "J":
+                        self._pending_wrap = False
                         mode = nums[0] if nums else 0
                         if mode in (2, 3):
                             self.grid = [[" "] * self.cols for _ in range(self.rows)]
@@ -183,6 +255,7 @@ class MiniTerm:
                             for col in range(0, min(self.c + 1, self.cols)):
                                 self._clear_cell(self.r, col)
                     elif cmd == "K":
+                        self._pending_wrap = False
                         mode = nums[0] if nums else 0
                         if mode == 0:
                             for col in range(self.c, self.cols):
@@ -235,6 +308,7 @@ class MiniTerm:
                         if not params:
                             self.r = max(0, min(self.rows - 1, self._saved_cursor[0]))
                             self.c = max(0, min(self.cols - 1, self._saved_cursor[1]))
+                            self._pending_wrap = False
                     elif cmd == "P":
                         count = nums[0] if nums else 1
                         end_col = min(self.cols, self.c + count)
@@ -260,8 +334,13 @@ class MiniTerm:
                         i = end + 1
                     else:
                         i = end2 + 2
+                elif nxt in ("(", ")", "*", "+"):
+                    if i + 2 >= n:
+                        self.partial = s[i:]
+                        break
+                    i += 3
                 elif nxt == "M":
-                    # Reverse Index (RI): move cursor up one row, scrolling down if at top.
+                    self._pending_wrap = False
                     if self.r > 0:
                         self.r -= 1
                     else:
@@ -273,23 +352,23 @@ class MiniTerm:
                 elif nxt == "8":
                     self.r = max(0, min(self.rows - 1, self._saved_cursor[0]))
                     self.c = max(0, min(self.cols - 1, self._saved_cursor[1]))
+                    self._pending_wrap = False
                     i += 2
                 else:
                     i += 2
             elif ch == "\r":
                 self.c = 0
+                self._pending_wrap = False
                 i += 1
             elif ch == "\t":
-                # Standard VT100 8-column tab stop cursor advance (non-destructive).
+                self._pending_wrap = False
                 self.c = min(self.cols - 1, ((self.c // 8) + 1) * 8)
                 i += 1
             elif ch == "\n":
-                if self.r < self.rows - 1:
-                    self.r += 1
-                else:
-                    self._scroll_up(1)
+                self._newline()
                 i += 1
             elif ch == "\b":
+                self._pending_wrap = False
                 self.c = max(0, self.c - 1)
                 i += 1
             elif ord(ch) >= 32:
@@ -305,9 +384,13 @@ class MiniTerm:
             if line.strip()
         ]
 
+    def viewport_lines(self) -> list[str]:
+        """Return only the current visible viewport grid rows (excluding historical scrollback)."""
+        return ["".join(row).rstrip() for row in self.grid]
+
     def raw_lines(self) -> list[str]:
         """Return scrollback + grid rows preserving internal blank lines for paragraph reconstruction."""
-        grid_rows = ["".join(row).rstrip() for row in self.grid]
+        grid_rows = self.viewport_lines()
         if self.scrollback:
             return [*self.scrollback, *grid_rows]
         return grid_rows
@@ -316,24 +399,50 @@ class MiniTerm:
         return "\n".join(self.lines())
 
 
-def terminate_process_group(pid: int) -> None:
+def terminate_process_group(proc_or_pid: subprocess.Popen[bytes] | int) -> None:
+    """Terminate the entire child process group without stealing Popen's waitpid status."""
+    proc = proc_or_pid if isinstance(proc_or_pid, subprocess.Popen) else None
+    pid = proc.pid if proc is not None else int(proc_or_pid)
+
+    def _pgid_alive() -> bool:
+        try:
+            os.killpg(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
     try:
         os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         return
-    deadline = time.monotonic() + 2.0
+
+    deadline = time.monotonic() + 1.5
     while time.monotonic() < deadline:
-        try:
-            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
-            if waited_pid == pid:
-                return
-        except ChildProcessError:
+        leader_done = False
+        if proc is not None:
+            leader_done = proc.poll() is not None
+        else:
+            try:
+                waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                leader_done = waited_pid == pid
+            except ChildProcessError:
+                leader_done = True
+        if leader_done and not _pgid_alive():
             return
-        time.sleep(0.1)
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        return
+        time.sleep(0.08)
+
+    if _pgid_alive():
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def read_log_safe(log_path: Path) -> str:
@@ -360,45 +469,66 @@ class PtySession:
         self.rows = rows
         self.cols = cols
         self.max_scrollback = max_scrollback
-        self.log_path = Path(tempfile.gettempdir()) / (
-            f"agy_provision_{os.getpid()}_{time.monotonic_ns()}.log"
-        )
+        fd, tmp_log = tempfile.mkstemp(prefix="agy_pty_", suffix=".log")
+        os.close(fd)
+        self.log_path = Path(tmp_log)
         self.master_fd = -1
         self.proc: subprocess.Popen[bytes] | None = None
         self.term = MiniTerm(rows=rows, cols=cols, max_scrollback=max_scrollback)
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def __enter__(self) -> "PtySession":
-        if self.log_path.exists():
-            self.log_path.unlink()
-        cmd = [self.agy_bin, "--log-file", str(self.log_path), "--remote-agent", *self.extra_args]
+        extra_args = list(self.extra_args)
+        disable_g1 = os.environ.get("AGY_DISABLE_G1_CREDITS", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if disable_g1 and "--settings" not in extra_args:
+            extra_args.extend(["--settings", '{"useG1Credits":false}'])
+        cmd = [self.agy_bin, "--log-file", str(self.log_path), "--remote-agent", *extra_args]
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
         env.setdefault("COLORTERM", "truecolor")
+        env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
         mfd, sfd = pty.openpty()
-        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
-        os.set_blocking(mfd, False)
-        self.master_fd = mfd
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=self.cwd,
-            stdin=sfd,
-            stdout=sfd,
-            stderr=sfd,
-            env=env,
-            start_new_session=True,
-            close_fds=True,
-        )
+        try:
+            fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+            os.set_blocking(mfd, False)
+            self.master_fd = mfd
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=self.cwd,
+                stdin=sfd,
+                stdout=sfd,
+                stderr=sfd,
+                env=env,
+                preexec_fn=make_pty_child_preexec(sfd, os.getpid()),
+                close_fds=True,
+            )
+        except BaseException:
+            try:
+                os.close(mfd)
+            except OSError:
+                pass
+            self.master_fd = -1
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+            self.log_path.unlink(missing_ok=True)
+            raise
         os.close(sfd)
         return self
 
     def __exit__(self, *_exc) -> None:
-        if self.proc is not None and self.proc.poll() is None:
-            terminate_process_group(self.proc.pid)
-            try:
-                self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        if self.proc is not None:
+            terminate_process_group(self.proc)
+            if self.proc.poll() is None:
+                try:
+                    self.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
         if self.master_fd >= 0:
             try:
                 os.close(self.master_fd)
@@ -407,54 +537,72 @@ class PtySession:
             self.master_fd = -1
         self.log_path.unlink(missing_ok=True)
 
+    def _drain_readable(self) -> bool:
+        """Read available PTY bytes; return True if EOF/EIO (slave closed)."""
+        chunks = []
+        eof_seen = False
+        while True:
+            try:
+                data = os.read(self.master_fd, 65536)
+                if not data:
+                    eof_seen = True
+                    break
+                if b"\x1b[6n" in data:
+                    for _ in range(data.count(b"\x1b[6n")):
+                        try:
+                            os.write(self.master_fd, b"\x1b[1;1R")
+                        except OSError:
+                            break
+                if b"\x1b[5n" in data:
+                    try:
+                        os.write(self.master_fd, b"\x1b[0n")
+                    except OSError:
+                        pass
+                chunks.append(data)
+                if len(data) < 65536:
+                    break
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                if exc.errno == errno.EIO:
+                    eof_seen = True
+                    break
+                raise
+        if chunks:
+            self.term.feed(self._utf8_decoder.decode(b"".join(chunks), final=False))
+        return eof_seen
+
     def pump(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             remaining = max(0.0, deadline - time.monotonic())
             rlist, _, _ = select.select([self.master_fd], [], [], min(0.1, remaining))
             if rlist:
-                chunks = []
-                while True:
-                    try:
-                        data = os.read(self.master_fd, 65536)
-                        if not data:
-                            break
-                        if b"\x1b[6n" in data:
-                            for _ in range(data.count(b"\x1b[6n")):
-                                try:
-                                    os.write(self.master_fd, b"\x1b[1;1R")
-                                except OSError:
-                                    break
-                        if b"\x1b[5n" in data:
-                            try:
-                                os.write(self.master_fd, b"\x1b[0n")
-                            except OSError:
-                                pass
-                        chunks.append(data)
-                        if len(data) < 65536:
-                            break
-                    except OSError as exc:
-                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EIO):
-                            break
-                        raise
-                if chunks:
-                    self.term.feed(self._utf8_decoder.decode(b"".join(chunks), final=False))
+                if self._drain_readable():
+                    return
 
     def send_bytes(self, data: bytes) -> None:
         view = memoryview(data)
         sent = 0
+        deadline = time.monotonic() + max(5.0, len(view) / 1024.0 + 5.0)
         while sent < len(view):
-            _, wlist, _ = select.select([], [self.master_fd], [], 2.0)
-            if not wlist:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError("Timed out writing to PTY")
-            try:
-                n = os.write(self.master_fd, view[sent:])
-                sent += n
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    self.pump(0.05)
-                    continue
-                raise
+            rlist, wlist, _ = select.select(
+                [self.master_fd], [self.master_fd], [], min(0.2, remaining)
+            )
+            if rlist:
+                self._drain_readable()
+            if wlist:
+                try:
+                    n = os.write(self.master_fd, view[sent : sent + 256])
+                    sent += n
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        time.sleep(0.02)
+                        continue
+                    raise
 
     def wait_log(self, pattern: str, timeout: float = 30.0) -> str:
         deadline = time.monotonic() + timeout
@@ -471,7 +619,7 @@ class PtySession:
 
 def probe_remote_project(agy_bin: str, project_name: str, cwd: str) -> str | None:
     """Return canonical cloud project UUID if `project_name` resolves without fallback, else None."""
-    with PtySession(agy_bin=agy_bin, cwd=cwd, extra_args=["--project", project_name]) as sess:
+    with PtySession(agy_bin=agy_bin, cwd=cwd, extra_args=[f"--project={project_name}"]) as sess:
         log_txt = sess.wait_log(r"(Using cloud project|Cloud project .* not found)", timeout=30.0)
         sess.pump(0.5)
         log_txt = read_log_safe(sess.log_path)
@@ -525,8 +673,13 @@ def create_remote_project(
     github_repo: str,
 ) -> dict:
     """Create one Antigravity Remote Project linked to `github_repo` and verify its UUID."""
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$", project_name):
+        raise ValueError(f"Unsafe remote project name: {project_name!r}")
     parent_tmp = Path(tempfile.mkdtemp(prefix="agy-proj-"))
-    proj_dir = parent_tmp / project_name
+    proj_dir = (parent_tmp / project_name).resolve()
+    if proj_dir.parent != parent_tmp.resolve():
+        shutil.rmtree(parent_tmp, ignore_errors=True)
+        raise ValueError(f"Path traversal blocked for project name: {project_name!r}")
     proj_dir.mkdir(parents=True, exist_ok=True)
     try:
         existing_id = probe_remote_project(agy_bin, project_name, str(proj_dir))
@@ -728,6 +881,7 @@ def create_remote_project(
 
 
 def main() -> int:
+    install_termination_handlers()
     parser = argparse.ArgumentParser(
         description="Provision Antigravity Remote Projects linked to GitHub repositories"
     )

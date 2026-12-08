@@ -3,6 +3,34 @@ import crypto from "node:crypto";
 const LINEAR_AUTHORIZE_URL = "https://linear.app/oauth/authorize";
 const LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+const TOKEN_HTTP_TIMEOUT_MS = 15_000;
+const TOKEN_LOCK_TTL_MS = 15_000;
+const TOKEN_LOCK_WAIT_ATTEMPTS = 8;
+const TOKEN_LOCK_WAIT_MS = 150;
+
+const sharedInflightRefreshes = new Map();
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function resolveRefreshMarginMs(stored) {
+  const ttlMs = Number(stored?.expiresInMs || 0);
+  if (Number.isFinite(ttlMs) && ttlMs > 0) {
+    return Math.min(TOKEN_REFRESH_MARGIN_MS, Math.max(5_000, Math.floor(ttlMs / 2)));
+  }
+  return TOKEN_REFRESH_MARGIN_MS;
+}
+
+function isTokenFresh(stored, nowMs) {
+  if (!stored?.accessToken) {
+    return false;
+  }
+  if (!stored.expiresAt) {
+    return true;
+  }
+  return stored.expiresAt - nowMs > resolveRefreshMarginMs(stored);
+}
 
 /**
  * Build Linear OAuth2 install URL requesting `actor=app` identity.
@@ -70,6 +98,10 @@ export class OAuthStateStore {
 }
 
 async function postTokenForm(params, fetchImpl = fetch) {
+  const signal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(TOKEN_HTTP_TIMEOUT_MS)
+      : undefined;
   const response = await fetchImpl(LINEAR_TOKEN_URL, {
     method: "POST",
     headers: {
@@ -77,6 +109,7 @@ async function postTokenForm(params, fetchImpl = fetch) {
       Accept: "application/json",
     },
     body: new URLSearchParams(params).toString(),
+    ...(signal ? { signal } : {}),
   });
 
   const text = await response.text();
@@ -154,14 +187,16 @@ export async function fetchClientCredentialsToken({
 
 function normalizeTokenRecord(raw, { authMode, previousRefreshToken = null, nowMs }) {
   const expiresInSec = Number(raw.expires_in);
-  const expiresAt =
-    Number.isFinite(expiresInSec) && expiresInSec > 0 ? nowMs + expiresInSec * 1000 : null;
+  const expiresInMs =
+    Number.isFinite(expiresInSec) && expiresInSec > 0 ? expiresInSec * 1000 : null;
+  const expiresAt = expiresInMs ? nowMs + expiresInMs : null;
   return {
     accessToken: raw.access_token,
     refreshToken: raw.refresh_token ?? previousRefreshToken ?? null,
     tokenType: raw.token_type || "Bearer",
     scope: raw.scope || "",
     expiresAt,
+    ...(expiresInMs ? { expiresInMs } : {}),
     authMode,
     actor: "app",
     updatedAt: new Date(nowMs).toISOString(),
@@ -172,12 +207,24 @@ function normalizeTokenRecord(raw, { authMode, previousRefreshToken = null, nowM
  * Manages persisted Linear app-actor tokens and automatic single-flight refreshes.
  */
 export class LinearTokenManager {
-  constructor({ linearConfig, tokenStore, fetchImpl = fetch, nowFn = Date.now }) {
+  constructor({
+    linearConfig,
+    tokenStore,
+    fetchImpl = fetch,
+    nowFn = Date.now,
+    sharedLockKey = "",
+  }) {
     this.linearConfig = linearConfig;
     this.tokenStore = tokenStore;
     this.fetchImpl = (...args) => fetchImpl(...args);
     this.nowFn = nowFn;
+    this.sharedLockKey = String(sharedLockKey || "").trim();
     this._inflightRefresh = null;
+  }
+
+  async _loadStored() {
+    const loaded = this.tokenStore.load();
+    return loaded && typeof loaded.then === "function" ? await loaded : loaded;
   }
 
   hasToken() {
@@ -193,37 +240,99 @@ export class LinearTokenManager {
       authMode: "oauth",
       nowMs: this.nowFn(),
     });
-    return await this.tokenStore.save(record);
+    return await this.tokenStore.save(record, { force: true });
   }
 
-  async getAccessToken({ forceRefresh = false } = {}) {
-    if (this._inflightRefresh) {
-      return this._inflightRefresh;
+  async getAccessToken({ forceRefresh = false, failedToken = "" } = {}) {
+    const sharedKey = this.sharedLockKey;
+    const inflight = sharedKey ? sharedInflightRefreshes.get(sharedKey) : this._inflightRefresh;
+    if (inflight) {
+      return inflight;
     }
 
-    const loaded = this.tokenStore.load();
-    const stored =
-      loaded && typeof loaded.then === "function" ? await loaded : loaded;
+    const stored = await this._loadStored();
     const now = this.nowFn();
-    const isFresh =
-      stored?.accessToken &&
-      (!stored.expiresAt || stored.expiresAt - now > TOKEN_REFRESH_MARGIN_MS);
+    const fresh = isTokenFresh(stored, now);
 
-    if (!forceRefresh && isFresh) {
+    if (!forceRefresh && fresh) {
+      return stored.accessToken;
+    }
+    if (forceRefresh && failedToken && stored?.accessToken && stored.accessToken !== failedToken && fresh) {
       return stored.accessToken;
     }
 
-    if (this._inflightRefresh) {
-      return this._inflightRefresh;
+    const existingInflight = sharedKey
+      ? sharedInflightRefreshes.get(sharedKey)
+      : this._inflightRefresh;
+    if (existingInflight) {
+      return existingInflight;
     }
 
-    this._inflightRefresh = this._refreshOrFetch(stored, forceRefresh).finally(() => {
-      this._inflightRefresh = null;
+    const promise = this._refreshWithCoordination(stored, forceRefresh, failedToken).finally(() => {
+      if (sharedKey) {
+        if (sharedInflightRefreshes.get(sharedKey) === promise) {
+          sharedInflightRefreshes.delete(sharedKey);
+        }
+      } else if (this._inflightRefresh === promise) {
+        this._inflightRefresh = null;
+      }
     });
-    return this._inflightRefresh;
+
+    if (sharedKey) {
+      sharedInflightRefreshes.set(sharedKey, promise);
+    } else {
+      this._inflightRefresh = promise;
+    }
+    return promise;
   }
 
-  async _refreshOrFetch(stored, forceRefresh) {
+  async _refreshWithCoordination(initialStored, forceRefresh, failedToken) {
+    let lockOwner = null;
+    const supportsDistLock =
+      typeof this.tokenStore?.acquireRefreshLock === "function" &&
+      typeof this.tokenStore?.releaseRefreshLock === "function";
+
+    if (supportsDistLock) {
+      const ownerId = crypto.randomBytes(12).toString("hex");
+      for (let attempt = 0; attempt < TOKEN_LOCK_WAIT_ATTEMPTS; attempt += 1) {
+        const acquired = await this.tokenStore.acquireRefreshLock(ownerId, TOKEN_LOCK_TTL_MS);
+        if (acquired) {
+          lockOwner = ownerId;
+          break;
+        }
+        await sleepMs(TOKEN_LOCK_WAIT_MS);
+        const reloaded = await this._loadStored();
+        const now = this.nowFn();
+        const rotated =
+          reloaded?.accessToken &&
+          reloaded.accessToken !== initialStored?.accessToken &&
+          (!failedToken || reloaded.accessToken !== failedToken);
+        if (rotated && isTokenFresh(reloaded, now)) {
+          return reloaded.accessToken;
+        }
+      }
+    }
+
+    try {
+      const latestStored = supportsDistLock ? await this._loadStored() : initialStored;
+      const now = this.nowFn();
+      const fresh = isTokenFresh(latestStored, now);
+      const alreadyRotated =
+        latestStored?.accessToken &&
+        latestStored.accessToken !== initialStored?.accessToken &&
+        (!failedToken || latestStored.accessToken !== failedToken);
+      if (fresh && (!forceRefresh || alreadyRotated)) {
+        return latestStored.accessToken;
+      }
+      return await this._refreshOrFetch(latestStored, forceRefresh, failedToken);
+    } finally {
+      if (lockOwner) {
+        await this.tokenStore.releaseRefreshLock(lockOwner).catch(() => {});
+      }
+    }
+  }
+
+  async _refreshOrFetch(stored, forceRefresh, failedToken = "") {
     const { clientId, clientSecret, oauthScopes, authMode } = this.linearConfig;
     const now = this.nowFn();
 
@@ -233,19 +342,33 @@ export class LinearTokenManager {
           "Cannot refresh Linear OAuth token without LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET"
         );
       }
-      const raw = await refreshAccessToken({
-        clientId,
-        clientSecret,
-        refreshToken: stored.refreshToken,
-        fetchImpl: this.fetchImpl,
-      });
-      const updated = normalizeTokenRecord(raw, {
-        authMode: "oauth",
-        previousRefreshToken: stored.refreshToken,
-        nowMs: now,
-      });
-      await this.tokenStore.save(updated);
-      return updated.accessToken;
+      try {
+        const raw = await refreshAccessToken({
+          clientId,
+          clientSecret,
+          refreshToken: stored.refreshToken,
+          fetchImpl: this.fetchImpl,
+        });
+        const updated = normalizeTokenRecord(raw, {
+          authMode: "oauth",
+          previousRefreshToken: stored.refreshToken,
+          nowMs: now,
+        });
+        await this.tokenStore.save(updated);
+        return updated.accessToken;
+      } catch (err) {
+        if (err?.status === 400 || err?.status === 401) {
+          const reloaded = await this._loadStored();
+          const rotated =
+            reloaded?.accessToken &&
+            reloaded.accessToken !== stored.accessToken &&
+            (!failedToken || reloaded.accessToken !== failedToken);
+          if (rotated && (!reloaded.expiresAt || reloaded.expiresAt > this.nowFn())) {
+            return reloaded.accessToken;
+          }
+        }
+        throw err;
+      }
     }
 
     if (authMode === "client_credentials") {

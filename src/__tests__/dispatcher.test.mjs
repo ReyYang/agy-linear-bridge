@@ -427,16 +427,17 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       issue: { id: "iss-101", identifier: "ENG-101", title: "Test handoff" },
     });
 
-    const expectedToken = createSessionCallbackToken({
+    const expectedTurn1Token = createSessionCallbackToken({
       agentSessionId: "ase-handoff-1",
       secret: "test-wh-secret",
+      turnSeq: 1,
     });
     assert.equal(launches.length, 1);
     assert.match(
       launches[0].prompt,
       /https:\/\/bridge\.example\.com\/api\/sessions\/ase-handoff-1\/activity/
     );
-    assert.ok(launches[0].prompt.includes(`Authorization: Bearer ${expectedToken}`));
+    assert.ok(launches[0].prompt.includes(`Authorization: Bearer ${expectedTurn1Token}`));
     assert.equal(activities.length, 1);
     assert.equal(activities[0].content.type, "thought");
     assert.equal(activities[0].ephemeral, true);
@@ -450,9 +451,14 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       issue: { id: "iss-101", identifier: "ENG-101" },
       comment: { body: "Add an extra constraint" },
     });
+    const expectedTurn2Token = createSessionCallbackToken({
+      agentSessionId: "ase-handoff-1",
+      secret: "test-wh-secret",
+      turnSeq: 2,
+    });
     assert.equal(resumes.length, 1);
     assert.ok(resumes[0].prompt.startsWith("Add an extra constraint\n\n> Callback "));
-    assert.ok(resumes[0].prompt.includes(expectedToken));
+    assert.ok(resumes[0].prompt.includes(expectedTurn2Token));
     assert.equal(activities.length, 2);
     assert.equal(activities.at(-1).content.type, "thought");
     assert.equal(activities.at(-1).ephemeral, true);
@@ -468,11 +474,21 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
     });
     assert.equal(unauth.status, 401);
 
+    const staleTurnRes = await fetch(`${baseLocal}/api/sessions/ase-handoff-1/activity`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${expectedTurn1Token}`,
+      },
+      body: JSON.stringify({ type: "response", body: "Late Turn 1 response" }),
+    });
+    assert.equal(staleTurnRes.status, 409);
+
     const badType = await fetch(`${baseLocal}/api/sessions/ase-handoff-1/activity`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${expectedToken}`,
+        Authorization: `Bearer ${expectedTurn2Token}`,
       },
       body: JSON.stringify({ type: "bogus", body: "x" }),
     });
@@ -482,7 +498,7 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${expectedToken}`,
+        Authorization: `Bearer ${expectedTurn2Token}`,
       },
       body: JSON.stringify({ type: "thought", body: "Running unit tests in cloud" }),
     });
@@ -493,7 +509,7 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${expectedToken}`,
+        Authorization: `Bearer ${expectedTurn2Token}`,
       },
       body: JSON.stringify({ type: "elicitation", body: "Please confirm migration strategy?" }),
     });
@@ -504,7 +520,7 @@ test("EventDispatcher handoff mode keeps session active via thought and callback
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${expectedToken}`,
+        Authorization: `Bearer ${expectedTurn2Token}`,
       },
       body: JSON.stringify({
         type: "response",
