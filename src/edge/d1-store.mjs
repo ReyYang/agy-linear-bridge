@@ -749,6 +749,36 @@ export class D1BridgeStore {
       .run();
   }
 
+  async hasPendingWorkJobForSession(agentSessionId, { excludeJobId = null } = {}) {
+    if (!agentSessionId) return false;
+    await ensureEdgeSchema(this.db);
+    if (excludeJobId) {
+      const row = await this.db
+        .prepare(
+          `SELECT id FROM runner_jobs
+           WHERE agent_session_id = ?
+             AND id != ?
+             AND kind != 'stop_session'
+             AND status = 'pending'
+           LIMIT 1`
+        )
+        .bind(String(agentSessionId), String(excludeJobId))
+        .first();
+      return Boolean(row?.id);
+    }
+    const row = await this.db
+      .prepare(
+        `SELECT id FROM runner_jobs
+         WHERE agent_session_id = ?
+           AND kind != 'stop_session'
+           AND status = 'pending'
+         LIMIT 1`
+      )
+      .bind(String(agentSessionId))
+      .first();
+    return Boolean(row?.id);
+  }
+
   async getJob(jobId) {
     if (!jobId) return null;
     await ensureEdgeSchema(this.db);

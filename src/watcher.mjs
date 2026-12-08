@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
+import { SESSION_STATUS } from "./session-state.mjs";
 
 const BEARER_TOKEN_RE =
   /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{8,}/gi;
@@ -81,7 +82,7 @@ export class RemoteStreamWatcher {
   }
 
   _isSessionActive(agentSessionId) {
-    return this.sessionStore?.get(agentSessionId)?.status === "active";
+    return this.sessionStore?.get(agentSessionId)?.status === SESSION_STATUS.ACTIVE;
   }
 
   _watcherSettings() {

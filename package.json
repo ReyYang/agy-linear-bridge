@@ -24,6 +24,7 @@
     "edge:deploy": "cf deploy",
     "edge:seed": "node src/cli.mjs edge-seed",
     "test": "node --test src/__tests__/*.test.mjs",
+    "smoke": "node scripts/smoke_e2e.mjs",
     "verify-identity": "node src/cli.mjs verify-identity",
     "route-test": "node src/cli.mjs route-test",
     "setup:tunnel": "bash scripts/setup-tunnel.sh",

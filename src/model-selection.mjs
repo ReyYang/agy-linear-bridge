@@ -166,6 +166,116 @@ export function normalizeModelSpec(rawModel, rawEffort = "") {
   return { model: spec, effort };
 }
 
+const BRACKET_DIRECTIVE_RE = /(?<!\!)\[([^\]]{2,160})\](?![(\[])/g;
+const SHORTHAND_EXEC_ALIASES = new Set([
+  "mac",
+  "local",
+  "local-cli",
+  "local_cli",
+  "remote",
+  "remote-agent",
+  "agy-remote",
+  "agyremote",
+  "cloud",
+  "ace",
+  "local-bridge",
+]);
+
+function parseShorthandBracket(inside) {
+  // Collapse whitespace around ':' or '=' so `exec: local` / `neon : high` stays a single token.
+  const normalized = String(inside || "")
+    .trim()
+    .replace(/\s*([:=])\s*/g, "$1");
+  if (!normalized) {
+    return null;
+  }
+  const tokens = normalized
+    .split(/[\s,;]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 6) {
+    return null;
+  }
+
+  let rawModel = "";
+  let rawEffort = "";
+  let execution = "";
+  let hasNonEffortToken = false;
+
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+
+    const keyedModel = token.match(/^model[:=]([A-Za-z0-9._-]+)$/i);
+    if (keyedModel?.[1] && normalizeModelSpec(keyedModel[1]).model) {
+      if (!rawModel) rawModel = keyedModel[1];
+      hasNonEffortToken = true;
+      continue;
+    }
+
+    const keyedEffort = token.match(/^effort[:=](low|medium|high|xhigh|max)$/i);
+    if (keyedEffort?.[1]) {
+      if (!rawEffort) rawEffort = normalizeEffort(keyedEffort[1]);
+      hasNonEffortToken = true;
+      continue;
+    }
+
+    const keyedExec = token.match(/^(?:exec|execution)[:=]([A-Za-z0-9._-]+)$/i);
+    if (keyedExec?.[1]) {
+      const exec = normalizeExecutionSpec(keyedExec[1]);
+      if (exec) {
+        if (!execution) execution = exec;
+        hasNonEffortToken = true;
+        continue;
+      }
+      return null;
+    }
+
+    // Bare execution shorthand: [mac], [local], [remote], [cloud]
+    if (SHORTHAND_EXEC_ALIASES.has(lower)) {
+      const exec = normalizeExecutionSpec(lower);
+      if (exec) {
+        if (!execution) execution = exec;
+        hasNonEffortToken = true;
+        continue;
+      }
+    }
+
+    // Model+effort shorthand: [neon:high], [opus:medium], [hydrogen:xhigh]
+    const colonPair = token.match(/^([A-Za-z0-9._-]+)[:=](low|medium|high|xhigh|max)$/i);
+    if (colonPair?.[1] && colonPair?.[2] && normalizeModelSpec(colonPair[1]).model) {
+      if (!rawModel) rawModel = colonPair[1];
+      if (!rawEffort) rawEffort = normalizeEffort(colonPair[2]);
+      hasNonEffortToken = true;
+      continue;
+    }
+
+    // Bare model shorthand: [opus], [sonnet], [neon], [neon-high], [gemini-4-neon-high]
+    if (normalizeModelSpec(token).model) {
+      if (!rawModel) rawModel = token;
+      hasNonEffortToken = true;
+      continue;
+    }
+
+    // Bare effort token (only valid when paired with a model/exec token in the same bracket)
+    const bareEffort = normalizeEffort(lower);
+    if (bareEffort) {
+      if (!rawEffort) rawEffort = bareEffort;
+      continue;
+    }
+
+    // Any unrecognized prose word disqualifies the entire bracket from shorthand parsing
+    // so titles like "[Fix mac build]" or "[WIP local test]" never false-trigger.
+    return null;
+  }
+
+  // Prevent bare priority brackets like "[high] Fix crash" from overriding reasoning effort.
+  if (!hasNonEffortToken) {
+    return null;
+  }
+
+  return { rawModel, rawEffort, execution };
+}
+
 function parseSingleTextDirectiveRaw(text) {
   const cleaned = stripFencedCode(text);
   if (!cleaned.trim()) {
@@ -175,9 +285,10 @@ function parseSingleTextDirectiveRaw(text) {
   let rawModel = "";
   let rawEffort = "";
 
-  // Match bracketed directives: [model: opus], [model: opus] [effort: low], [model: hydrogen, effort: xhigh]
-  const bracketRe = /\[([^\]]{2,160})\]/g;
-  for (const match of cleaned.matchAll(bracketRe)) {
+  // Match bracketed directives:
+  // - Explicit keyed: [model: opus], [model: opus] [effort: low], [model: hydrogen, effort: xhigh]
+  // - Shorthand: [opus], [neon:high], [neon-high], [mac, neon:high]
+  for (const match of cleaned.matchAll(BRACKET_DIRECTIVE_RE)) {
     const inside = match[1];
     if (!rawModel) {
       const modelPair = inside.match(
@@ -191,6 +302,13 @@ function parseSingleTextDirectiveRaw(text) {
       const effortPair = inside.match(/\beffort\s*[:=]\s*(low|medium|high|xhigh|max)\b/i);
       if (effortPair?.[1]) {
         rawEffort = effortPair[1];
+      }
+    }
+    if (!rawModel || !rawEffort) {
+      const short = parseShorthandBracket(inside);
+      if (short) {
+        if (!rawModel && short.rawModel) rawModel = short.rawModel;
+        if (!rawEffort && short.rawEffort) rawEffort = short.rawEffort;
       }
     }
     if (rawModel && rawEffort) {
@@ -535,8 +653,7 @@ function parseSingleExecutionTextDirective(text) {
     return "";
   }
 
-  const bracketRe = /\[([^\]]{2,160})\]/g;
-  for (const match of cleaned.matchAll(bracketRe)) {
+  for (const match of cleaned.matchAll(BRACKET_DIRECTIVE_RE)) {
     const inside = match[1];
     const execPair = inside.match(/\b(?:exec|execution)\s*[:=]\s*([A-Za-z0-9._-]+)\b/i);
     if (execPair?.[1]) {
@@ -544,6 +661,10 @@ function parseSingleExecutionTextDirective(text) {
       if (normalized) {
         return normalized;
       }
+    }
+    const short = parseShorthandBracket(inside);
+    if (short?.execution) {
+      return short.execution;
     }
   }
 

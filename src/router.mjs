@@ -181,7 +181,7 @@ export function matchProjectDeterministically(issueContext, projectsConfig) {
 
   const linearProject = issueContext.project || null;
   if (linearProject?.id) {
-    const byId = projects.find((p) => p.linear.projectIds.includes(linearProject.id));
+    const byId = projects.find((p) => (p.linear?.projectIds || []).includes(linearProject.id));
     if (byId) {
       return { project: byId, matchedBy: "projectId" };
     }
@@ -190,7 +190,7 @@ export function matchProjectDeterministically(issueContext, projectsConfig) {
   if (linearProject?.slugId) {
     const slugNeedle = String(linearProject.slugId).trim().toLowerCase();
     const bySlug = projects.find((p) =>
-      p.linear.projectSlugs.some((slug) => String(slug).trim().toLowerCase() === slugNeedle)
+      (p.linear?.projectSlugs || []).some((slug) => String(slug).trim().toLowerCase() === slugNeedle)
     );
     if (bySlug) {
       return { project: bySlug, matchedBy: "projectSlug" };
@@ -200,7 +200,7 @@ export function matchProjectDeterministically(issueContext, projectsConfig) {
   if (linearProject?.name) {
     const needle = linearProject.name.trim().toLowerCase();
     const byName = projects.find((p) =>
-      p.linear.projectNames.some((name) => name.toLowerCase() === needle)
+      (p.linear?.projectNames || []).some((name) => String(name).toLowerCase() === needle)
     );
     if (byName) {
       return { project: byName, matchedBy: "projectName" };
@@ -210,7 +210,7 @@ export function matchProjectDeterministically(issueContext, projectsConfig) {
   const labelNames = extractLabelNames(issueContext.labels).map((name) => name.toLowerCase());
   if (labelNames.length > 0) {
     const labelMatches = projects.filter((p) =>
-      p.linear.labels.some((lbl) => labelNames.includes(lbl.toLowerCase()))
+      (p.linear?.labels || []).some((lbl) => labelNames.includes(String(lbl).toLowerCase()))
     );
     if (labelMatches.length === 1) {
       return { project: labelMatches[0], matchedBy: "label" };
@@ -223,7 +223,7 @@ export function matchProjectDeterministically(issueContext, projectsConfig) {
   const teamKey = issueContext.team?.key ? String(issueContext.team.key).trim() : "";
   if (!hasExplicitLinearProject(issueContext) && teamKey) {
     const teamMatches = projects.filter((p) =>
-      p.linear.teamKeys.some((key) => key.toLowerCase() === teamKey.toLowerCase())
+      (p.linear?.teamKeys || []).some((key) => String(key).toLowerCase() === teamKey.toLowerCase())
     );
     if (teamMatches.length === 1) {
       return { project: teamMatches[0], matchedBy: "teamKey" };
@@ -240,8 +240,8 @@ function buildRoutingPrompt({ issueContext, promptContext, projectsConfig }) {
     description: p.description,
     githubRepo: p.githubRepo || "",
     execution: p.execution || "remote",
-    linearTeams: p.linear.teamKeys,
-    linearProjects: p.linear.projectNames,
+    linearTeams: p.linear?.teamKeys || [],
+    linearProjects: p.linear?.projectNames || [],
   }));
 
   const issueSummary = {

@@ -1,202 +1,51 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import fs from "node:fs";
-import http from "node:http";
-import https from "node:https";
 import os from "node:os";
-import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { ensureProjectProvisioned } from "./auto-provision.mjs";
-import { getProjectsConfig, parseDotEnv } from "./config.mjs";
+import { getProjectsConfig } from "./config.mjs";
+import {
+  EdgeLinearProxy,
+  makeTimeoutSignal,
+  RunnerSessionMirror,
+} from "./edge-proxy.mjs";
 import {
   buildDispatchPrompt,
   buildFollowUpPrompt,
   buildGitHubFeedbackPrompt,
   RemoteAgentLauncher,
 } from "./launcher.mjs";
+import {
+  assertAllowedLocalCwd,
+  assertAllowedRemoteProject,
+  executeLocalBridge,
+  executeLocalCli,
+  extractLocalPrMetadata,
+  loadLocalBridgeConfig,
+  postJsonLongTimeout,
+  resolveDefaultLocalBridgeEnvPaths,
+  resolveLocalTimeoutSec,
+} from "./local-executor.mjs";
 import { HindsightMemoryClient, resolveMemoryBank } from "./memory.mjs";
 import {
   parseModelDirective,
   resolveExecutionSelection,
   resolveModelSelection,
-  shouldPassEffortFlag,
 } from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
+import {
+  isLocalExecutionMode,
+  isStoppedStatus,
+  SESSION_STATUS,
+} from "./session-state.mjs";
 import { extractPromptAnchors, RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
 
-function getEnvDeniedPathPatterns() {
-  return String(process.env.LOCAL_DENIED_PATH_PATTERNS || "")
-    .split(/[,\s]+/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-}
-
-function tryRealPath(targetPath) {
-  const abs = path.resolve(String(targetPath || "").trim());
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    const trailing = [];
-    let cur = abs;
-    while (true) {
-      const parent = path.dirname(cur);
-      if (parent === cur) {
-        return abs;
-      }
-      trailing.unshift(path.basename(cur));
-      cur = parent;
-      try {
-        const realAncestor = fs.realpathSync(cur);
-        return path.join(realAncestor, ...trailing);
-      } catch {
-        // continue walking up
-      }
-    }
-  }
-}
-
-export function resolveLocalTimeoutSec(
-  project = {},
-  projectsConfig = null,
-  fallbackSec = 3600
-) {
-  const candidates = [project?.localTimeoutSec, projectsConfig?.defaultLocalTimeoutSec];
-  for (const raw of candidates) {
-    if (raw === undefined || raw === null || raw === "") {
-      continue;
-    }
-    const n = Number(raw);
-    if (!Number.isFinite(n) || n < 0) {
-      continue;
-    }
-    if (n === 0) {
-      return 0;
-    }
-    return Math.max(30, Math.round(n));
-  }
-  return fallbackSec;
-}
-
-/**
- * Validate that a local execution directory stays strictly inside configured personal
- * allowlisted roots and never matches company/forbidden repository patterns.
- */
-export function assertAllowedLocalCwd(cwd, projectsConfig = null) {
-  const rawCwd = String(cwd || "").trim();
-  if (!rawCwd) {
-    throw new Error("Local execution blocked: missing localCwd");
-  }
-  const resolvedCwd = tryRealPath(rawCwd);
-  const lowerCwd = resolvedCwd.toLowerCase();
-
-  const configuredDenied = Array.isArray(projectsConfig?.deniedPathPatterns)
-    ? projectsConfig.deniedPathPatterns
-    : [];
-  const deniedPatterns = [...getEnvDeniedPathPatterns(), ...configuredDenied]
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-  for (const pat of deniedPatterns) {
-    if (lowerCwd.includes(pat)) {
-      throw new Error(`Local execution blocked: cwd matches restricted pattern "${pat}"`);
-    }
-  }
-
-  const roots = (Array.isArray(projectsConfig?.allowedLocalRoots)
-    ? projectsConfig.allowedLocalRoots
-    : []
-  )
-    .map((r) => String(r || "").trim())
-    .filter(Boolean)
-    .map(tryRealPath);
-
-  if (roots.length === 0) {
-    throw new Error("Local execution blocked: allowedLocalRoots is empty");
-  }
-
-  const withinRoot = roots.some((root) => {
-    const rel = path.relative(root, resolvedCwd);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-  });
-  if (!withinRoot) {
-    throw new Error(
-      `Local execution blocked: cwd "${resolvedCwd}" is outside allowedLocalRoots`
-    );
-  }
-  return resolvedCwd;
-}
-
-/**
- * Validate that a project dispatched to Remote Agent never references denied repository patterns.
- */
-export function assertAllowedRemoteProject(project, projectsConfig = null) {
-  const candidates = [project?.githubRepo, project?.key, project?.name]
-    .map((v) => String(v || "").trim().toLowerCase())
-    .filter(Boolean);
-  const configuredDenied = Array.isArray(projectsConfig?.deniedPathPatterns)
-    ? projectsConfig.deniedPathPatterns
-    : [];
-  const deniedPatterns = [...getEnvDeniedPathPatterns(), ...configuredDenied]
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-  for (const cand of candidates) {
-    for (const pat of deniedPatterns) {
-      if (cand.includes(pat)) {
-        throw new Error(`Remote execution blocked: project matches restricted pattern "${pat}"`);
-      }
-    }
-  }
-}
-
-function isPlainJsonObject(val) {
-  return Boolean(val && typeof val === "object" && !Array.isArray(val));
-}
-
-function parseAgyJsonOutput(stdoutText) {
-  const text = String(stdoutText || "").trim();
-  if (!text) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(text);
-    return isPlainJsonObject(parsed) ? parsed : null;
-  } catch {
-    const lines = text.split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(trimmed);
-          if (isPlainJsonObject(parsed)) return parsed;
-        } catch {
-          try {
-            const multi = JSON.parse(lines.slice(i).join("\n").trim());
-            if (isPlainJsonObject(multi)) return multi;
-          } catch {
-            // continue scanning backwards
-          }
-        }
-      }
-    }
-  }
-  return null;
-}
-
-const MAX_LOCAL_CLI_STDOUT_CHARS = 4 * 1024 * 1024;
-const MAX_LOCAL_CLI_STDERR_CHARS = 64 * 1024;
-
-function appendCapped(existing, chunk, maxChars) {
-  if (!chunk) return existing;
-  const combined = existing + chunk;
-  if (combined.length <= maxChars) return combined;
-  return combined.slice(combined.length - maxChars);
-}
-
-function makeTimeoutSignal(ms) {
-  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-    ? AbortSignal.timeout(ms)
-    : undefined;
-}
+export {
+  assertAllowedLocalCwd,
+  assertAllowedRemoteProject,
+  EdgeLinearProxy,
+  resolveDefaultLocalBridgeEnvPaths,
+  resolveLocalTimeoutSec,
+};
 
 function sleepRunner(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -221,163 +70,8 @@ function resolveRunnerIntervalMs(value, fallback, minMs = 500) {
 }
 
 /**
- * Resolve cross-platform default env file candidates for the local `agy` bridge.
- */
-export function resolveDefaultLocalBridgeEnvPaths({
-  platform = process.platform,
-  homeDir = os.homedir(),
-  envFile = process.env.LOCAL_AGY_BRIDGE_ENV_FILE,
-} = {}) {
-  const explicit = String(envFile || "").trim();
-  if (explicit) {
-    return [explicit];
-  }
-  const home = String(homeDir || "").trim();
-  if (platform === "darwin") {
-    return [
-      path.join(home, ".config", "openbot", "agy-bridge.env"),
-      path.join(home, "OpenBot", "Shared", "agy-bridge.env"),
-      path.join(home, ".agy-bridge.env"),
-    ];
-  }
-  return [
-    "/var/lib/openbot/OpenBot/Shared/agy-bridge.env",
-    ...(home
-      ? [
-          path.join(home, ".config", "openbot", "agy-bridge.env"),
-          path.join(home, "OpenBot", "Shared", "agy-bridge.env"),
-        ]
-      : []),
-  ];
-}
-
-/**
- * Lightweight in-memory session mirror so `RemoteStreamWatcher` operates identically on the Runner.
- */
-class RunnerSessionMirror {
-  constructor() {
-    this.map = new Map();
-  }
-
-  get(linearSessionId) {
-    return this.map.get(String(linearSessionId)) || null;
-  }
-
-  upsert(linearSessionId, patch = {}) {
-    const id = String(linearSessionId);
-    const now = new Date().toISOString();
-    const prev = this.map.get(id) || { linearSessionId: id, createdAt: now };
-    const next = { ...prev, ...patch, linearSessionId: id, updatedAt: now };
-    this.map.set(id, next);
-    return next;
-  }
-
-  list() {
-    return Array.from(this.map.values());
-  }
-
-  delete(linearSessionId) {
-    this.map.delete(String(linearSessionId));
-  }
-}
-
-/**
- * Proxies `RemoteStreamWatcher` Linear updates through the Cloudflare Edge Worker
- * so the local Runner never needs Linear OAuth tokens on disk.
- */
-export class EdgeLinearProxy {
-  constructor({ edgeBaseUrl, runnerSecret, sessionMirror, fetchImpl = fetch }) {
-    this.edgeBaseUrl = String(edgeBaseUrl || "").replace(/\/+$/, "");
-    this.runnerSecret = String(runnerSecret || "").trim();
-    this.sessionMirror = sessionMirror;
-    this._isDefaultFetch = fetchImpl === fetch;
-    this.fetchImpl = (...args) => fetchImpl(...args);
-  }
-
-  async _postSessionUpdate(agentSessionId, payload) {
-    const signal = makeTimeoutSignal(25_000);
-    const res = await this.fetchImpl(
-      `${this.edgeBaseUrl}/api/runner/sessions/${encodeURIComponent(agentSessionId)}/activity`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${this.runnerSecret}`,
-        },
-        body: JSON.stringify(payload),
-        ...(signal ? { signal } : {}),
-      }
-    );
-    if (res.status === 409) {
-      let errData = null;
-      try {
-        errData = await res.json();
-      } catch {
-        errData = null;
-      }
-      if (!errData || typeof errData !== "object") {
-        return { ok: false };
-      }
-      const nextStatus = errData.terminal ? errData.status || "complete" : "stopped";
-      this.sessionMirror?.upsert(agentSessionId, { status: nextStatus });
-      return {
-        ok: false,
-        stopped: Boolean(errData.stopped || !errData.terminal),
-        terminal: Boolean(errData.terminal),
-      };
-    }
-    if (!res.ok) {
-      const txt = await res.text().catch(() => "");
-      throw new Error(`Edge proxy HTTP ${res.status}: ${txt}`);
-    }
-    return res.json();
-  }
-
-  async createAgentActivity({ agentSessionId, content, ephemeral }) {
-    const mirroredTextHash =
-      content?.type === "response" && typeof content.body === "string" && content.body.trim()
-        ? createHash("sha256").update(content.body.trim(), "utf8").digest("hex")
-        : "";
-    const sessionPatch =
-      content?.type === "response"
-        ? {
-            status: "complete",
-            lastActivityType: "response",
-            completionSource: "watcher",
-            ...(mirroredTextHash ? { lastMirroredTextHash: mirroredTextHash } : {}),
-          }
-        : undefined;
-    const out = await this._postSessionUpdate(agentSessionId, {
-      activity: { content, ephemeral },
-      ...(sessionPatch ? { sessionPatch } : {}),
-    });
-    return {
-      success: Boolean(out?.ok),
-      ...(out?.stopped ? { stopped: true } : {}),
-      ...(out?.terminal ? { terminal: true } : {}),
-      agentActivity: out?.agentActivityId ? { id: out.agentActivityId } : null,
-    };
-  }
-
-  async updateAgentSession({ id, externalUrls, plan, summary }) {
-    const mirrored = this.sessionMirror?.get(id);
-    const sessionPatch = {};
-    if (externalUrls !== undefined) sessionPatch.externalUrls = externalUrls;
-    if (mirrored?.prUrl) {
-      sessionPatch.prUrl = mirrored.prUrl;
-      sessionPatch.prRepo = mirrored.prRepo;
-      sessionPatch.prNumber = mirrored.prNumber;
-    }
-    const out = await this._postSessionUpdate(id, {
-      sessionUpdate: { externalUrls, plan, summary },
-      ...(Object.keys(sessionPatch).length > 0 ? { sessionPatch } : {}),
-    });
-    return { success: Boolean(out?.ok) };
-  }
-}
-
-/**
- * Zero-port outbound Runner that polls jobs from the Cloudflare Edge Gateway and spawns `agy --remote-agent`.
+ * Zero-port outbound Runner that polls jobs from the Cloudflare Edge Gateway and
+ * executes either cloud Remote Agents (`agy --remote-agent`) or local Mac CLI (`agy -p`).
  */
 export class EdgeRunner {
   constructor({
@@ -401,8 +95,7 @@ export class EdgeRunner {
       ""
     );
     this.runnerSecret = String(config.edge?.runnerSecret || "").trim();
-    this.runnerId =
-      config.edge?.runnerId || `${os.hostname()}-${process.pid}`;
+    this.runnerId = config.edge?.runnerId || `${os.hostname()}-${process.pid}`;
     this.targets =
       Array.isArray(config.edge?.targets) && config.edge.targets.length > 0
         ? config.edge.targets
@@ -487,7 +180,7 @@ export class EdgeRunner {
     await Promise.allSettled(Array.from(this.activeJobs.values()));
   }
 
-  _getActiveWatchedSessionIds() {
+  _getActiveWatcherSessionIds() {
     const ids = new Set();
     if (this.watcher?.active instanceof Map) {
       for (const sid of this.watcher.active.keys()) {
@@ -495,13 +188,21 @@ export class EdgeRunner {
       }
     } else {
       for (const s of this.sessionMirror.list()) {
-        if (s.status === "active") ids.add(s.linearSessionId);
+        if (s.status === SESSION_STATUS.ACTIVE && !isLocalExecutionMode(s.execution)) {
+          ids.add(s.linearSessionId);
+        }
       }
     }
-    for (const sid of this.activeLocalJobs.keys()) {
-      ids.add(sid);
-    }
     return Array.from(ids);
+  }
+
+  _getActiveLocalSessionIds() {
+    return Array.from(this.activeLocalJobs.keys());
+  }
+
+  // Alias preserved for any internal callers/tests inspecting watcher session IDs.
+  _getActiveWatchedSessionIds() {
+    return this._getActiveWatcherSessionIds();
   }
 
   _hydrateActiveSessions(activeSessions) {
@@ -512,40 +213,35 @@ export class EdgeRunner {
     for (const sess of activeSessions) {
       const sid = String(sess?.linearSessionId || "").trim();
       const convId = String(sess?.agyConversationId || "").trim();
-      if (!sid || !convId || sess?.execution === "local" || sess?.execution === "local-cli") {
+      if (!sid || !convId || isLocalExecutionMode(sess?.execution)) {
         continue;
       }
       if (this.watcher?.active instanceof Map && this.watcher.active.has(sid)) {
         continue;
       }
       const existing = this.sessionMirror.get(sid);
-      if (existing && existing.status === "stopped") {
-        const localMs = Date.parse(existing.updatedAt || "");
-        const remoteMs = Date.parse(sess.updatedAt || "");
-        if (!Number.isFinite(remoteMs) || (Number.isFinite(localMs) && localMs >= remoteMs)) {
-          continue;
-        }
+      if (isStoppedStatus(existing?.status)) {
+        continue;
       }
-      const hadExisting = Boolean(existing);
-      this.sessionMirror.upsert(sid, { ...sess, status: "active" });
+      this.sessionMirror.upsert(sid, {
+        ...sess,
+        status: SESSION_STATUS.ACTIVE,
+      });
       const isResumeTurn = Boolean(
-        sess.lastMirroredTextHash || sess.lastPromptAnchor || Number(sess.turnSeq || 0) > 1
+        sess.lastMirroredTextHash ||
+          sess.lastPromptAnchor ||
+          Number(sess.turnSeq || 0) > 1 ||
+          sess.completionSource
       );
-      const started = this.watcher.start({
+      this.watcher.start({
         agentSessionId: sid,
         conversationId: convId,
         issueIdentifier: sess.issueIdentifier || "",
         isResume: isResumeTurn,
         previousTextHash: sess.lastMirroredTextHash || "",
-        promptAnchor: sess.lastPromptAnchor || "",
-        promptTail: sess.lastPromptTail || "",
+        ...(sess.lastPromptAnchor ? { promptAnchor: sess.lastPromptAnchor } : {}),
+        ...(sess.lastPromptTail ? { promptTail: sess.lastPromptTail } : {}),
       });
-      if (started === false) {
-        if (!hadExisting) {
-          this.sessionMirror.delete(sid);
-        }
-        continue;
-      }
       hydrated += 1;
     }
     return hydrated;
@@ -559,7 +255,7 @@ export class EdgeRunner {
       return await this.workflowLoader.load(project);
     } catch (err) {
       this.logger.warn?.(
-        `[runner] Failed loading WORKFLOW.md for project=${project?.key || "-"}: ${err.message}`
+        `[runner] WORKFLOW.md load failed for project=${project.key || project.name || "unknown"}: ${err.message}`
       );
       return null;
     }
@@ -586,7 +282,8 @@ export class EdgeRunner {
     }
 
     const projectsConfig = getProjectsConfig(this.config);
-    const activeSessionIds = this._getActiveWatchedSessionIds();
+    const activeWatcherSessionIds = this._getActiveWatcherSessionIds();
+    const activeLocalSessionIds = this._getActiveLocalSessionIds();
 
     const maxConcurrent = this._maxConcurrentJobs();
     const availableSlots = Math.max(0, maxConcurrent - this.activeJobs.size);
@@ -606,7 +303,9 @@ export class EdgeRunner {
         activeJobIds,
         activeWatchers: this.watcher.activeCount(),
         projectsCount: projectsConfig.projects.length,
-        activeSessionIds,
+        activeSessionIds: activeWatcherSessionIds,
+        activeWatcherSessionIds,
+        activeLocalSessionIds,
         ...(requestHydration
           ? {
               hydrateActiveSessions: true,
@@ -637,14 +336,25 @@ export class EdgeRunner {
       }
     }
 
+    // Stop remote watchers whose Edge session finished or stopped (never cancels activeLocalJobs).
     for (const stopId of Array.isArray(data.stopWatcherSessionIds)
       ? data.stopWatcherSessionIds
       : []) {
-      this.sessionMirror.upsert(stopId, { status: "complete" });
+      if (!this.activeLocalJobs.has(stopId)) {
+        this.sessionMirror.upsert(stopId, { status: SESSION_STATUS.COMPLETE });
+      }
       this.watcher.stop(stopId);
-      const activeLocal = this.activeLocalJobs.get(stopId);
+    }
+
+    // Cancel in-flight local jobs ONLY when Edge explicitly confirms user-initiated `stopped`.
+    for (const stopLocalId of Array.isArray(data.stopLocalSessionIds)
+      ? data.stopLocalSessionIds
+      : []) {
+      this.sessionMirror.upsert(stopLocalId, { status: SESSION_STATUS.STOPPED });
+      this.watcher.stop(stopLocalId);
+      const activeLocal = this.activeLocalJobs.get(stopLocalId);
       if (activeLocal) {
-        activeLocal.cancel("Session no longer active on Edge");
+        activeLocal.cancel("Session stopped on Edge");
       }
     }
 
@@ -697,9 +407,8 @@ export class EdgeRunner {
         payload?.event?.action === "prompted" &&
         session?.agyConversationId) ||
         (kind === "github_feedback" && session?.agyConversationId)) &&
-        session?.execution !== "local" &&
-        session?.execution !== "local-cli" &&
-        (payload?.preserveActiveOnFailure === true || session?.status === "active")
+        !isLocalExecutionMode(session?.execution) &&
+        (payload?.preserveActiveOnFailure === true || session?.status === SESSION_STATUS.ACTIVE)
     );
     try {
       if (kind === "stop_session") {
@@ -707,7 +416,7 @@ export class EdgeRunner {
         return;
       }
 
-      if (session?.status === "stopped") {
+      if (isStoppedStatus(session?.status)) {
         await this._reportJobComplete(jobId, {
           status: "completed",
           agentSessionId,
@@ -715,10 +424,10 @@ export class EdgeRunner {
         return;
       }
 
-      if (agentSessionId && session && session.status !== "stopped") {
+      if (agentSessionId && session && !isStoppedStatus(session.status)) {
         this.sessionMirror.upsert(agentSessionId, session);
-      } else if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
-        this.sessionMirror.upsert(agentSessionId, { status: "queued" });
+      } else if (agentSessionId && isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)) {
+        this.sessionMirror.upsert(agentSessionId, { status: SESSION_STATUS.QUEUED });
       }
 
       if (kind === "dispatch_linear") {
@@ -751,7 +460,7 @@ export class EdgeRunner {
       }
       if (
         err?.code === "LOCAL_STOPPED" ||
-        this.sessionMirror.get(agentSessionId)?.status === "stopped"
+        isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)
       ) {
         this.logger.info?.(
           `[runner] Job ${jobId} (${kind}) stopped for session=${agentSessionId}: ${err.message}`
@@ -777,7 +486,7 @@ export class EdgeRunner {
           agentSessionId,
           lastError: err.message,
           preserveActiveSession: true,
-          sessionPatch: { status: "active", lastError: err.message },
+          sessionPatch: { status: SESSION_STATUS.ACTIVE, lastError: err.message },
           linearActivity: {
             content: { type: "thought", body: warningBody },
           },
@@ -788,17 +497,19 @@ export class EdgeRunner {
         if (
           !completeResp?.sessionStopped &&
           !completeResp?.sessionAlreadyTerminal &&
-          this.sessionMirror.get(agentSessionId)?.status !== "stopped" &&
+          !isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status) &&
           payload?.sessionCallback &&
           session?.agyConversationId
         ) {
           this.sessionMirror.upsert(agentSessionId, {
             ...session,
-            status: "active",
+            status: SESSION_STATUS.ACTIVE,
             lastError: err.message,
           });
           const isResumeTurn = Boolean(
-            session.lastMirroredTextHash || session.lastPromptAnchor || Number(session.turnSeq || 0) > 1
+            session.lastMirroredTextHash ||
+              session.lastPromptAnchor ||
+              Number(session.turnSeq || 0) > 1
           );
           this.watcher.start({
             agentSessionId,
@@ -816,9 +527,12 @@ export class EdgeRunner {
         status: "failed",
         agentSessionId,
         lastError: err.message,
-        sessionPatch: { status: "error", lastError: err.message },
+        sessionPatch: { status: SESSION_STATUS.ERROR, lastError: err.message },
         linearActivity: {
-          content: { type: "error", body: `❌ Runner execution failed: ${err.message}` },
+          content: {
+            type: "error",
+            body: `❌ Runner failed to execute job: ${err.message}`,
+          },
         },
       }).catch((reportErr) => {
         this.logger.error?.(`[runner] Failed reporting job failure: ${reportErr.message}`);
@@ -827,7 +541,7 @@ export class EdgeRunner {
   }
 
   async _handleStopJob(jobId, agentSessionId, payload) {
-    this.sessionMirror.upsert(agentSessionId, { status: "stopped" });
+    this.sessionMirror.upsert(agentSessionId, { status: SESSION_STATUS.STOPPED });
     this.watcher.stop(agentSessionId);
 
     const activeLocal = this.activeLocalJobs.get(agentSessionId);
@@ -862,9 +576,7 @@ export class EdgeRunner {
 
     if (isFollowUp && existing?.execution === "local") {
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
-      const comment = event.promptBody
-        ? { body: event.promptBody }
-        : event.comment || null;
+      const comment = event.promptBody ? { body: event.promptBody } : event.comment || null;
       const prompt = buildFollowUpPrompt({
         issueIdentifier,
         branchName: existing.suggestedBranchName || "",
@@ -891,15 +603,18 @@ export class EdgeRunner {
       });
 
       const convId = localResult.conversationId || existing.agyConversationId;
+      const prMeta = extractLocalPrMetadata(localResult.response, existing?.externalUrls);
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
         sessionPatch: {
           execution: "local",
           agyConversationId: convId,
-          status: "complete",
+          ...(prMeta ? prMeta : {}),
+          status: SESSION_STATUS.COMPLETE,
           lastError: null,
         },
+        ...(prMeta?.externalUrls ? { sessionUpdate: { externalUrls: prMeta.externalUrls } } : {}),
         linearActivity: {
           content: {
             type: "response",
@@ -916,9 +631,7 @@ export class EdgeRunner {
         projectsConfig.projects.find((p) => p.key === existing.projectKey) ||
         matchProjectDeterministically(issueContext, projectsConfig)?.project ||
         null;
-      const comment = event.promptBody
-        ? { body: event.promptBody }
-        : event.comment || null;
+      const comment = event.promptBody ? { body: event.promptBody } : event.comment || null;
       const prompt = buildFollowUpPrompt({
         issueIdentifier,
         branchName: existing.suggestedBranchName || "",
@@ -953,6 +666,7 @@ export class EdgeRunner {
       });
 
       const convId = localResult.conversationId || existing.agyConversationId;
+      const prMeta = extractLocalPrMetadata(localResult.response, existing?.externalUrls);
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
@@ -964,9 +678,11 @@ export class EdgeRunner {
           ...(modelChoice.source ? { resolvedModelSource: modelChoice.source } : {}),
           resolvedLabelModel: labelSnapshot.model || "",
           resolvedLabelEffort: labelSnapshot.effort || "",
-          status: "complete",
+          ...(prMeta ? prMeta : {}),
+          status: SESSION_STATUS.COMPLETE,
           lastError: null,
         },
+        ...(prMeta?.externalUrls ? { sessionUpdate: { externalUrls: prMeta.externalUrls } } : {}),
         linearActivity: {
           content: {
             type: "response",
@@ -983,9 +699,7 @@ export class EdgeRunner {
         projectsConfig.projects.find((p) => p.key === existing.projectKey) ||
         matchProjectDeterministically(issueContext, projectsConfig)?.project ||
         null;
-      const comment = event.promptBody
-        ? { body: event.promptBody }
-        : event.comment || null;
+      const comment = event.promptBody ? { body: event.promptBody } : event.comment || null;
       const prompt = buildFollowUpPrompt({
         issueIdentifier,
         branchName: existing.suggestedBranchName || "",
@@ -1007,7 +721,7 @@ export class EdgeRunner {
         isResume: true,
       });
 
-      if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      if (isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)) {
         await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
         return;
       }
@@ -1034,7 +748,7 @@ export class EdgeRunner {
         ...(launchResult.aceUvmId ? { aceUvmId: launchResult.aceUvmId } : {}),
         lastPromptAnchor: promptAnchor,
         lastPromptTail: promptTail,
-        status: sessionCallback ? "active" : "resumed",
+        status: sessionCallback ? SESSION_STATUS.ACTIVE : SESSION_STATUS.RESUMED,
         lastError: null,
       };
 
@@ -1057,7 +771,10 @@ export class EdgeRunner {
             }),
       });
 
-      if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+      if (
+        completeResp?.sessionStopped ||
+        isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)
+      ) {
         if (convId && typeof this.launcher.cancel === "function") {
           await this.launcher
             .cancel({ conversationId: convId, issueIdentifier: issueIdentifier || agentSessionId })
@@ -1066,11 +783,7 @@ export class EdgeRunner {
         return;
       }
 
-      if (
-        !completeResp?.sessionAlreadyTerminal &&
-        sessionCallback &&
-        convId
-      ) {
+      if (!completeResp?.sessionAlreadyTerminal && sessionCallback && convId) {
         this.sessionMirror.upsert(agentSessionId, { ...existing, ...sessionPatch });
         this.watcher.start({
           agentSessionId,
@@ -1112,7 +825,7 @@ export class EdgeRunner {
             issueId: issueContext?.id || event.issue?.id || null,
             issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
             execution: "local-cli",
-            status: "awaiting_clarification",
+            status: SESSION_STATUS.AWAITING_CLARIFICATION,
             lastError: null,
           },
           linearActivity: {
@@ -1154,9 +867,7 @@ export class EdgeRunner {
 
       const prompt = buildDispatchPrompt({
         issueContext,
-        comment: event.promptBody
-          ? { body: event.promptBody }
-          : event.comment || null,
+        comment: event.promptBody ? { body: event.promptBody } : event.comment || null,
         promptContext: event.promptContext,
         guidance: event.guidance,
         creator: event.creator,
@@ -1188,6 +899,7 @@ export class EdgeRunner {
         agentSessionId,
       });
 
+      const prMeta = extractLocalPrMetadata(localResult.response, existing?.externalUrls);
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
@@ -1209,9 +921,11 @@ export class EdgeRunner {
           ...(memoryBank ? { memoryBank } : {}),
           agyConversationId: localResult.conversationId || null,
           matchedBy: matched.matchedBy,
-          status: "complete",
+          ...(prMeta ? prMeta : {}),
+          status: SESSION_STATUS.COMPLETE,
           lastError: null,
         },
+        ...(prMeta?.externalUrls ? { sessionUpdate: { externalUrls: prMeta.externalUrls } } : {}),
         linearActivity: {
           content: {
             type: "response",
@@ -1253,9 +967,7 @@ export class EdgeRunner {
 
       const prompt = buildDispatchPrompt({
         issueContext,
-        comment: event.promptBody
-          ? { body: event.promptBody }
-          : event.comment || null,
+        comment: event.promptBody ? { body: event.promptBody } : event.comment || null,
         promptContext: event.promptContext,
         guidance: event.guidance,
         creator: event.creator,
@@ -1285,6 +997,7 @@ export class EdgeRunner {
         agentSessionId,
       });
 
+      const prMeta = extractLocalPrMetadata(localResult.response, existing?.externalUrls);
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
@@ -1302,10 +1015,12 @@ export class EdgeRunner {
           resolvedMode: resolvedLocalMode,
           ...(memoryBank ? { memoryBank } : {}),
           agyConversationId: localResult.conversationId || null,
-          matchedBy: matchedEntry ? "defaultExecution:local+matched" : "defaultExecution:local",
-          status: "complete",
+          matchedBy: matched?.matchedBy || "local-default",
+          ...(prMeta ? prMeta : {}),
+          status: SESSION_STATUS.COMPLETE,
           lastError: null,
         },
+        ...(prMeta?.externalUrls ? { sessionUpdate: { externalUrls: prMeta.externalUrls } } : {}),
         linearActivity: {
           content: {
             type: "response",
@@ -1316,14 +1031,9 @@ export class EdgeRunner {
       return;
     }
 
-    const isRestrictedLocalRunner = Boolean(
-      projectsConfig.defaultExecution === "local-cli" ||
-        (Array.isArray(projectsConfig.allowedLocalRoots) &&
-          projectsConfig.allowedLocalRoots.length > 0) ||
-        !this.targets.includes("cloud")
-    );
-
-    if (execChoice.execution === "remote" && isRestrictedLocalRunner) {
+    // Mac runner hybrid mode: when a local-default Mac runner is explicitly asked to run
+    // `exec:remote`, enforce strict allowlist & company-repo isolation before touching Cloud ACE.
+    if (projectsConfig.defaultExecution === "local-cli" && execChoice.execution === "remote") {
       if (!matchedEntry) {
         const remoteChoices = projectsConfig.projects
           .filter((p) => p.allowRemote !== false && (p.remoteProject || p.githubRepo))
@@ -1336,7 +1046,7 @@ export class EdgeRunner {
             issueId: issueContext?.id || event.issue?.id || null,
             issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
             execution: "remote",
-            status: "awaiting_clarification",
+            status: SESSION_STATUS.AWAITING_CLARIFICATION,
             lastError: null,
           },
           linearActivity: {
@@ -1369,7 +1079,7 @@ export class EdgeRunner {
             projectKey: matchedEntry.key,
             projectName: matchedEntry.name || matchedEntry.key,
             execution: "remote",
-            status: "awaiting_clarification",
+            status: SESSION_STATUS.AWAITING_CLARIFICATION,
             lastError: null,
           },
           linearActivity: {
@@ -1408,7 +1118,7 @@ export class EdgeRunner {
         sessionPatch: {
           issueId: issueContext?.id || event.issue?.id || null,
           issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
-          status: "awaiting_clarification",
+          status: SESSION_STATUS.AWAITING_CLARIFICATION,
           lastError: null,
         },
         linearActivity: {
@@ -1443,7 +1153,7 @@ export class EdgeRunner {
         sessionPatch: {
           issueId: issueContext?.id || event.issue?.id || null,
           issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
-          status: "awaiting_clarification",
+          status: SESSION_STATUS.AWAITING_CLARIFICATION,
           lastError: null,
         },
         linearActivity: {
@@ -1469,9 +1179,7 @@ export class EdgeRunner {
         "auto";
       const prompt = buildDispatchPrompt({
         issueContext,
-        comment: event.promptBody
-          ? { body: event.promptBody }
-          : event.comment || null,
+        comment: event.promptBody ? { body: event.promptBody } : event.comment || null,
         promptContext: event.promptContext,
         guidance: event.guidance,
         creator: event.creator,
@@ -1501,6 +1209,7 @@ export class EdgeRunner {
         agentSessionId,
       });
 
+      const prMeta = extractLocalPrMetadata(localResult.response, existing?.externalUrls);
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
@@ -1519,9 +1228,11 @@ export class EdgeRunner {
           ...(memoryBank ? { memoryBank } : {}),
           agyConversationId: localResult.conversationId || null,
           matchedBy: decision.matchedBy,
-          status: "complete",
+          ...(prMeta ? prMeta : {}),
+          status: SESSION_STATUS.COMPLETE,
           lastError: null,
         },
+        ...(prMeta?.externalUrls ? { sessionUpdate: { externalUrls: prMeta.externalUrls } } : {}),
         linearActivity: {
           content: {
             type: "response",
@@ -1571,9 +1282,7 @@ export class EdgeRunner {
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
     const prompt = buildDispatchPrompt({
       issueContext,
-      comment: event.promptBody
-        ? { body: event.promptBody }
-        : event.comment || null,
+      comment: event.promptBody ? { body: event.promptBody } : event.comment || null,
       promptContext: event.promptContext,
       guidance: event.guidance,
       creator: event.creator,
@@ -1602,7 +1311,7 @@ export class EdgeRunner {
       isResume: false,
     });
 
-    if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+    if (isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)) {
       await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
       return;
     }
@@ -1643,7 +1352,7 @@ export class EdgeRunner {
       matchedBy: decision.matchedBy,
       lastPromptAnchor: "",
       lastPromptTail: turn1PromptTail,
-      status: sessionCallback ? "active" : "dispatched",
+      status: sessionCallback ? SESSION_STATUS.ACTIVE : "dispatched",
       lastError: null,
     };
 
@@ -1673,7 +1382,10 @@ export class EdgeRunner {
           }),
     });
 
-    if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+    if (
+      completeResp?.sessionStopped ||
+      isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)
+    ) {
       if (convId && typeof this.launcher.cancel === "function") {
         await this.launcher
           .cancel({
@@ -1685,11 +1397,7 @@ export class EdgeRunner {
       return;
     }
 
-    if (
-      !completeResp?.sessionAlreadyTerminal &&
-      sessionCallback &&
-      convId
-    ) {
+    if (!completeResp?.sessionAlreadyTerminal && sessionCallback && convId) {
       this.sessionMirror.upsert(agentSessionId, sessionPatch);
       this.watcher.start({
         agentSessionId,
@@ -1701,71 +1409,11 @@ export class EdgeRunner {
   }
 
   _loadLocalBridgeConfig(project = {}) {
-    let url =
-      project.localBridgeUrl ||
-      process.env.LOCAL_AGY_BRIDGE_URL ||
-      "";
-    let token = process.env.LOCAL_AGY_BRIDGE_TOKEN || "";
-    const envCandidates = resolveDefaultLocalBridgeEnvPaths();
-    const envPath = envCandidates.find((p) => fs.existsSync(p)) || envCandidates[0];
-    if ((!token || !url) && envPath && fs.existsSync(envPath)) {
-      const parsed = parseDotEnv(fs.readFileSync(envPath, "utf8"));
-      if (!token && parsed.AGY_BRIDGE_TOKEN) token = parsed.AGY_BRIDGE_TOKEN.trim();
-      if (!url && parsed.AGY_BRIDGE_URL) url = parsed.AGY_BRIDGE_URL.trim();
-    }
-    if (!url) {
-      url = "http://127.0.0.1:18765";
-    }
-    if (!token) {
-      throw new Error(
-        `Missing LOCAL_AGY_BRIDGE_TOKEN (set in .env, LOCAL_AGY_BRIDGE_ENV_FILE, or ${envPath})`
-      );
-    }
-    return { url: url.replace(/\/+$/, ""), token };
+    return loadLocalBridgeConfig(project);
   }
 
   _postJsonLongTimeout(urlStr, headers, bodyStr, timeoutMs, onCancelRegister = null) {
-    return new Promise((resolve, reject) => {
-      const target = new URL(urlStr);
-      const lib = target.protocol === "https:" ? https : http;
-      const req = lib.request(
-        target,
-        {
-          method: "POST",
-          headers: {
-            ...headers,
-            "Content-Length": Buffer.byteLength(bodyStr, "utf8"),
-          },
-          timeout: timeoutMs,
-        },
-        (res) => {
-          const chunks = [];
-          res.on("data", (c) => chunks.push(c));
-          res.on("end", () => {
-            const text = Buffer.concat(chunks).toString("utf8");
-            resolve({
-              ok: res.statusCode >= 200 && res.statusCode < 300,
-              status: res.statusCode || 0,
-              text: async () => text,
-            });
-          });
-          res.on("error", reject);
-        }
-      );
-      if (typeof onCancelRegister === "function") {
-        onCancelRegister((reason, code = "LOCAL_STOPPED") => {
-          const err = new Error(reason || "Session stopped by user");
-          err.code = code;
-          req.destroy(err);
-        });
-      }
-      req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`Local agy bridge timed out after ${Math.round(timeoutMs / 1000)}s`));
-      });
-      req.on("error", reject);
-      req.write(bodyStr);
-      req.end();
-    });
+    return postJsonLongTimeout(urlStr, headers, bodyStr, timeoutMs, onCancelRegister);
   }
 
   async _executeLocalBridge({
@@ -1776,63 +1424,18 @@ export class EdgeRunner {
     mode = "auto",
     agentSessionId = "",
   }) {
-    if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
-      const err = new Error("Session already stopped");
-      err.code = "LOCAL_STOPPED";
-      throw err;
-    }
-    const { url, token } = this._loadLocalBridgeConfig(project);
-    const timeoutSec = resolveLocalTimeoutSec(project, projectsConfig, 3600);
-    const headers = {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    };
-    const bodyStr = JSON.stringify({
-      task: prompt,
-      cwd: project.localCwd || undefined,
-      session: conversationId ? undefined : project.localSession || undefined,
-      conversationId: conversationId || undefined,
+    return executeLocalBridge({
+      project,
+      projectsConfig,
+      prompt,
+      conversationId,
       mode,
-      wait: true,
-      timeoutSec,
+      agentSessionId,
+      sessionMirror: this.sessionMirror,
+      activeLocalJobs: this.activeLocalJobs,
+      isDefaultFetch: this._isDefaultFetch,
+      fetchImpl: this.fetchImpl,
     });
-    const httpTimeoutMs = ((timeoutSec > 0 ? timeoutSec : 86400) + 120) * 1000;
-    let cancelFn = null;
-    const handle = {
-      cancel(reason = "Session stopped by user", opts = {}) {
-        cancelFn?.(reason, opts?.code || "LOCAL_STOPPED");
-      },
-    };
-    if (agentSessionId) {
-      this.activeLocalJobs.set(agentSessionId, handle);
-    }
-    try {
-      // Avoid Node/undici's 300s default headersTimeout for long-running local `agy` tasks.
-      const res = this._isDefaultFetch
-        ? await this._postJsonLongTimeout(`${url}/run`, headers, bodyStr, httpTimeoutMs, (fn) => {
-            cancelFn = fn;
-          })
-        : await this.fetchImpl(`${url}/run`, {
-            method: "POST",
-            headers,
-            body: bodyStr,
-          });
-      const text = await res.text();
-      let data = {};
-      try {
-        data = text ? JSON.parse(text) : {};
-      } catch {
-        throw new Error(`Local agy bridge invalid JSON (HTTP ${res.status}): ${text.slice(0, 200)}`);
-      }
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Local agy bridge HTTP ${res.status}`);
-      }
-      return data;
-    } finally {
-      if (agentSessionId && this.activeLocalJobs.get(agentSessionId) === handle) {
-        this.activeLocalJobs.delete(agentSessionId);
-      }
-    }
   }
 
   async _executeLocalCli({
@@ -1845,207 +1448,37 @@ export class EdgeRunner {
     effort = "",
     agentSessionId = "",
   }) {
-    if (agentSessionId && this.sessionMirror.get(agentSessionId)?.status === "stopped") {
-      const err = new Error("Session already stopped");
-      err.code = "LOCAL_STOPPED";
-      throw err;
-    }
-    const validatedCwd = assertAllowedLocalCwd(
-      project.localCwd || project.localPath || projectsConfig?.defaultLocalCwd,
-      projectsConfig
-    );
-    if (this.spawnImpl === spawn) {
-      let cwdStat;
-      try {
-        cwdStat = fs.statSync(validatedCwd);
-      } catch {
-        throw new Error(`Local execution blocked: localCwd does not exist ("${validatedCwd}")`);
-      }
-      if (!cwdStat.isDirectory()) {
-        throw new Error(`Local execution blocked: localCwd is not a directory ("${validatedCwd}")`);
-      }
-    }
-    const agyBin = this.config?.launcher?.agyBin || "agy";
-    const timeoutSec = resolveLocalTimeoutSec(project, projectsConfig, 3600);
-    const args = ["-p", prompt, "--output-format", "json", "--disable-slash-commands"];
-    if (mode) {
-      args.push("--mode", mode);
-    }
-    if (model) {
-      args.push("--model", model);
-    }
-    if (shouldPassEffortFlag(model, effort)) {
-      args.push("--effort", effort);
-    }
-    if (conversationId) {
-      args.push("--conversation", conversationId);
-    }
-    if (this.config?.launcher?.disableG1Credits) {
-      args.push("--settings", '{"useG1Credits":false}');
-    }
-    args.push("--print-timeout", `${timeoutSec}s`);
-
-    return new Promise((resolve, reject) => {
-      const child = this.spawnImpl(agyBin, args, {
-        cwd: validatedCwd,
-        detached: true,
-        env: {
-          ...process.env,
-          AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let stdout = "";
-      let stderr = "";
-      const stdoutDecoder = new StringDecoder("utf8");
-      const stderrDecoder = new StringDecoder("utf8");
-      let settled = false;
-      let timer = null;
-      let killTimer = null;
-      let handle = null;
-      const cleanup = () => {
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
+    return executeLocalCli({
+      project,
+      projectsConfig,
+      prompt,
+      conversationId,
+      mode,
+      model,
+      effort,
+      agentSessionId,
+      config: this.config,
+      spawnImpl: this.spawnImpl,
+      sessionMirror: this.sessionMirror,
+      activeLocalJobs: this.activeLocalJobs,
+      nowFn: this.nowFn,
+      onConversationId: (convId) => {
+        if (agentSessionId && convId) {
+          this.sessionMirror.upsert(agentSessionId, { agyConversationId: convId });
         }
-        if (agentSessionId && this.activeLocalJobs.get(agentSessionId) === handle) {
-          this.activeLocalJobs.delete(agentSessionId);
-        }
-      };
-      const killLocalGroup = (signal) => {
-        const pid = Number(child?.pid);
-        if (Number.isInteger(pid) && pid > 0) {
-          try {
-            process.kill(-pid, signal);
-            return;
-          } catch {
-            // Fall back to direct child signaling when process group already exited or on mocks
-          }
-        }
-        try {
-          child.kill?.(signal);
-        } catch {}
-      };
-      const terminateProcessTree = () => {
-        killLocalGroup("SIGTERM");
-        if (killTimer) clearTimeout(killTimer);
-        killTimer = setTimeout(() => {
-          killTimer = null;
-          killLocalGroup("SIGKILL");
-        }, 3_000);
-        killTimer.unref?.();
-      };
-      handle = {
-        cancel(reason = "Session stopped by user", opts = {}) {
-          if (settled) {
-            return;
-          }
-          settled = true;
-          cleanup();
-          terminateProcessTree();
-          const err = new Error(reason);
-          err.code = opts?.code || "LOCAL_STOPPED";
-          reject(err);
-        },
-      };
-
-      child.on("error", (err) => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
-      });
-
-      if (agentSessionId) {
-        if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
-          handle.cancel("Session already stopped");
-          return;
-        }
-        this.activeLocalJobs.set(agentSessionId, handle);
-      }
-      if (timeoutSec > 0) {
-        timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            cleanup();
-            terminateProcessTree();
-            reject(new Error(`Local agy CLI timed out after ${timeoutSec}s`));
-          }
-        }, (timeoutSec + 30) * 1000);
-        timer.unref?.();
-      }
-
-      child.stdout?.on("data", (chunk) => {
-        const text = typeof chunk === "string" ? chunk : stdoutDecoder.write(chunk);
-        stdout = appendCapped(stdout, text, MAX_LOCAL_CLI_STDOUT_CHARS);
-      });
-      child.stderr?.on("data", (chunk) => {
-        const text = typeof chunk === "string" ? chunk : stderrDecoder.write(chunk);
-        stderr = appendCapped(stderr, text, MAX_LOCAL_CLI_STDERR_CHARS);
-      });
-      child.on("close", (code, signal) => {
-        stdout = appendCapped(stdout, stdoutDecoder.end(), MAX_LOCAL_CLI_STDOUT_CHARS);
-        stderr = appendCapped(stderr, stderrDecoder.end(), MAX_LOCAL_CLI_STDERR_CHARS);
-        if (settled) {
-          cleanup();
-          return;
-        }
-        settled = true;
-        cleanup();
-        if (killTimer) {
-          clearTimeout(killTimer);
-          killTimer = null;
-        }
-        const parsed = parseAgyJsonOutput(stdout);
-        if (signal) {
-          reject(
-            new Error(
-              `Local agy CLI terminated by signal ${signal}: ${(stderr || stdout).trim().slice(0, 300)}`
-            )
-          );
-          return;
-        }
-        if (parsed && parsed.error) {
-          reject(
-            new Error(
-              typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error)
-            )
-          );
-          return;
-        }
-        if (parsed && parsed.status && String(parsed.status).toUpperCase() !== "SUCCESS") {
-          reject(
-            new Error(
-              parsed.error ||
-                parsed.response ||
-                `Local agy CLI finished with status ${parsed.status}`
-            )
-          );
-          return;
-        }
-        if (code !== 0 && String(parsed?.status || "").toUpperCase() !== "SUCCESS") {
-          reject(
-            new Error(
-              `Local agy CLI exited with code ${code}: ${(stderr || stdout).trim().slice(0, 300)}`
-            )
-          );
-          return;
-        }
-        resolve({
-          cwd: validatedCwd,
-          conversationId: parsed?.conversation_id || parsed?.conversationId || conversationId || null,
-          response:
-            typeof parsed?.response === "string"
-              ? parsed.response.trim()
-              : stdout.trim(),
-        });
-      });
+      },
+      onProgressActivity: agentSessionId
+        ? (content) =>
+            this.linearProxy.createAgentActivity({
+              agentSessionId,
+              content,
+            })
+        : null,
     });
   }
 
   async _handleGitHubFeedbackJob(jobId, agentSessionId, payload, existing) {
-    if (existing?.execution === "local" || existing?.execution === "local-cli") {
+    if (isLocalExecutionMode(existing?.execution)) {
       await this._reportJobComplete(jobId, {
         status: "completed",
         agentSessionId,
@@ -2062,14 +1495,13 @@ export class EdgeRunner {
       return;
     }
 
-    if (this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+    if (isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)) {
       await this._reportJobComplete(jobId, { status: "completed", agentSessionId });
       return;
     }
 
     const { ghEvent, sessionCallback = null } = payload;
-    const branchName =
-      ghEvent?.branch || existing.prBranch || existing.suggestedBranchName || "";
+    const branchName = ghEvent?.branch || existing.prBranch || existing.suggestedBranchName || "";
     const prompt = buildGitHubFeedbackPrompt({
       issueIdentifier: existing.issueIdentifier,
       branchName,
@@ -2080,17 +1512,18 @@ export class EdgeRunner {
     });
     const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
 
-    this.watcher.stop(agentSessionId);
-    const feedbackModel = resolveModelSelection({
-      launcherConfig: this.config.launcher,
+    const modelChoice = resolveModelSelection({
       existingSession: existing,
+      launcherConfig: this.config.launcher,
       isResume: true,
     });
+
+    this.watcher.stop(agentSessionId);
     const launchResult = await this.launcher.resume({
       conversationId: existing.agyConversationId,
       mode: existing.resolvedMode || this.config.launcher.remoteMode,
-      ...(feedbackModel.model ? { model: feedbackModel.model } : {}),
-      ...(feedbackModel.effort ? { effort: feedbackModel.effort } : {}),
+      ...(modelChoice.model ? { model: modelChoice.model } : {}),
+      ...(modelChoice.effort ? { effort: modelChoice.effort } : {}),
       issueIdentifier: existing.issueIdentifier || agentSessionId,
       prompt,
     });
@@ -2102,7 +1535,7 @@ export class EdgeRunner {
       ...(branchName ? { prBranch: branchName } : {}),
       lastPromptAnchor: promptAnchor,
       lastPromptTail: promptTail,
-      status: sessionCallback ? "active" : "resumed",
+      status: sessionCallback ? SESSION_STATUS.ACTIVE : SESSION_STATUS.RESUMED,
       lastError: null,
     };
 
@@ -2112,20 +1545,22 @@ export class EdgeRunner {
       sessionPatch,
     });
 
-    if (completeResp?.sessionStopped || this.sessionMirror.get(agentSessionId)?.status === "stopped") {
+    if (
+      completeResp?.sessionStopped ||
+      isStoppedStatus(this.sessionMirror.get(agentSessionId)?.status)
+    ) {
       if (convId && typeof this.launcher.cancel === "function") {
         await this.launcher
-          .cancel({ conversationId: convId, issueIdentifier: existing.issueIdentifier || agentSessionId })
+          .cancel({
+            conversationId: convId,
+            issueIdentifier: existing.issueIdentifier || agentSessionId,
+          })
           .catch(() => {});
       }
       return;
     }
 
-    if (
-      !completeResp?.sessionAlreadyTerminal &&
-      sessionCallback &&
-      convId
-    ) {
+    if (!completeResp?.sessionAlreadyTerminal && sessionCallback && convId) {
       this.sessionMirror.upsert(agentSessionId, { ...existing, ...sessionPatch });
       this.watcher.start({
         agentSessionId,
@@ -2172,14 +1607,22 @@ export class EdgeRunner {
           err.code = "REPORT_COMPLETE_FAILED";
         }
         lastErr = err;
-        if (attempt + 1 < maxAttempts && (!err?.status || err.status === 429 || err.status >= 500)) {
+        if (
+          attempt + 1 < maxAttempts &&
+          (!err?.status || err.status === 429 || err.status >= 500)
+        ) {
           await sleepRunner(300 * 2 ** attempt);
           continue;
         }
         throw err;
       }
     }
-    throw lastErr || Object.assign(new Error(`Failed completing job ${jobId}`), { code: "REPORT_COMPLETE_FAILED" });
+    throw (
+      lastErr ||
+      Object.assign(new Error(`Failed completing job ${jobId}`), {
+        code: "REPORT_COMPLETE_FAILED",
+      })
+    );
   }
 
   _computeNextPollDelay(claimedCount = 0) {

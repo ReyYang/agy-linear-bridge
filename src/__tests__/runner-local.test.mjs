@@ -541,7 +541,7 @@ test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medi
     assert.equal(spawned[0].bin, "/usr/local/bin/agy");
     assert.equal(spawned[0].opts.cwd, repoDir);
     assert.ok(spawned[0].args.includes("--output-format"));
-    assert.equal(spawned[0].args[spawned[0].args.indexOf("--output-format") + 1], "json");
+    assert.equal(spawned[0].args[spawned[0].args.indexOf("--output-format") + 1], "stream-json");
     assert.equal(spawned[0].args[spawned[0].args.indexOf("--model") + 1], "gemini-4-neon-medium");
     assert.equal(spawned[0].args.includes("--effort"), false);
     assert.equal(completeCalls.length, 1);
