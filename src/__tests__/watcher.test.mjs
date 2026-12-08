@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../config.mjs";
+import { RemoteAgentLauncher } from "../launcher.mjs";
 import { SessionStore } from "../store.mjs";
 import { RemoteStreamWatcher } from "../watcher.mjs";
 
@@ -924,8 +925,15 @@ test("watch_remote_agent.py handles custom/absent statusLine, artifact hints, lo
   const settingsOut = JSON.parse(
     execFileSync("python3", ["-c", pySettings, launchScript], { encoding: "utf8" })
   );
-  assert.deepEqual(settingsOut.no_g1, { statusLine: null });
-  assert.deepEqual(settingsOut.with_g1, { useG1Credits: false, statusLine: null });
+  assert.deepEqual(settingsOut.no_g1, {
+    statusLine: null,
+    queuedMessages: "send-immediately",
+  });
+  assert.deepEqual(settingsOut.with_g1, {
+    useG1Credits: false,
+    statusLine: null,
+    queuedMessages: "send-immediately",
+  });
 });
 
 test("PtySession incremental UTF-8 decoder & MiniTerm.raw_lines prevent replacement-char mojibake and preserve blank lines across split chunks", () => {
@@ -1168,4 +1176,109 @@ test("watch_remote_agent.py blocks stale Turn-1 replay on resume even when hash 
   assert.ok(!out.done_finalText.includes("tok_secret_value_1234567890123456"));
   assert.match(out.done_finalText, /Authorization: Bearer \[redacted\]/);
   assert.equal(out.stray_finalText, "正文第一行\n    • 子条目");
+});
+
+test("launch_remote_agent.py mid-turn follow-up helpers detect loading screen, queued-message Alt+M fallback, and redact diagnostics", async () => {
+  const launchScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "launch_remote_agent.py"
+  );
+  const py = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('l', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "print(json.dumps({",
+    "  'loading_true': mod.is_screen_loading_conversation(['⡿ Loading conversation...', '>']),",
+    "  'loading_false': mod.is_screen_loading_conversation(['● Ran (swift test)', '>']),",
+    "  'too_early': mod.decide_send_retry_action(log_tail='', screen_lines=['>'], elapsed_since_send=3.0, retry_already_sent=False),",
+    "  'already_retried': mod.decide_send_retry_action(log_tail='', screen_lines=['>'], elapsed_since_send=10.0, retry_already_sent=True),",
+    "  'already_sent': mod.decide_send_retry_action(log_tail='Sending user message to conversation abc', screen_lines=['>'], elapsed_since_send=10.0, retry_already_sent=False),",
+    "  'queued_hint': mod.decide_send_retry_action(log_tail='', screen_lines=['  Press ↑ to edit queued messages', '>'], elapsed_since_send=9.0, retry_already_sent=False),",
+    "  'handled_not_forwarded': mod.decide_send_retry_action(log_tail='I1208 input_loop.go:104] HandleUserInput called with text: \"hi\"', screen_lines=['>'], elapsed_since_send=9.0, retry_already_sent=False),",
+    "  'enter_retry': mod.decide_send_retry_action(log_tail='I1208 server_cloud.go:785] Cloud summaries: 1 updated', screen_lines=['> hi'], elapsed_since_send=9.0, retry_already_sent=False),",
+    "  'redacted': mod.sanitize_diagnostic_text('Authorization: Bearer secret_token_12345678901234567890 https://uploads.linear.app/a?signature=dummy_signed_url_sig_123456'),",
+    "}, ensure_ascii=False))",
+  ].join("\n");
+  const out = JSON.parse(execFileSync("python3", ["-c", py, launchScript], { encoding: "utf8" }));
+  assert.equal(out.loading_true, true);
+  assert.equal(out.loading_false, false);
+  assert.equal(out.too_early, null);
+  assert.equal(out.already_retried, null);
+  assert.equal(out.already_sent, null);
+  assert.equal(out.queued_hint, "requeue_alt_m");
+  assert.equal(out.handled_not_forwarded, "requeue_alt_m");
+  assert.equal(out.enter_retry, "enter");
+  assert.ok(!out.redacted.includes("secret_token_12345678901234567890"));
+  assert.ok(!out.redacted.includes("dummy_signed_url_sig_123456"));
+  assert.match(out.redacted, /Authorization: Bearer \[REDACTED\]/);
+  assert.match(out.redacted, /\?signature=\[REDACTED\]/);
+
+  // RemoteAgentLauncher logs redacted logTail/ptyTail on failure while preserving clean err.message
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-launcher-diag-"));
+  try {
+    const warnings = [];
+    const launcher = new RemoteAgentLauncher({
+      config: {
+        paths: {
+          logsDir: tmpDir,
+          launchScript: "/tmp/launch_remote_agent.py",
+        },
+        launcher: {
+          pythonBin: "python3",
+          agyBin: "agy",
+          remoteMode: "accept-edits",
+          maxConcurrentLaunches: 2,
+          detachMode: true,
+        },
+      },
+      logger: {
+        warn(msg) {
+          warnings.push(String(msg));
+        },
+      },
+      execFileImpl: async () => {
+        const err = new Error("Command failed");
+        err.stdout = JSON.stringify({
+          ok: false,
+          error: "Prompt was injected into PTY but Sending user message was not observed in log",
+          logFile: "/tmp/agy-YHU-8.log",
+          timings: { cloudReadySeconds: 2.9, promptSentSeconds: 5.1 },
+          logTail: "Cloud summaries: 1 updated",
+          ptyTail:
+            "Authorization: Bearer top_secret_bearer_token_abcdef1234567890 Press ↑ to edit queued messages",
+        });
+        throw err;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        launcher.resume({
+          conversationId: "conv-yhu-8",
+          issueIdentifier: "YHU-8",
+          prompt: "follow-up",
+        }),
+      (err) => {
+        assert.equal(
+          err.message,
+          "Prompt was injected into PTY but Sending user message was not observed in log"
+        );
+        assert.match(err.ptyTail, /Press ↑ to edit queued messages/);
+        assert.ok(!err.ptyTail.includes("top_secret_bearer_token_abcdef1234567890"));
+        assert.match(err.ptyTail, /Authorization: Bearer \[REDACTED\]/);
+        assert.equal(err.logTail, "Cloud summaries: 1 updated");
+        return true;
+      }
+    );
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /conv=conv-yhu-8/);
+    assert.match(warnings[0], /Press ↑ to edit queued messages/);
+    assert.ok(!warnings[0].includes("top_secret_bearer_token_abcdef1234567890"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

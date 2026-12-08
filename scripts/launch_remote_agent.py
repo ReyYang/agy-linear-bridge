@@ -18,6 +18,12 @@ import termios
 import time
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from provision_remote_projects import MiniTerm
+
 ANSI_CSI_SGR_RE = re.compile(r"\x1b\[[0-9;?]*m")
 ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 ANSI_CURSOR_FWD_RE = re.compile(r"\x1b\[(\d*)C")
@@ -34,6 +40,17 @@ LOCAL_CONV_RE = re.compile(
     re.IGNORECASE,
 )
 SEND_MSG_RE = re.compile(r"Sending user message to conversation", re.IGNORECASE)
+HANDLE_USER_INPUT_RE = re.compile(r"HandleUserInput called with text:", re.IGNORECASE)
+LOADING_CONV_RE = re.compile(r"Loading conversation\b", re.IGNORECASE)
+QUEUED_MSG_HINT_RE = re.compile(r"Press\s+\S+\s+to edit queued messages", re.IGNORECASE)
+BEARER_TOKEN_RE = re.compile(
+    r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}",
+    re.IGNORECASE,
+)
+SIGNED_URL_SIG_RE = re.compile(
+    r"([?&](?:signature|token|access_token)=)[^&\s\"'<>)}]+",
+    re.IGNORECASE,
+)
 CLOUD_SUMMARY_RE = re.compile(r"Cloud summaries:", re.IGNORECASE)
 CLOUD_SUMMARY_UPDATED_RE = re.compile(
     r"Cloud summaries:\s*([1-9]\d*)\s+updated", re.IGNORECASE
@@ -80,10 +97,56 @@ def should_pass_effort_flag(model: str, effort: str) -> bool:
 
 
 def build_agy_settings_override(disable_g1_credits: bool) -> str:
-    """Build a session-only --settings JSON payload disabling custom statusLine (and optional G1 credits)."""
+    """Build a session-only --settings JSON payload disabling custom statusLine and enabling immediate follow-ups."""
+    payload: dict[str, object] = {
+        "statusLine": None,
+        "queuedMessages": "send-immediately",
+    }
     if disable_g1_credits:
-        return json.dumps({"useG1Credits": False, "statusLine": None}, separators=(",", ":"))
-    return json.dumps({"statusLine": None}, separators=(",", ":"))
+        payload["useG1Credits"] = False
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    """Redact Bearer tokens and signed URL tokens before emitting diagnostic tails."""
+    if not text:
+        return ""
+    redacted = BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or m.group(2)}[REDACTED]", text)
+    return SIGNED_URL_SIG_RE.sub(r"\1[REDACTED]", redacted)
+
+
+def is_screen_loading_conversation(screen_lines: list[str]) -> bool:
+    """Return True while the live TUI viewport still displays 'Loading conversation'."""
+    return any(LOADING_CONV_RE.search(line) for line in screen_lines)
+
+
+def has_queued_message_hint(screen_lines: list[str]) -> bool:
+    """Return True when the live TUI viewport shows a locally queued follow-up hint."""
+    return any(QUEUED_MSG_HINT_RE.search(line) for line in screen_lines)
+
+
+def decide_send_retry_action(
+    *,
+    log_tail: str,
+    screen_lines: list[str],
+    elapsed_since_send: float,
+    retry_already_sent: bool,
+    retry_delay: float = 8.0,
+) -> str | None:
+    """Choose a one-shot recovery nudge when Sending user message has not appeared yet.
+
+    Returns:
+      - 'requeue_alt_m': prompt was absorbed into local queue (pull with Up + submit with Alt+M)
+      - 'enter': prompt likely remained unsubmitted in the input box (retry Enter)
+      - None: no retry action should be taken
+    """
+    if retry_already_sent or elapsed_since_send < retry_delay:
+        return None
+    if SEND_MSG_RE.search(log_tail) or LOCAL_CONV_RE.search(log_tail):
+        return None
+    if has_queued_message_hint(screen_lines) or HANDLE_USER_INPUT_RE.search(log_tail):
+        return "requeue_alt_m"
+    return "enter"
 
 
 def evaluate_resume_confirmation(
@@ -334,6 +397,7 @@ def main() -> int:
     os.set_blocking(master_fd, False)
 
     clean_buffer = ""
+    screen = MiniTerm(rows=40, cols=120, max_scrollback=0)
     bracketed_paste_seen = False
     start_time = time.monotonic()
     cloud_ready_at: float | None = None
@@ -377,7 +441,9 @@ def main() -> int:
                 os.write(master_fd, b"\x1b[0n")
             except OSError:
                 pass
-        clean_buffer += strip_ansi(utf8_decoder.decode(raw, final=False))
+        decoded = utf8_decoder.decode(raw, final=False)
+        screen.feed(decoded)
+        clean_buffer += strip_ansi(decoded)
 
     try:
         proc = subprocess.Popen(
@@ -408,6 +474,20 @@ def main() -> int:
 
         if error_message is None and proc.poll() is None:
             pump_io(master_fd, proc, settle_seconds, handle_chunk)
+            if is_resume:
+                waited_for_loading = False
+                loading_deadline = time.monotonic() + min(
+                    15.0, max(3.0, ready_deadline - time.monotonic())
+                )
+                while (
+                    time.monotonic() < loading_deadline
+                    and proc.poll() is None
+                    and is_screen_loading_conversation(screen.lines())
+                ):
+                    waited_for_loading = True
+                    pump_io(master_fd, proc, 0.2, handle_chunk)
+                if waited_for_loading and proc.poll() is None:
+                    pump_io(master_fd, proc, 0.5, handle_chunk)
             if not is_resume and args.project:
                 log_after_ready = read_log_safe(log_path)
                 if (
@@ -451,15 +531,21 @@ def main() -> int:
                     if send_match is not None:
                         send_confirmed_at = time.monotonic() - start_time
                         send_end_offset = send_match.end()
-                    elif (
-                        not enter_retried
-                        and prompt_sent_at is not None
-                        and (time.monotonic() - start_time) - prompt_sent_at >= 8.0
-                        and not LOCAL_CONV_RE.search(log_tail)
-                        and proc.poll() is None
-                    ):
-                        enter_retried = True
-                        write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
+                    elif prompt_sent_at is not None and proc.poll() is None:
+                        retry_action = decide_send_retry_action(
+                            log_tail=log_tail,
+                            screen_lines=screen.lines(),
+                            elapsed_since_send=(time.monotonic() - start_time) - prompt_sent_at,
+                            retry_already_sent=enter_retried,
+                        )
+                        if retry_action == "requeue_alt_m":
+                            enter_retried = True
+                            write_all_pty(master_fd, proc, b"\x1b[A", handle_chunk, timeout=5.0)
+                            pump_io(master_fd, proc, 0.35, handle_chunk)
+                            write_all_pty(master_fd, proc, b"\x1bm", handle_chunk, timeout=5.0)
+                        elif retry_action == "enter":
+                            enter_retried = True
+                            write_all_pty(master_fd, proc, b"\r", handle_chunk, timeout=5.0)
                 if send_end_offset is not None:
                     post_send_tail = log_tail[send_end_offset:]
                     if not is_resume:
@@ -620,10 +706,14 @@ def main() -> int:
     }
     if error_message is not None:
         safe_lines = [
-            line for line in log_final.splitlines() if not SECRET_LOG_RE.search(line)
+            sanitize_diagnostic_text(line)
+            for line in log_final.splitlines()
+            if not SECRET_LOG_RE.search(line)
         ]
         result["logTail"] = "\n".join(safe_lines[-15:])
-        result["ptyTail"] = clean_buffer[-500:]
+        screen_tail = "\n".join(line for line in screen.lines() if line.strip())
+        raw_pty_tail = screen_tail[-500:] if screen_tail else clean_buffer[-500:]
+        result["ptyTail"] = sanitize_diagnostic_text(raw_pty_tail)
 
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["ok"] else 1

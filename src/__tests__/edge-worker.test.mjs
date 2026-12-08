@@ -2297,3 +2297,320 @@ test("POST /api/runner/sessions/:id/activity preserves active status in D1 when 
   const after = await store.getSession("sess-atomic-1");
   assert.equal(after?.status, "active");
 });
+
+test("Mid-turn follow-up failure preserves active session in D1, restarts Watcher, and allows in-progress callback to complete (YHU-8 regression)", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = 1_760_600_000_000;
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lin-wh-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-wh-sec",
+    RUNNER_SHARED_SECRET: "runner-sec",
+  };
+  const linearActivities = [];
+  const linearFetchMock = async (url, init) => {
+    const u = String(url);
+    if (u === "https://api.linear.app/graphql") {
+      const { query, variables } = JSON.parse(init.body);
+      if (query.includes("IssueContext")) {
+        return Response.json({
+          data: {
+            issue: {
+              id: "iss-yhu-8",
+              identifier: "YHU-8",
+              title: "Amount calculation fix",
+              url: "https://linear.app/acme/issue/YHU-8",
+              branchName: "antigravity/yhu-8",
+              team: { id: "t-1", key: "YHU", name: "Yubai" },
+              project: { id: "p-1", name: "yubai", slugId: "yubai" },
+              labels: { nodes: [] },
+              state: { name: "In Progress", type: "started" },
+            },
+          },
+        });
+      }
+      if (query.includes("AgentActivityCreate")) {
+        linearActivities.push(variables.input);
+        return Response.json({
+          data: {
+            agentActivityCreate: {
+              success: true,
+              agentActivity: { id: `act-${linearActivities.length}` },
+            },
+          },
+        });
+      }
+      if (query.includes("AgentSessionUpdate")) {
+        return Response.json({
+          data: { agentSessionUpdate: { success: true, agentSession: { id: variables.id } } },
+        });
+      }
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+  await ensureEdgeSchema(db);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
+    .bind(
+      "linear_oauth_token",
+      JSON.stringify({
+        accessToken: "lin-tok",
+        refreshToken: "lin-ref",
+        expiresAt: nowMs + 3_600_000,
+        authMode: "oauth",
+      }),
+      nowMs
+    )
+    .run();
+
+  await store.upsertSession("ase-active-turn", {
+    appKey: "cloud",
+    target: "cloud",
+    issueId: "iss-yhu-8",
+    issueIdentifier: "YHU-8",
+    projectKey: "yubai",
+    execution: "remote",
+    agyConversationId: "conv-yhu-8",
+    lastMirroredTextHash: "hash-turn-14",
+    status: "active",
+  });
+
+  const handler = createEdgeWorkerHandler({ fetchImpl: linearFetchMock, nowFn: () => nowMs });
+  const callEdge = async (reqPath, init = {}) =>
+    handler(new Request(`https://bridge.example.com${reqPath}`, init), env);
+
+  // 1) Mid-turn Linear follow-up arrives while Turn 15 is still active
+  const followUpBody = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      webhookTimestamp: nowMs - 1_000,
+      agentSession: {
+        id: "ase-active-turn",
+        status: "active",
+        issue: { id: "iss-yhu-8", identifier: "YHU-8", title: "Amount calculation fix" },
+      },
+      agentActivity: {
+        content: { type: "prompt", body: "Also keep the bottom tab bar hidden during search" },
+      },
+    }),
+    "utf8"
+  );
+  const whRes = await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-mid-turn-1",
+      "Linear-Signature": signLinear("lin-wh-sec", followUpBody),
+    },
+    body: followUpBody,
+  });
+  assert.equal(whRes.status, 200);
+
+  // D1 MUST stay active (not queued_followup) so existing watchers are not killed on poll
+  const sessionAfterQueue = await store.getSession("ase-active-turn");
+  assert.equal(sessionAfterQueue?.status, "active");
+
+  // 2) EdgeRunner polls and fails to inject the follow-up into PTY
+  const watcherStarts = [];
+  const watcherStops = [];
+  const activeWatchers = new Map([["ase-active-turn", {}]]);
+  const runner = new EdgeRunner({
+    config: {
+      edge: {
+        baseUrl: "https://bridge.example.com",
+        runnerSecret: "runner-sec",
+        runnerId: "racknerd-runner",
+        pollIntervalMs: 1000,
+      },
+      router: { mode: "rules" },
+      launcher: { remoteMode: "accept-edits", agyBin: "agy", maxConcurrentLaunches: 2 },
+      workflow: { enabled: false },
+      paths: {},
+      projectsConfig: { defaultRemoteProject: "", defaultMode: "accept-edits", projects: [] },
+    },
+    launcher: {
+      async resume() {
+        throw new Error(
+          "Prompt was injected into PTY but Sending user message was not observed in log"
+        );
+      },
+    },
+    watcher: {
+      active: activeWatchers,
+      activeCount: () => activeWatchers.size,
+      start(opts) {
+        watcherStarts.push(opts);
+        activeWatchers.set(opts.agentSessionId, opts);
+        return true;
+      },
+      stop(sid) {
+        watcherStops.push(sid);
+        activeWatchers.delete(sid);
+      },
+      stopAll() {
+        activeWatchers.clear();
+      },
+    },
+    fetchImpl: (url, init) => callEdge(new URL(String(url)).pathname, init),
+    logger: { log() {}, info() {}, warn() {}, error() {} },
+  });
+
+  const claimed = await runner.pollOnce({ waitForJobs: true });
+  assert.equal(claimed, 1);
+
+  // Session MUST remain active in D1, Linear gets a warning thought (NOT error), and Watcher is restarted!
+  const sessionAfterFail = await store.getSession("ase-active-turn");
+  assert.equal(sessionAfterFail?.status, "active");
+  assert.match(sessionAfterFail?.lastError || "", /Sending user message was not observed/);
+
+  const lastAct = linearActivities.at(-1);
+  assert.equal(lastAct.content.type, "thought");
+  assert.match(lastAct.content.body, /Could not deliver follow-up while the previous turn is still active/);
+
+  assert.equal(watcherStops.length, 1);
+  assert.equal(watcherStarts.length, 1);
+  assert.equal(watcherStarts[0].agentSessionId, "ase-active-turn");
+  assert.equal(watcherStarts[0].conversationId, "conv-yhu-8");
+  assert.equal(watcherStarts[0].isResume, true);
+  assert.equal(watcherStarts[0].previousTextHash, "hash-turn-14");
+  assert.equal(watcherStarts[0].promptAnchor, undefined);
+
+  // 3) In-progress Turn 15 finishes and sends its Callback -> accepted with 200 OK (not 409!)
+  const cbTok = createSessionCallbackToken({
+    agentSessionId: "ase-active-turn",
+    secret: "lin-wh-sec",
+  });
+  const cbRes = await callEdge("/api/sessions/ase-active-turn/activity", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${cbTok}`,
+    },
+    body: JSON.stringify({ type: "response", body: "Turn 15 finished cleanly with all tests green." }),
+  });
+  assert.equal(cbRes.status, 200);
+  const finalSession = await store.getSession("ase-active-turn");
+  assert.equal(finalSession?.status, "complete");
+  assert.equal(finalSession?.lastActivityType, "response");
+
+  // 4) Non-active follow-up failure (from complete -> queued_followup) still marks error normally
+  const followUpAfterComplete = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      webhookTimestamp: nowMs - 500,
+      agentSession: {
+        id: "ase-active-turn",
+        status: "complete",
+        issue: { id: "iss-yhu-8", identifier: "YHU-8", title: "Amount calculation fix" },
+      },
+      agentActivity: {
+        content: { type: "prompt", body: "Follow-up after complete" },
+      },
+    }),
+    "utf8"
+  );
+  const whRes2 = await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-after-complete-1",
+      "Linear-Signature": signLinear("lin-wh-sec", followUpAfterComplete),
+    },
+    body: followUpAfterComplete,
+  });
+  assert.equal(whRes2.status, 200);
+  assert.equal((await store.getSession("ase-active-turn"))?.status, "queued_followup");
+
+  const watcherStartsBefore = watcherStarts.length;
+  await runner.pollOnce({ waitForJobs: true });
+  assert.equal((await store.getSession("ase-active-turn"))?.status, "error");
+  assert.equal(linearActivities.at(-1).content.type, "error");
+  assert.equal(watcherStarts.length, watcherStartsBefore);
+});
+
+test("Edge /api/runner/jobs/:id/complete preserves active status and downgrades error activity when job has preserveActiveOnFailure", async () => {
+  const db = createSqliteD1Binding();
+  const nowMs = 1_760_700_000_000;
+  const env = {
+    DB: db,
+    PUBLIC_BASE_URL: "https://bridge.example.com",
+    LINEAR_CLIENT_ID: "cid",
+    LINEAR_CLIENT_SECRET: "csec",
+    LINEAR_WEBHOOK_SECRET: "lin-wh-sec",
+    GITHUB_WEBHOOK_SECRET: "gh-wh-sec",
+    RUNNER_SHARED_SECRET: "runner-sec",
+  };
+  const linearActivities = [];
+  const handler = createEdgeWorkerHandler({
+    nowFn: () => nowMs,
+    fetchImpl: async (url, init) => {
+      if (String(url) === "https://api.linear.app/graphql") {
+        const { variables } = JSON.parse(init.body);
+        linearActivities.push(variables.input);
+        return Response.json({
+          data: { agentActivityCreate: { success: true, agentActivity: { id: "act-guard" } } },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+  });
+  const store = new D1BridgeStore(db, { nowFn: () => nowMs });
+  await ensureEdgeSchema(db);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?)")
+    .bind(
+      "linear_oauth_token",
+      JSON.stringify({
+        accessToken: "lin-tok",
+        refreshToken: "lin-ref",
+        expiresAt: nowMs + 3_600_000,
+        authMode: "oauth",
+      }),
+      nowMs
+    )
+    .run();
+  await store.upsertSession("ase-guard-1", {
+    appKey: "cloud",
+    target: "cloud",
+    agyConversationId: "conv-guard-1",
+    status: "active",
+  });
+  const job = await store.enqueueJob({
+    agentSessionId: "ase-guard-1",
+    kind: "dispatch_linear",
+    target: "cloud",
+    payload: { preserveActiveOnFailure: true },
+  });
+
+  // Simulate an older runner posting status: "error" + linearActivity type: "error"
+  const res = await handler(
+    new Request(`https://bridge.example.com/api/runner/jobs/${job.id}/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer runner-sec",
+      },
+      body: JSON.stringify({
+        status: "failed",
+        agentSessionId: "ase-guard-1",
+        lastError: "Transient injection error",
+        sessionPatch: { status: "error", lastError: "Transient injection error" },
+        linearActivity: {
+          content: { type: "error", body: "❌ Runner execution failed: Transient injection error" },
+        },
+      }),
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  assert.equal((await store.getSession("ase-guard-1"))?.status, "active");
+  assert.equal(linearActivities.length, 1);
+  assert.equal(linearActivities[0].content.type, "thought");
+});

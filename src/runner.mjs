@@ -329,7 +329,7 @@ export class EdgeLinearProxy {
 export class EdgeRunner {
   constructor({
     config,
-    launcher = new RemoteAgentLauncher({ config }),
+    launcher = null,
     workflowLoader = null,
     memoryClient = null,
     routeIssueFn = routeIssue,
@@ -379,8 +379,8 @@ export class EdgeRunner {
       Number.isFinite(parsedDeepIdleAfter) && parsedDeepIdleAfter >= this.idleAfterMs
         ? parsedDeepIdleAfter
         : Math.max(this.idleAfterMs, DEEP_IDLE_BACKOFF_AFTER_MS);
-    this.launcher = launcher;
     this.logger = logger;
+    this.launcher = launcher || new RemoteAgentLauncher({ config, logger });
     this._isDefaultFetch = fetchImpl === fetch;
     this.fetchImpl = (...args) => fetchImpl(...args);
     this.routeIssueFn = routeIssueFn;
@@ -613,6 +613,15 @@ export class EdgeRunner {
 
   async _executeJob(job) {
     const { id: jobId, agentSessionId, kind, payload = {}, session } = job;
+    const isRemoteFollowUpOnActive = Boolean(
+      ((kind === "dispatch_linear" &&
+        payload?.event?.action === "prompted" &&
+        session?.agyConversationId) ||
+        (kind === "github_feedback" && session?.agyConversationId)) &&
+        session?.execution !== "local" &&
+        session?.execution !== "local-cli" &&
+        (payload?.preserveActiveOnFailure === true || session?.status === "active")
+    );
     try {
       if (kind === "stop_session") {
         await this._handleStopJob(jobId, agentSessionId, payload);
@@ -664,6 +673,43 @@ export class EdgeRunner {
         `[runner] Job ${jobId} (${kind}) failed for session=${agentSessionId}:`,
         err
       );
+      if (isRemoteFollowUpOnActive) {
+        const warningBody = `⚠️ Could not deliver follow-up while the previous turn is still active: ${err.message}. The in-progress turn remains active — please retry shortly.`;
+        const completeResp = await this._reportJobComplete(jobId, {
+          status: "failed",
+          agentSessionId,
+          lastError: err.message,
+          preserveActiveSession: true,
+          sessionPatch: { status: "active", lastError: err.message },
+          linearActivity: {
+            content: { type: "thought", body: warningBody },
+          },
+        }).catch((reportErr) => {
+          this.logger.error?.(`[runner] Failed reporting job failure: ${reportErr.message}`);
+          return null;
+        });
+        if (
+          !completeResp?.sessionStopped &&
+          !completeResp?.sessionAlreadyTerminal &&
+          this.sessionMirror.get(agentSessionId)?.status !== "stopped" &&
+          payload?.sessionCallback &&
+          session?.agyConversationId
+        ) {
+          this.sessionMirror.upsert(agentSessionId, {
+            ...session,
+            status: "active",
+            lastError: err.message,
+          });
+          this.watcher.start({
+            agentSessionId,
+            conversationId: session.agyConversationId,
+            issueIdentifier: session.issueIdentifier || payload?.issueContext?.identifier || "",
+            isResume: true,
+            previousTextHash: session.lastMirroredTextHash || "",
+          });
+        }
+        return;
+      }
       await this._reportJobComplete(jobId, {
         status: "failed",
         agentSessionId,

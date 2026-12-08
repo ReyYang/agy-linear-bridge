@@ -1219,6 +1219,7 @@ async function processLinearWebhookOnEdge({
   const isFollowUp = Boolean(
     action === "prompted" && (existing?.agyConversationId || existing?.claudeSessionId)
   );
+  const wasActive = Boolean(isFollowUp && existing?.status === "active");
 
   const resolvedIssueId =
     issueContext?.id || existing?.issueId || event.issue?.id || null;
@@ -1232,7 +1233,7 @@ async function processLinearWebhookOnEdge({
     issueIdentifier:
       issueContext?.identifier || existing?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
-    status: isFollowUp ? "queued_followup" : "queued",
+    status: wasActive ? "active" : isFollowUp ? "queued_followup" : "queued",
     lastActivityType: null,
     lastError: null,
   });
@@ -1246,6 +1247,7 @@ async function processLinearWebhookOnEdge({
       event,
       issueContext,
       sessionCallback,
+      ...(wasActive ? { preserveActiveOnFailure: true } : {}),
     },
   });
 
@@ -1523,11 +1525,12 @@ async function processGitHubWebhookOnEdge({
     }
 
     const attempts = prevAttempts + 1;
+    const wasActive = session?.status === "active";
     await store.upsertSession(agentSessionId, {
       ciFixAttempts: attempts,
       lastCiFixSha: ghEvent.headSha || null,
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
-      status: isClaudeRoutineSession ? "active" : "queued_followup",
+      status: isClaudeRoutineSession || wasActive ? "active" : "queued_followup",
       lastActivityType: null,
     });
 
@@ -1564,6 +1567,7 @@ async function processGitHubWebhookOnEdge({
         attempts,
         maxRounds,
         sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId),
+        ...(wasActive ? { preserveActiveOnFailure: true } : {}),
       },
     });
     return;
@@ -1634,6 +1638,7 @@ async function processGitHubWebhookOnEdge({
     }
 
     const attempts = prevAttempts + 1;
+    const wasActive = session?.status === "active";
     const externalUrls = mergeExternalUrls(baseUrls, [
       { label: `PR #${ghEvent.prNumber}`, url: ghEvent.prUrl },
     ]);
@@ -1644,7 +1649,7 @@ async function processGitHubWebhookOnEdge({
       ...(ghEvent.branch ? { prBranch: ghEvent.branch } : {}),
       reviewFixAttempts: attempts,
       externalUrls,
-      status: isClaudeRoutineSession ? "active" : "queued_followup",
+      status: isClaudeRoutineSession || wasActive ? "active" : "queued_followup",
       lastActivityType: null,
     });
     await safeUpdateSession(linearClient, { id: agentSessionId, externalUrls });
@@ -1682,6 +1687,7 @@ async function processGitHubWebhookOnEdge({
         attempts,
         maxRounds,
         sessionCallback: buildSessionCallback(publicBaseUrl, callbackSecret, agentSessionId),
+        ...(wasActive ? { preserveActiveOnFailure: true } : {}),
       },
     });
   }
@@ -2055,6 +2061,12 @@ async function handleRunnerApi({
           Array.isArray(current?.externalUrls) && current.externalUrls.length > 0
             ? current.externalUrls
             : [];
+        const preserveActiveOnFailure = Boolean(
+          body.status === "failed" &&
+            current?.status === "active" &&
+            (body.preserveActiveSession === true ||
+              existingJob?.payload?.preserveActiveOnFailure === true)
+        );
 
         if (body.sessionPatch && typeof body.sessionPatch === "object") {
           const patchToApply = sessionAlreadyTerminal
@@ -2064,6 +2076,9 @@ async function handleRunnerApi({
                 )
               )
             : { ...body.sessionPatch };
+          if (preserveActiveOnFailure && patchToApply.status === "error") {
+            patchToApply.status = "active";
+          }
           if (existingUrls.length > 0 && Array.isArray(patchToApply.externalUrls)) {
             patchToApply.externalUrls = mergeExternalUrls(existingUrls, patchToApply.externalUrls);
           }
@@ -2100,11 +2115,21 @@ async function handleRunnerApi({
           }
         }
         if (!sessionAlreadyTerminal && body.linearActivity && typeof body.linearActivity === "object") {
+          const activityPayload =
+            preserveActiveOnFailure && body.linearActivity?.content?.type === "error"
+              ? {
+                  ...body.linearActivity,
+                  content: {
+                    ...body.linearActivity.content,
+                    type: "thought",
+                  },
+                }
+              : body.linearActivity;
           await safeCreateActivity(sessionApp.linearClient, {
             agentSessionId,
-            ...body.linearActivity,
+            ...activityPayload,
           });
-          const actType = body.linearActivity?.content?.type;
+          const actType = activityPayload?.content?.type;
           if (actType === "response") {
             scheduleBackground(
               ctx,

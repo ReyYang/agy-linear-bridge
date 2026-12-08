@@ -7,6 +7,15 @@ import { isLinearThreadPlaceholder } from "./webhook.mjs";
 
 const execFileAsync = promisify(execFile);
 
+const BEARER_TOKEN_RE = /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}/gi;
+const SIGNED_URL_SIG_RE = /([?&](?:signature|token|access_token)=)[^&\s"'<>)}]+/gi;
+
+export function sanitizeLauncherDiagnosticText(text) {
+  return String(text || "")
+    .replace(BEARER_TOKEN_RE, (_m, p1, p2) => `${p1 || p2}[REDACTED]`)
+    .replace(SIGNED_URL_SIG_RE, "$1[REDACTED]");
+}
+
 class Semaphore {
   constructor(limit) {
     this.limit = Math.max(1, limit);
@@ -328,10 +337,35 @@ export function buildGitHubFeedbackPrompt({
  * Spawns isolated `agy --remote-agent` cloud sessions via `scripts/launch_remote_agent.py`.
  */
 export class RemoteAgentLauncher {
-  constructor({ config, execFileImpl = execFileAsync }) {
+  constructor({ config, execFileImpl = execFileAsync, logger = console }) {
     this.config = config;
     this.execFileImpl = execFileImpl;
+    this.logger = logger;
     this.semaphore = new Semaphore(config.launcher.maxConcurrentLaunches);
+  }
+
+  _buildLauncherError(parsed, { tag, conversationId, remoteProject }) {
+    const message = parsed?.error || "Remote agent launcher failed";
+    const safeLogTail = sanitizeLauncherDiagnosticText(parsed?.logTail || "").trim();
+    const safePtyTail = sanitizeLauncherDiagnosticText(parsed?.ptyTail || "").trim();
+    const diagParts = [
+      `tag=${tag || "job"}`,
+      conversationId ? `conv=${conversationId}` : null,
+      remoteProject ? `project=${remoteProject}` : null,
+      parsed?.logFile ? `logFile=${parsed.logFile}` : null,
+      parsed?.timings ? `timings=${JSON.stringify(parsed.timings)}` : null,
+      `error=${JSON.stringify(message)}`,
+      safeLogTail ? `logTail=${JSON.stringify(safeLogTail.slice(-400))}` : null,
+      safePtyTail ? `ptyTail=${JSON.stringify(safePtyTail.slice(-400))}` : null,
+    ].filter(Boolean);
+    this.logger?.warn?.(`[launcher] Remote launch failed ${diagParts.join(" ")}`);
+
+    const err = new Error(message);
+    if (safeLogTail) err.logTail = safeLogTail;
+    if (safePtyTail) err.ptyTail = safePtyTail;
+    if (parsed?.logFile) err.logFile = parsed.logFile;
+    if (parsed?.timings) err.timings = parsed.timings;
+    return err;
   }
 
   async launchNew({ remoteProject, mode, model = "", effort = "", issueIdentifier, prompt }) {
@@ -457,9 +491,14 @@ export class RemoteAgentLauncher {
           const lines = stdoutText.trim().split(/\r?\n/).filter(Boolean);
           const lastLine = lines[lines.length - 1] || "";
           if (lastLine.startsWith("{")) {
-            const parsedErr = JSON.parse(lastLine);
+            let parsedErr = null;
+            try {
+              parsedErr = JSON.parse(lastLine);
+            } catch {
+              parsedErr = null;
+            }
             if (parsedErr?.error) {
-              throw new Error(parsedErr.error);
+              throw this._buildLauncherError(parsedErr, { tag, conversationId, remoteProject });
             }
           }
           throw execErr;
@@ -471,7 +510,7 @@ export class RemoteAgentLauncher {
         const lastLine = lines[lines.length - 1] || "{}";
         const parsed = JSON.parse(lastLine);
         if (!parsed.ok) {
-          throw new Error(parsed.error || "Remote agent launcher failed");
+          throw this._buildLauncherError(parsed, { tag, conversationId, remoteProject });
         }
         return parsed;
       } finally {
