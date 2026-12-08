@@ -27,7 +27,12 @@ import {
   fireClaudeRoutine,
   resolveRoutineFireUrl,
 } from "./claude-routine.mjs";
-import { D1BridgeStore, D1OAuthStateStore, D1TokenStore } from "./d1-store.mjs";
+import {
+  D1BridgeStore,
+  D1OAuthStateStore,
+  D1TokenStore,
+  ensureEdgeSchema,
+} from "./d1-store.mjs";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const ANTIGRAVITY_EXTERNAL_URL = {
@@ -453,7 +458,6 @@ function createAppRegistry({ cfg, env, fetchImpl, nowFn }) {
       tokenStore,
       fetchImpl,
       nowFn,
-      sharedLockKey: `${tokenKey}:${linearConfig.clientId || "default"}`,
     });
     const linearClient = new LinearClient({ tokenManager, fetchImpl });
     return {
@@ -556,6 +560,9 @@ export function createEdgeWorkerHandler({
     try {
       const cfg = resolveEnvConfig(env);
       const publicBaseUrl = resolvePublicBaseUrl(env, url);
+      if (env.DB) {
+        await ensureEdgeSchema(env.DB);
+      }
       const stateStore = new D1OAuthStateStore(env.DB, { nowFn });
       const store = new D1BridgeStore(env.DB, { nowFn });
       const apps = createAppRegistry({ cfg, env, fetchImpl, nowFn });

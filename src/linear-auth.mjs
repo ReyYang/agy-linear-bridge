@@ -244,7 +244,12 @@ export class LinearTokenManager {
   }
 
   async getAccessToken({ forceRefresh = false, failedToken = "" } = {}) {
-    const sharedKey = this.sharedLockKey;
+    // Never share a pending Promise across separate Cloudflare Worker requests when a distributed
+    // tokenStore lock exists (avoids `handle_cross_request_promise_resolution` 500s in workerd).
+    const supportsDistLock =
+      typeof this.tokenStore?.acquireRefreshLock === "function" &&
+      typeof this.tokenStore?.releaseRefreshLock === "function";
+    const sharedKey = !supportsDistLock && this.sharedLockKey ? this.sharedLockKey : "";
     const inflight = sharedKey ? sharedInflightRefreshes.get(sharedKey) : this._inflightRefresh;
     if (inflight) {
       return inflight;

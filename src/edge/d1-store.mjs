@@ -99,37 +99,33 @@ export async function ensureEdgeSchema(db) {
   if (!db) {
     throw new Error("Missing Cloudflare D1 database binding (env.DB)");
   }
-  let ready = schemaReadyByDb.get(db);
-  if (!ready) {
-    ready = (async () => {
-      await db.batch(EDGE_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
-      // Safe migration for pre-existing live D1 `runner_jobs` tables lacking `target`.
-      const colsRes = await db.prepare("PRAGMA table_info(runner_jobs)").all();
-      const hasTarget = (colsRes?.results || []).some((c) => c?.name === "target");
-      if (!hasTarget) {
-        try {
-          await db
-            .prepare("ALTER TABLE runner_jobs ADD COLUMN target TEXT NOT NULL DEFAULT 'cloud'")
-            .run();
-        } catch (err) {
-          const msg = String(err?.message || err || "");
-          if (!/duplicate column|already exists/i.test(msg)) {
-            throw err;
-          }
-        }
-      }
-      await db
-        .prepare(
-          "CREATE INDEX IF NOT EXISTS idx_runner_jobs_target ON runner_jobs(target, status, lease_until, created_at)"
-        )
-        .run();
-    })().catch((err) => {
-      schemaReadyByDb.delete(db);
-      throw err;
-    });
-    schemaReadyByDb.set(db, ready);
+  // Store only a plain boolean (never a Promise) in module-level cache so Cloudflare Workers
+  // `handle_cross_request_promise_resolution` never fails when two requests race on a cold isolate.
+  if (schemaReadyByDb.get(db) === true) {
+    return;
   }
-  await ready;
+  await db.batch(EDGE_SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)));
+  // Safe migration for pre-existing live D1 `runner_jobs` tables lacking `target`.
+  const colsRes = await db.prepare("PRAGMA table_info(runner_jobs)").all();
+  const hasTarget = (colsRes?.results || []).some((c) => c?.name === "target");
+  if (!hasTarget) {
+    try {
+      await db
+        .prepare("ALTER TABLE runner_jobs ADD COLUMN target TEXT NOT NULL DEFAULT 'cloud'")
+        .run();
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (!/duplicate column|already exists/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  await db
+    .prepare(
+      "CREATE INDEX IF NOT EXISTS idx_runner_jobs_target ON runner_jobs(target, status, lease_until, created_at)"
+    )
+    .run();
+  schemaReadyByDb.set(db, true);
 }
 
 function sqlVal(value) {

@@ -536,6 +536,35 @@ test("D1 atomic upsertSession, job claiming/fencing/dead-letter, OAuth state con
   assert.equal(t1, "fresh-tok");
   assert.equal(t2, "fresh-tok");
   assert.equal(refreshHttpCalls, 1);
+
+  // Two distinct LinearTokenManager instances (simulating two separate Worker requests) coordinate via D1 lock
+  await tokenStore.save(
+    { accessToken: "expiring-tok-2", refreshToken: "rt-exp-2", expiresAt: nowMs + 1000 },
+    { force: true }
+  );
+  let distRefreshCalls = 0;
+  const makeRequestTm = () =>
+    new LinearTokenManager({
+      linearConfig: { clientId: "cid", clientSecret: "csec", authMode: "oauth" },
+      tokenStore,
+      nowFn,
+      fetchImpl: async () => {
+        distRefreshCalls += 1;
+        await new Promise((r) => setTimeout(r, 30));
+        return Response.json({
+          access_token: "dist-fresh-tok",
+          refresh_token: "rt-dist-fresh",
+          expires_in: 3600,
+        });
+      },
+    });
+  const [dt1, dt2] = await Promise.all([
+    makeRequestTm().getAccessToken(),
+    makeRequestTm().getAccessToken(),
+  ]);
+  assert.equal(dt1, "dist-fresh-tok");
+  assert.equal(dt2, "dist-fresh-tok");
+  assert.equal(distRefreshCalls, 1);
 });
 
 test("KeyedQueue rejection isolation, config localTimeoutSec=0 preservation, and EdgeRunner _reportJobComplete / mirror sync", async () => {
