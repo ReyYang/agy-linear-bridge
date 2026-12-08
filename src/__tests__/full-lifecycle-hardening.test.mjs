@@ -8,7 +8,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ensureProjectProvisioned } from "../auto-provision.mjs";
-import { loadProjectsConfig } from "../config.mjs";
+import { loadConfig, loadProjectsConfig } from "../config.mjs";
 import {
   D1BridgeStore,
   D1OAuthStateStore,
@@ -1056,5 +1056,77 @@ test("Layer 4 hardening: router isolation/elicit, model-selection split & resume
     );
   } finally {
     fs.rmSync(tmpOps, { recursive: true, force: true });
+  }
+});
+
+test("agy 1.5.26 startup regression: MiniTerm ?1049h/?1049l alt-screen restore, transient auth splash safety, watcher prose safety, and default router model", async () => {
+  const py = [
+    "import importlib.util, json, sys",
+    "def load(name, p):",
+    "  s = importlib.util.spec_from_file_location(name, p)",
+    "  m = importlib.util.module_from_spec(s)",
+    "  s.loader.exec_module(m)",
+    "  return m",
+    "p = load('p', sys.argv[1])",
+    "w = load('w', sys.argv[2])",
+    "# 1) Exact agy 1.5.26 startup splash in ?1049h followed by ?1049l must leave ZERO 'not signed in' residue",
+    "t = p.MiniTerm(rows=40, cols=120, max_scrollback=100)",
+    "t.feed('\\x1b[?1049h\\x1b[H\\x1b[2J\\n Welcome to the Antigravity CLI. You are currently not signed in.\\r\\n\\n ⣷  Signing in...')",
+    "in_alt_lines = t.lines()",
+    "t.feed('\\x1b[?1049l\\r\\x1b[J\\n      Antigravity CLI 1.5.26\\n     user@example.com\\n    remote workspace\\n' + '─'*40 + '\\n>\\n' + '─'*40 + '\\n? for shortcuts')",
+    "after_exit_lines = t.lines()",
+    "after_raw_lines = t.raw_lines()",
+    "# 2) classify_auth_screen distinguishes transient splash, authenticated log, and true login menu",
+    "cls_splash = p.classify_auth_screen(in_alt_lines, '')",
+    "cls_authed_log = p.classify_auth_screen(in_alt_lines, 'I1208 OAuth: authenticated successfully as user@example.com')",
+    "cls_login_menu = p.classify_auth_screen(['Welcome to the Antigravity CLI. You are currently not signed in.', 'Select login method:', '> 1. Google OAuth'], '')",
+    "cls_clean = p.classify_auth_screen(after_exit_lines, '')",
+    "# 3) Watcher must NOT treat assistant prose quoting auth errors or transient Signing in splash as cliError",
+    "prose_lines = ['> Fix the auth error', '▸ Thought for 2s', '  Fixed \"You are currently not signed in\" and \"Please sign in\" false positives.', '─'*30, '>', '─'*30, '? for shortcuts']",
+    "prose_snap = w.extract_snapshot(prose_lines)",
+    "splash_snap = w.extract_snapshot(in_alt_lines)",
+    "real_err_snap = w.extract_snapshot(['Welcome to the Antigravity CLI. You are currently not signed in.', 'Select login method:', '> 1. Google OAuth'])",
+    "print(json.dumps({",
+    "  'inAltHasNotSignedIn': any('not signed in' in l for l in in_alt_lines),",
+    "  'afterExitHasNotSignedIn': any('not signed in' in l for l in after_exit_lines),",
+    "  'afterRawHasNotSignedIn': any('not signed in' in l for l in after_raw_lines),",
+    "  'afterExitHasBanner': any('Antigravity CLI 1.5.26' in l for l in after_exit_lines),",
+    "  'clsSplash': cls_splash,",
+    "  'clsAuthedLog': cls_authed_log,",
+    "  'clsLoginMenu': cls_login_menu,",
+    "  'clsClean': cls_clean,",
+    "  'proseCliError': prose_snap['cliError'],",
+    "  'proseIsIdle': prose_snap['isIdle'],",
+    "  'splashCliError': splash_snap['cliError'],",
+    "  'realErrCliError': real_err_snap['cliError'],",
+    "  'realErrIsIdle': real_err_snap['isIdle'],",
+    "}, ensure_ascii=False))",
+  ].join("\n");
+
+  const out = JSON.parse(
+    execFileSync("python3", ["-c", py, PROVISION_SCRIPT, WATCH_SCRIPT], {
+      encoding: "utf8",
+    })
+  );
+  assert.equal(out.inAltHasNotSignedIn, true);
+  assert.equal(out.afterExitHasNotSignedIn, false, "?1049l must clear transient alt-screen login text");
+  assert.equal(out.afterRawHasNotSignedIn, false, "alt-screen lines must never leak into scrollback");
+  assert.equal(out.afterExitHasBanner, true);
+  assert.equal(out.clsSplash, "transient_unauth");
+  assert.equal(out.clsAuthedLog, "authenticated");
+  assert.equal(out.clsLoginMenu, "login_prompt");
+  assert.equal(out.clsClean, null);
+  assert.equal(out.proseCliError, "", "assistant prose mentioning auth errors must not trigger cliError");
+  assert.equal(out.proseIsIdle, true);
+  assert.equal(out.splashCliError, "", "transient Signing in splash must not trigger cliError");
+  assert.match(out.realErrCliError, /not signed in/i);
+  assert.equal(out.realErrIsIdle, false);
+
+  const tmpCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cfg-default-"));
+  try {
+    const defaultCfg = loadConfig(tmpCfgDir, {});
+    assert.equal(defaultCfg.router.model, "gemini-4-carbon-low");
+  } finally {
+    fs.rmSync(tmpCfgDir, { recursive: true, force: true });
   }
 });

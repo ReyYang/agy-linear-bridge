@@ -236,7 +236,7 @@ See [.env.example](.env.example) for the full template:
 | `WORKER_CUSTOM_DOMAIN` | — | Deploy CLI | Optional custom domain(s) attached in `cloudflare.config.ts` |
 | `LINEAR_CLIENT_ID` / `LINEAR_CLIENT_SECRET` / `LINEAR_WEBHOOK_SECRET` | — | Edge / Local Server | Linear OAuth application credentials (`actor=app`) |
 | `ROUTER_MODE` | `hybrid` | Runner / Local Server | `hybrid` (rules first, stateless `agy -p` fallback) or `rules` |
-| `ROUTER_MODEL` | `gemini-3.8-flash-low` | Runner / Local Server | Model used by stateless fallback router |
+| `ROUTER_MODEL` | `gemini-4-carbon-low` | Runner / Local Server | Model used by stateless fallback router |
 | `AGY_REMOTE_MODE` | `accept-edits` | Runner / Local Server | Default `agy --remote-agent --mode` unless overridden by project or `WORKFLOW.md` |
 | `AGY_BIN` | `agy` | Runner / Local Server | Path or binary name for Antigravity CLI |
 | `WATCHER_ENABLED` | `true` | Runner / Local Server | Enable read-only PTY live stream watcher alongside HTTPS callbacks |

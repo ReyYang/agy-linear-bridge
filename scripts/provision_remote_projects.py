@@ -68,6 +68,33 @@ CLOUD_PROJECT_NOT_FOUND_RE = re.compile(
     r'Cloud project "([^"]+)" not found', re.IGNORECASE
 )
 CHECKED_MARK_RE = re.compile(r"(\[[^\s\]]\]|[☑✓✔●])")
+AUTH_NOT_SIGNED_IN_RE = re.compile(r"You are currently not signed in", re.IGNORECASE)
+AUTH_LOGIN_METHOD_RE = re.compile(r"Select login method\b", re.IGNORECASE)
+AUTH_SIGNING_IN_RE = re.compile(r"\bSigning in\b", re.IGNORECASE)
+AUTH_LOG_OK_RE = re.compile(
+    r"(?:OAuth:\s*authenticated successfully|ChainedAuth:\s*authenticated\b)",
+    re.IGNORECASE,
+)
+
+
+def classify_auth_screen(screen_lines: list[str], log_text: str = "") -> str | None:
+    """Distinguish real interactive login blocks from agy's transient startup splash.
+
+    Returns:
+      - 'authenticated': log already confirms OAuth/keyring authentication succeeded
+      - 'login_prompt': interactive login menu ('Select login method') shown without 'Signing in'
+      - 'transient_unauth': 'You are currently not signed in' shown (possibly during 'Signing in...')
+      - None: no unauthenticated indicator visible on screen
+    """
+    if AUTH_LOG_OK_RE.search(log_text or ""):
+        return "authenticated"
+    if not any(AUTH_NOT_SIGNED_IN_RE.search(line) for line in screen_lines):
+        return None
+    has_login_menu = any(AUTH_LOGIN_METHOD_RE.search(line) for line in screen_lines)
+    has_signing_in = any(AUTH_SIGNING_IN_RE.search(line) for line in screen_lines)
+    if has_login_menu and not has_signing_in:
+        return "login_prompt"
+    return "transient_unauth"
 
 
 def _char_display_width(ch: str) -> int:
@@ -94,6 +121,8 @@ class MiniTerm:
         self.c = 0
         self._pending_wrap = False
         self._saved_cursor = (0, 0)
+        self._in_alt_screen = False
+        self._main_screen_state: tuple[list[list[str]], int, int, bool] | None = None
         self.partial = ""
         self._last_char = " "
 
@@ -102,7 +131,7 @@ class MiniTerm:
         steps = max(0, min(self.rows, count))
         if steps <= 0:
             return
-        if self.max_scrollback > 0:
+        if self.max_scrollback > 0 and not self._in_alt_screen:
             for row in self.grid[:steps]:
                 self.scrollback.append("".join(row).rstrip())
             if len(self.scrollback) > self.max_scrollback:
@@ -229,14 +258,42 @@ class MiniTerm:
                         self.r = max(0, min(self.rows - 1, (nums[0] - 1 if nums else 0)))
                         self._pending_wrap = False
                     elif cmd == "h":
-                        if params.startswith("?") and any(
-                            p in ("1049", "1047", "47") for p in params[1:].split(";")
-                        ):
-                            self.grid = [[" "] * self.cols for _ in range(self.rows)]
-                            self.scrollback.clear()
-                            self.r = 0
-                            self.c = 0
-                            self._pending_wrap = False
+                        if params.startswith("?"):
+                            priv_codes = params[1:].split(";")
+                            if any(p in ("1049", "1047", "47") for p in priv_codes):
+                                if not self._in_alt_screen:
+                                    self._main_screen_state = (
+                                        [row[:] for row in self.grid],
+                                        self.r,
+                                        self.c,
+                                        self._pending_wrap,
+                                    )
+                                    self._in_alt_screen = True
+                                self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                                self.r = 0
+                                self.c = 0
+                                self._pending_wrap = False
+                    elif cmd == "l":
+                        if params.startswith("?"):
+                            priv_codes = params[1:].split(";")
+                            if any(p in ("1049", "1047", "47") for p in priv_codes):
+                                if self._in_alt_screen:
+                                    if self._main_screen_state is not None:
+                                        saved_grid, saved_r, saved_c, saved_wrap = (
+                                            self._main_screen_state
+                                        )
+                                        self.grid = saved_grid
+                                        if "1049" in priv_codes:
+                                            self.r = saved_r
+                                            self.c = saved_c
+                                            self._pending_wrap = saved_wrap
+                                        self._main_screen_state = None
+                                    else:
+                                        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                                        self.r = 0
+                                        self.c = 0
+                                        self._pending_wrap = False
+                                    self._in_alt_screen = False
                     elif cmd == "J":
                         self._pending_wrap = False
                         mode = nums[0] if nums else 0
@@ -391,7 +448,7 @@ class MiniTerm:
     def raw_lines(self) -> list[str]:
         """Return scrollback + grid rows preserving internal blank lines for paragraph reconstruction."""
         grid_rows = self.viewport_lines()
-        if self.scrollback:
+        if self.scrollback and not self._in_alt_screen:
             return [*self.scrollback, *grid_rows]
         return grid_rows
 
@@ -607,11 +664,22 @@ class PtySession:
     def wait_log(self, pattern: str, timeout: float = 30.0) -> str:
         deadline = time.monotonic() + timeout
         regex = re.compile(pattern, re.IGNORECASE)
+        not_signed_in_since: float | None = None
         while time.monotonic() < deadline:
             self.pump(0.2)
             txt = read_log_safe(self.log_path)
             if regex.search(txt):
                 return txt
+            auth_state = classify_auth_screen(self.term.lines(), txt)
+            if auth_state in ("login_prompt", "transient_unauth"):
+                now = time.monotonic()
+                if not_signed_in_since is None:
+                    not_signed_in_since = now
+                grace = 2.0 if auth_state == "login_prompt" else 10.0
+                if now - not_signed_in_since >= grace:
+                    raise RuntimeError("agy CLI is not signed in (authentication required)")
+            else:
+                not_signed_in_since = None
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"agy exited early with code {self.proc.returncode}")
         raise TimeoutError(f"Timed out waiting for log pattern: {pattern}")

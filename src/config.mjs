@@ -332,7 +332,7 @@ export function loadConfig(
     },
     router: {
       mode: parseRouterMode(env.ROUTER_MODE),
-      model: env.ROUTER_MODEL || "gemini-3.8-flash-low",
+      model: env.ROUTER_MODEL || "gemini-4-carbon-low",
       timeoutMs:
         Number.isFinite(routerTimeoutMs) && routerTimeoutMs > 0 ? routerTimeoutMs : 90000,
     },

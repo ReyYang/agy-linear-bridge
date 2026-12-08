@@ -25,6 +25,7 @@ if _SCRIPTS_DIR not in sys.path:
 from provision_remote_projects import (
     MiniTerm,
     TerminationRequested,
+    classify_auth_screen,
     install_termination_handlers,
     make_pty_child_preexec,
     terminate_process_group,
@@ -48,7 +49,6 @@ LOCAL_CONV_RE = re.compile(
 SEND_MSG_RE = re.compile(r"Sending user message to conversation", re.IGNORECASE)
 FORWARDING_MSG_RE = re.compile(r"Forwarding user message", re.IGNORECASE)
 HANDLE_USER_INPUT_RE = re.compile(r"HandleUserInput called with text:", re.IGNORECASE)
-NOT_SIGNED_IN_RE = re.compile(r"You are currently not signed in", re.IGNORECASE)
 BRACKETED_PASTE_ENABLE_RE = re.compile(rb"\x1b\[\?[0-9;]*2004[0-9;]*h")
 PASTE_CONTROL_STRIP_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 LOADING_CONV_RE = re.compile(r"Loading conversation\b", re.IGNORECASE)
@@ -478,15 +478,24 @@ def main() -> int:
 
         # Phase 1: Wait for remote project / conversation readiness in log
         ready_deadline = start_time + args.ready_timeout
+        not_signed_in_since: float | None = None
         while time.monotonic() < ready_deadline:
             exited = pump_io(master_fd, proc, 0.2, handle_chunk)
             log_now = read_log_safe(log_path)
             if wait_ready_re.search(log_now):
                 cloud_ready_at = time.monotonic() - start_time
                 break
-            if any(NOT_SIGNED_IN_RE.search(line) for line in screen.lines()):
-                error_message = "agy CLI is not signed in (authentication required)"
-                break
+            auth_state = classify_auth_screen(screen.lines(), log_now)
+            if auth_state in ("login_prompt", "transient_unauth"):
+                now_mono = time.monotonic()
+                if not_signed_in_since is None:
+                    not_signed_in_since = now_mono
+                grace = 2.0 if auth_state == "login_prompt" else 10.0
+                if now_mono - not_signed_in_since >= grace:
+                    error_message = "agy CLI is not signed in (authentication required)"
+                    break
+            else:
+                not_signed_in_since = None
             if exited:
                 error_message = "agy exited before cloud readiness"
                 break

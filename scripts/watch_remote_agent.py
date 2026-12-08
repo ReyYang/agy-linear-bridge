@@ -74,7 +74,7 @@ CALLBACK_ECHO_LINE_RE = re.compile(
 )
 WORKSPACE_BANNER_RE = re.compile(r"(?:\)|remote)\s+workspace$", re.IGNORECASE)
 CLI_FATAL_SCREEN_RE = re.compile(
-    r"(?:You are currently not signed in|Please sign in|Conversation not found|Failed to load conversation)",
+    r"^(?:Welcome to the Antigravity CLI\.\s*You are currently not signed in\b|You are currently not signed in\b|Please sign in\b|Select login method:|(?:Error:\s*)?(?:Conversation not found|Failed to load conversation)\b)",
     re.IGNORECASE,
 )
 CALLBACK_CMD_RE = re.compile(
@@ -396,6 +396,7 @@ def extract_snapshot(
 
     raw_spinner_text = ""
     has_loading_spinner = False
+    has_signing_in_spinner = False
     for s in active_status_window:
         m = SPINNER_LINE_RE.match(s)
         if m:
@@ -403,7 +404,7 @@ def extract_snapshot(
             if LOADING_CONV_RE.match(candidate):
                 has_loading_spinner = True
             elif STARTUP_BANNER_SPINNER_RE.match(candidate):
-                continue
+                has_signing_in_spinner = True
             elif candidate:
                 raw_spinner_text = candidate
 
@@ -438,11 +439,22 @@ def extract_snapshot(
             if param:
                 actions.append({"action": verb, "parameter": param[:300]})
 
-    cli_error_line = next(
-        (s for s in live_non_empty[-8:] if CLI_FATAL_SCREEN_RE.search(s)),
-        "",
-    )
     is_running = bool(has_esc_cancel or raw_spinner_text or running_task)
+    has_ready_prompt = bool(has_shortcuts or has_prompt_box)
+    has_turn_structure = bool(
+        actions
+        or latest_thought
+        or latest_more_actions
+        or (has_ready_prompt and any(PROMPT_ECHO_RE.match(raw) for raw in content_lines))
+    )
+    cli_error_line = (
+        ""
+        if (is_running or has_signing_in_spinner or has_turn_structure)
+        else next(
+            (s for s in live_non_empty[-8:] if CLI_FATAL_SCREEN_RE.search(s)),
+            "",
+        )
+    )
     has_conversation_content = bool(
         actions
         or latest_thought
@@ -453,7 +465,6 @@ def extract_snapshot(
             if l.strip()
         )
     )
-    has_ready_prompt = bool(has_shortcuts or has_prompt_box)
     is_idle = bool(
         has_ready_prompt
         and has_conversation_content
