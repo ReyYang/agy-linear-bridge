@@ -21,7 +21,7 @@ import {
   shouldPassEffortFlag,
 } from "./model-selection.mjs";
 import { matchProjectDeterministically, routeIssue } from "./router.mjs";
-import { RemoteStreamWatcher } from "./watcher.mjs";
+import { extractPromptAnchors, RemoteStreamWatcher } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
 
 function getEnvDeniedPathPatterns() {
@@ -840,8 +840,11 @@ export class EdgeRunner {
         promptContext: event.promptContext,
         guidance: event.guidance,
         sessionCallback,
-        watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
+        watcherMirrorsCompletion: false,
       });
+      const { promptAnchor, promptTail } = extractPromptAnchors(
+        comment?.body || event.promptContext || ""
+      );
 
       const modelChoice = resolveModelSelection({
         commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
@@ -909,6 +912,8 @@ export class EdgeRunner {
           issueIdentifier,
           isResume: true,
           previousTextHash: existing.lastMirroredTextHash || "",
+          promptAnchor,
+          promptTail,
         });
       }
       return;
@@ -1410,7 +1415,7 @@ export class EdgeRunner {
       memoryBank,
       memoryContext,
       sessionCallback,
-      watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
+      watcherMirrorsCompletion: false,
     });
 
     const resolvedMode =
@@ -1807,8 +1812,9 @@ export class EdgeRunner {
       feedback: ghEvent,
       memoryBank: existing.memoryBank || "",
       sessionCallback,
-      watcherMirrorsCompletion: this.config?.watcher?.enabled !== false,
+      watcherMirrorsCompletion: false,
     });
+    const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
 
     this.watcher.stop(agentSessionId);
     const feedbackModel = resolveModelSelection({
@@ -1853,6 +1859,8 @@ export class EdgeRunner {
         issueIdentifier: existing.issueIdentifier || "",
         isResume: true,
         previousTextHash: existing.lastMirroredTextHash || "",
+        promptAnchor,
+        promptTail,
       });
     }
   }

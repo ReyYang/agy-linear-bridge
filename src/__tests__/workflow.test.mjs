@@ -110,3 +110,28 @@ test("WorkflowLoader loads local WORKFLOW.md first, fetches via gh api with TTL 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("WorkflowLoader gracefully disables remote gh fetches after ENOENT without repeated spawns", async () => {
+  let spawnCount = 0;
+  const infoLogs = [];
+  const loader = new WorkflowLoader({
+    config: { workflow: { enabled: true, ghBin: "gh" } },
+    logger: {
+      info(msg) {
+        infoLogs.push(msg);
+      },
+      warn() {},
+    },
+    execFileImpl: async () => {
+      spawnCount += 1;
+      const err = new Error("spawn gh ENOENT");
+      err.code = "ENOENT";
+      throw err;
+    },
+  });
+
+  assert.equal(await loader.load({ githubRepo: "acme/repo1" }), null);
+  assert.equal(await loader.load({ githubRepo: "acme/repo2" }), null);
+  assert.equal(spawnCount, 1);
+  assert.equal(infoLogs.length, 1);
+});

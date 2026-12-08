@@ -11,6 +11,7 @@ import { resolveModelSelection } from "./model-selection.mjs";
 import { routeIssue } from "./router.mjs";
 import { KeyedQueue } from "./store.mjs";
 import { createSessionCallbackToken } from "./webhook.mjs";
+import { extractPromptAnchors } from "./watcher.mjs";
 import { WorkflowLoader } from "./workflow.mjs";
 
 export { mergeExternalUrls };
@@ -199,8 +200,6 @@ export class EventDispatcher {
     const comment = event.promptBody
       ? { body: event.promptBody }
       : event.comment || null;
-    const watcherMirrorsCompletion =
-      this.config?.watcher?.enabled !== false && Boolean(this.watcher);
     const prompt = buildFollowUpPrompt({
       issueIdentifier,
       branchName: existing.suggestedBranchName || "",
@@ -208,8 +207,11 @@ export class EventDispatcher {
       promptContext: event.promptContext,
       guidance: event.guidance,
       sessionCallback,
-      watcherMirrorsCompletion,
+      watcherMirrorsCompletion: false,
     });
+    const { promptAnchor, promptTail } = extractPromptAnchors(
+      comment?.body || event.promptContext || ""
+    );
 
     const modelChoice = resolveModelSelection({
       commentText: [comment?.body, event.promptContext].filter(Boolean).join("\n\n"),
@@ -266,6 +268,8 @@ export class EventDispatcher {
         issueIdentifier,
         isResume: true,
         previousTextHash: existing.lastMirroredTextHash || "",
+        promptAnchor,
+        promptTail,
       });
     }
   }
@@ -392,8 +396,6 @@ export class EventDispatcher {
 
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
     const sessionCallback = this._buildSessionCallback(agentSessionId);
-    const watcherMirrorsCompletion =
-      this.config?.watcher?.enabled !== false && Boolean(this.watcher);
     const prompt = buildDispatchPrompt({
       issueContext,
       comment: event.promptBody
@@ -407,7 +409,7 @@ export class EventDispatcher {
       memoryBank,
       memoryContext,
       sessionCallback,
-      watcherMirrorsCompletion,
+      watcherMirrorsCompletion: false,
     });
 
     if (this.stopRequested.has(agentSessionId)) {
@@ -647,16 +649,15 @@ export class EventDispatcher {
         const attempts = prevAttempts + 1;
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
         const sessionCallback = this._buildSessionCallback(agentSessionId);
-        const watcherMirrorsCompletion =
-          this.config?.watcher?.enabled !== false && Boolean(this.watcher);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
           memoryBank: latest.memoryBank || "",
           sessionCallback,
-          watcherMirrorsCompletion,
+          watcherMirrorsCompletion: false,
         });
+        const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
 
         this.watcher?.stop(agentSessionId);
         this.sessionStore.upsert(agentSessionId, {
@@ -698,6 +699,8 @@ export class EventDispatcher {
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
             previousTextHash: latest.lastMirroredTextHash || "",
+            promptAnchor,
+            promptTail,
           });
         }
         return { handled: true, action: "ci_resumed", agentSessionId };
@@ -771,16 +774,15 @@ export class EventDispatcher {
         ]);
         const branchName = ghEvent.branch || latest.prBranch || latest.suggestedBranchName || "";
         const sessionCallback = this._buildSessionCallback(agentSessionId);
-        const watcherMirrorsCompletion =
-          this.config?.watcher?.enabled !== false && Boolean(this.watcher);
         const prompt = buildGitHubFeedbackPrompt({
           issueIdentifier: latest.issueIdentifier,
           branchName,
           feedback: ghEvent,
           memoryBank: latest.memoryBank || "",
           sessionCallback,
-          watcherMirrorsCompletion,
+          watcherMirrorsCompletion: false,
         });
+        const { promptAnchor, promptTail } = extractPromptAnchors(prompt);
 
         this.watcher?.stop(agentSessionId);
         this.sessionStore.upsert(agentSessionId, {
@@ -835,6 +837,8 @@ export class EventDispatcher {
             issueIdentifier: latest.issueIdentifier || "",
             isResume: true,
             previousTextHash: latest.lastMirroredTextHash || "",
+            promptAnchor,
+            promptTail,
           });
         }
         return { handled: true, action: "review_resumed", agentSessionId };

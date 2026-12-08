@@ -1232,9 +1232,9 @@ test("EventDispatcher simplifies prompts when watcher mirrors completion and pre
     });
 
     assert.equal(launches.length, 1);
-    assert.ok(launches[0].prompt.includes("## Linear Sync"));
-    assert.ok(!launches[0].prompt.includes("Authorization: Bearer"));
-    assert.ok(!launches[0].prompt.includes("curl -fsS"));
+    assert.ok(launches[0].prompt.includes("## Linear Agent Session Callback Protocol"));
+    assert.ok(launches[0].prompt.includes("Authorization: Bearer"));
+    assert.ok(launches[0].prompt.includes("COMPLETE, full Markdown reply"));
     assert.equal(watcherStarts.length, 1);
 
     // Simulate watcher storing mirrored text hash, then follow-up resume
@@ -1248,11 +1248,13 @@ test("EventDispatcher simplifies prompts when watcher mirrors completion and pre
     });
 
     assert.equal(resumes.length, 1);
-    assert.equal(resumes[0].prompt, "你现在在干嘛？");
+    assert.ok(resumes[0].prompt.startsWith("你现在在干嘛？\n\n> Callback "));
+    assert.ok(resumes[0].prompt.includes("Authorization: Bearer"));
     assert.equal(watcherStarts.length, 2);
     assert.equal(watcherStarts[1].previousTextHash, "hash-prev-1");
+    assert.equal(watcherStarts[1].promptAnchor, "你现在在干嘛？");
 
-    // Clean vs legacy GitHub feedback prompt
+    // Explicit watcher-only vs primary-callback GitHub feedback prompts
     const cleanGhPrompt = buildGitHubFeedbackPrompt({
       issueIdentifier: "ENG-700",
       branchName: "eng-700-clean",
@@ -1266,7 +1268,7 @@ test("EventDispatcher simplifies prompts when watcher mirrors completion and pre
     });
     assert.ok(!cleanGhPrompt.includes("Authorization: Bearer"));
 
-    const legacyGhPrompt = buildGitHubFeedbackPrompt({
+    const primaryCallbackGhPrompt = buildGitHubFeedbackPrompt({
       issueIdentifier: "ENG-700",
       branchName: "eng-700-clean",
       feedback: { kind: "ci_failure", repo: "acme/app", name: "test", conclusion: "failure" },
@@ -1275,11 +1277,10 @@ test("EventDispatcher simplifies prompts when watcher mirrors completion and pre
         callbackUrl: "https://bridge.example.com/api/sessions/ase-clean-1/activity",
         callbackToken: "tok-123",
       },
-      watcherMirrorsCompletion: false,
     });
-    assert.ok(legacyGhPrompt.includes("Authorization: Bearer tok-123"));
+    assert.ok(primaryCallbackGhPrompt.includes("Authorization: Bearer tok-123"));
 
-    // Legacy fallback when watcher.enabled === false even if watcher object is passed
+    // Callback remains primary even when watcher.enabled === false
     config.watcher.enabled = false;
     await dispatcher.enqueue({
       type: "AgentSessionEvent",

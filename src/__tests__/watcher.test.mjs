@@ -1038,3 +1038,134 @@ test("RemoteStreamWatcher StringDecoder reassembles 3-byte UTF-8 CJK characters 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MiniTerm handles VT100 tabs (8-col stops), reverse index, scrollback, and prevents Thought-header overwrite corruption", () => {
+  const provScript = path.resolve(
+    import.meta.dirname,
+    "..",
+    "..",
+    "scripts",
+    "provision_remote_projects.py"
+  );
+  const py = [
+    "import importlib.util, json, sys",
+    "spec_p = importlib.util.spec_from_file_location('p', sys.argv[1])",
+    "mod_p = importlib.util.module_from_spec(spec_p)",
+    "spec_p.loader.exec_module(mod_p)",
+    "spec_w = importlib.util.spec_from_file_location('w', sys.argv[2])",
+    "mod_w = importlib.util.module_from_spec(spec_w)",
+    "spec_w.loader.exec_module(mod_w)",
+    "# 1) Exact YHU-8 regression: `▸ Thought for 7s` (16 cols) updated via `\\r\\t\\t, 1.0k tokens`",
+    "t = mod_p.MiniTerm(rows=12, cols=80)",
+    "t.feed('▸ Thought for 7s\\r\\t\\t, 1.0k tokens\\r\\n\\r\\n  正文第一行\\r\\n      • 二级条目\\r\\n')",
+    "t.feed('─' * 40 + '\\r\\n>\\r\\n' + '─' * 40 + '\\r\\n? for shortcuts')",
+    "snap = mod_w.extract_snapshot(t.raw_lines())",
+    "# 2) Scrollback preserves lines scrolled past viewport height when max_scrollback > 0",
+    "t2 = mod_p.MiniTerm(rows=4, cols=40, max_scrollback=20)",
+    "for i in range(1, 8): t2.feed(f'line-{i}\\r\\n')",
+    "# 3) Reverse index (ESC M) and save/restore cursor (ESC 7 / ESC 8)",
+    "t3 = mod_p.MiniTerm(rows=4, cols=40)",
+    "t3.feed('row0\\r\\nrow1\\x1b7\\x1bMtop\\x1b8!')",
+    "print(json.dumps({",
+    "  'header': t.raw_lines()[0],",
+    "  'finalText': snap['finalText'],",
+    "  'scrollback_raw': [l for l in t2.raw_lines() if l],",
+    "  'ri_rows': t3.raw_lines()[:2],",
+    "}, ensure_ascii=False))",
+  ].join("\n");
+  const out = JSON.parse(
+    execFileSync("python3", ["-c", py, provScript, WATCH_SCRIPT], { encoding: "utf8" })
+  );
+  assert.equal(out.header, "▸ Thought for 7s, 1.0k tokens");
+  assert.equal(out.finalText, "正文第一行\n    • 二级条目");
+  assert.ok(!out.finalText.includes("1.0k tokens"));
+  assert.deepEqual(out.scrollback_raw, [
+    "line-1",
+    "line-2",
+    "line-3",
+    "line-4",
+    "line-5",
+    "line-6",
+    "line-7",
+  ]);
+  assert.equal(out.ri_rows[0], "row0top");
+  assert.equal(out.ri_rows[1], "row1!");
+});
+
+test("watch_remote_agent.py blocks stale Turn-1 replay on resume even when hash differs (YHU-8 Turn-2 regression) and scopes turns strictly past last prompt", () => {
+  const py = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('w', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "h1_corrupt = mod.compute_text_hash(', 1.0k tokens 7s\\n\\n  Turn 1 old reply')",
+    "h1_clean = mod.compute_text_hash('Turn 1 old reply')",
+    "h2_new = mod.compute_text_hash('Turn 2 real reply')",
+    "# 1) Turn 1 completed with different hash (or via Callback with empty hash); at t=60s still showing Turn 1 unchanged -> BLOCKED",
+    "blocked_initial_same = mod.should_emit_idle(is_idle=True, final_text='Turn 1 old reply', saw_running=False, is_resume=True, elapsed_since_attached=60.0, idle_stable_seconds=50.0, previous_text_hash=h1_corrupt, final_text_hash=h1_clean, initial_idle_hash=h1_clean, prompt_anchor='2：本月先攒和存着', prompt_anchor_seen=False)",
+    "blocked_no_prev_hash = mod.should_emit_idle(is_idle=True, final_text='Turn 1 old reply', saw_running=False, is_resume=True, elapsed_since_attached=120.0, idle_stable_seconds=100.0, previous_text_hash='', final_text_hash=h1_clean, initial_idle_hash=h1_clean)",
+    "# 2) Fast Turn 2 finished before attach: prompt anchor IS above new reply -> ALLOWED after grace",
+    "allowed_fast_anchor = mod.should_emit_idle(is_idle=True, final_text='Turn 2 real reply', saw_running=False, is_resume=True, elapsed_since_attached=50.0, idle_stable_seconds=12.0, previous_text_hash=h1_clean, final_text_hash=h2_new, initial_idle_hash=h2_new, prompt_anchor='2：本月先攒和存着', prompt_anchor_seen=True)",
+    "# 3) Turn 2 prompt echoed on screen with multi-line continuation & no Thought marker yet must NOT leak Turn 1 or user prompt",
+    "mid_turn2_frame = [",
+    "  '▸ Thought for 7s, 1.0k tokens',",
+    "  '  Turn 1 old reply',",
+    "  '> 1：B',",
+    "  '  2：本月先攒和存着是两个概念',",
+    "  '  我觉得这里逻辑有点乱',",
+    "  '  > Callback (primary lossless Markdown reply): POST https://edge/api/sessions/s1/activity · Authorization: Bearer supersecret12345678901234567890',",
+    "  '─' * 40,",
+    "  '>',",
+    "  '─' * 40,",
+    "  '? for shortcuts',",
+    "]",
+    "mid_snap = mod.extract_snapshot(mid_turn2_frame, prompt_anchor='2：本月先攒和存着', prompt_tail='我觉得这里逻辑有点乱')",
+    "# 4) Completed Turn 2 after prompt anchor sets hasPromptAnchor=True and redacts any Bearer token",
+    "done_turn2_frame = [",
+    "  '▸ Thought for 7s, 1.0k tokens',",
+    "  '  Turn 1 old reply',",
+    "  '> 1：B',",
+    "  '  2：本月先攒和存着是两个概念',",
+    "  '▸ Thought for 1m 20s, 7.3k tokens',",
+    "  '  太好了，这样拆开想清楚很多。',",
+    "  '  (debug Authorization: Bearer tok_secret_value_1234567890123456)',",
+    "  '─' * 40,",
+    "  '>',",
+    "  '─' * 40,",
+    "  '? for shortcuts',",
+    "]",
+    "done_snap = mod.extract_snapshot(done_turn2_frame, prompt_anchor='2：本月先攒和存着', prompt_tail='我觉得这里逻辑有点乱')",
+    "# 5) Stray `, 1.0k tokens 7s` chrome line is stripped and never breaks dedent",
+    "stray_frame = [",
+    "  '● Ran 2 commands (git status)',",
+    "  ', 1.0k tokens 7s',",
+    "  '',",
+    "  '  正文第一行',",
+    "  '      • 子条目',",
+    "  '─' * 40,",
+    "  '>',",
+    "  '─' * 40,",
+    "  '? for shortcuts',",
+    "]",
+    "stray_snap = mod.extract_snapshot(stray_frame)",
+    "print(json.dumps({",
+    "  'blocked_initial_same': blocked_initial_same,",
+    "  'blocked_no_prev_hash': blocked_no_prev_hash,",
+    "  'allowed_fast_anchor': allowed_fast_anchor,",
+    "  'mid_finalText': mid_snap['finalText'],",
+    "  'done_finalText': done_snap['finalText'],",
+    "  'done_hasPromptAnchor': done_snap['hasPromptAnchor'],",
+    "  'stray_finalText': stray_snap['finalText'],",
+    "}, ensure_ascii=False))",
+  ].join("\n");
+  const out = JSON.parse(execFileSync("python3", ["-c", py, WATCH_SCRIPT], { encoding: "utf8" }));
+  assert.equal(out.blocked_initial_same, false);
+  assert.equal(out.blocked_no_prev_hash, false);
+  assert.equal(out.allowed_fast_anchor, true);
+  assert.equal(out.mid_finalText, "");
+  assert.equal(out.done_hasPromptAnchor, true);
+  assert.match(out.done_finalText, /太好了，这样拆开想清楚很多。/);
+  assert.ok(!out.done_finalText.includes("tok_secret_value_1234567890123456"));
+  assert.match(out.done_finalText, /Authorization: Bearer \[redacted\]/);
+  assert.equal(out.stray_finalText, "正文第一行\n    • 子条目");
+});

@@ -349,9 +349,8 @@ test("Cloudflare Edge Worker + D1 + Outbound EdgeRunner end-to-end: offline queu
     launches[0].prompt,
     /Suggested branch name: antigravity\/eng-500-optimize-worker-queue/
   );
-  assert.match(launches[0].prompt, /## Linear Sync/);
-  assert.ok(!launches[0].prompt.includes("Authorization: Bearer"));
-  assert.ok(!launches[0].prompt.includes("curl -fsS"));
+  assert.match(launches[0].prompt, /## Linear Agent Session Callback Protocol/);
+  assert.ok(launches[0].prompt.includes("Authorization: Bearer"));
   assert.equal(watcherStarts.length, 1);
   assert.equal(watcherStarts[0].conversationId, "conv-edge-500");
 
@@ -1232,8 +1231,8 @@ test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent,
   const origLaunch = runner.launcher.launchNew;
   runner.launcher.launchNew = async (args) => {
     const out = await origLaunch(args);
-    assert.ok(args.prompt.includes("## Linear Sync"));
-    assert.ok(!args.prompt.includes("Authorization: Bearer"));
+    assert.ok(args.prompt.includes("## Linear Agent Session Callback Protocol"));
+    assert.ok(args.prompt.includes("Authorization: Bearer"));
     const cbToken = createSessionCallbackToken({
       agentSessionId: "ase-mode-guard",
       secret: "lin-sec",
@@ -1269,6 +1268,26 @@ test("Edge Runner hydrates active watchers on restart (bounded by maxConcurrent,
     afterFastElicit.externalUrls.some((u) => u.url === "https://github.com/anilpixel/jianghu/pull/555"),
     "job/complete must merge externalUrls and NEVER wipe PR link attached by fast callback"
   );
+
+  // Watcher response arriving after Callback `elicitation` (`awaiting_clarification`) must be rejected (409)
+  const lateWatcherAfterElicit = await callEdge("/api/runner/sessions/ase-mode-guard/activity", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer runner-sec",
+    },
+    body: JSON.stringify({
+      activity: {
+        content: { type: "response", body: "Late watcher fallback should not overwrite elicitation" },
+      },
+      sessionPatch: { status: "complete", lastActivityType: "response", completionSource: "watcher" },
+    }),
+  });
+  assert.equal(lateWatcherAfterElicit.status, 409);
+  const lateWatcherData = await lateWatcherAfterElicit.json();
+  assert.equal(lateWatcherData.terminal, true);
+  assert.equal(lateWatcherData.status, "awaiting_clarification");
+  assert.equal((await store.getSession("ase-mode-guard")).status, "awaiting_clarification");
   assert.ok(
     linearSessionUpdates.at(-1).input.externalUrls.some(
       (u) => u.url === "https://github.com/anilpixel/jianghu/pull/555"

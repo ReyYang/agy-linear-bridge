@@ -51,6 +51,28 @@ ESC_TO_CANCEL_HINT_RE = re.compile(
 SECRET_PREVIEW_RE = re.compile(
     r"(token|secret|bearer|oauth|cookie|credential|authorization)", re.IGNORECASE
 )
+BEARER_TOKEN_RE = re.compile(
+    r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}",
+    re.IGNORECASE,
+)
+STRAY_TOKEN_META_RE = re.compile(
+    r"^,\s*\d+(?:\.\d+)?[kKmM]?\s+tokens(?:\s+\d+\s*\w*)?$", re.IGNORECASE
+)
+CALLBACK_ECHO_LINE_RE = re.compile(
+    r"^(?:>\s*)?(?:Linear\s+Callback|Callback)\b.*/api/sessions/",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Scrub Bearer tokens from any watcher-emitted text or action parameters."""
+    if not text:
+        return ""
+    return BEARER_TOKEN_RE.sub(lambda m: (m.group(1) or m.group(2) or "") + "[redacted]", text)
+
+
+def _normalize_anchor(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).lower()
 
 
 def _clean_spinner_text(raw: str) -> str:
@@ -87,6 +109,8 @@ def _is_banner_or_chrome_line(s: str) -> bool:
         or SPINNER_LINE_RE.match(s)
         or RUNNING_TASK_RE.match(s)
         or WORKED_FOR_RE.match(s)
+        or STRAY_TOKEN_META_RE.match(s)
+        or CALLBACK_ECHO_LINE_RE.match(s)
         or PROMPT_MARKER_RE.match(s)
     )
 
@@ -164,6 +188,9 @@ def should_emit_idle(
     idle_stable_seconds: float,
     previous_text_hash: str = "",
     final_text_hash: str = "",
+    initial_idle_hash: str = "",
+    prompt_anchor: str = "",
+    prompt_anchor_seen: bool = False,
     idle_confirm_seconds: float = 10.0,
     resume_grace_seconds: float = 45.0,
 ) -> bool:
@@ -175,12 +202,25 @@ def should_emit_idle(
         return False
 
     effective_hash = final_text_hash or compute_text_hash(stripped)
-    if not saw_running and previous_text_hash and effective_hash == previous_text_hash:
-        # Stale previous-turn text is still sitting on screen before the resumed turn starts.
-        return False
-    if is_resume and not saw_running and elapsed_since_attached < resume_grace_seconds:
-        # Give a cold uVM resume grace time to spin up and show a running indicator.
-        return False
+    clean_anchor = _normalize_anchor(prompt_anchor)
+    if not saw_running:
+        if previous_text_hash and effective_hash == previous_text_hash:
+            # Stale previous-turn text is still sitting on screen before the resumed turn starts.
+            return False
+        if is_resume:
+            # If the exact text visible at attach time has not changed and the new turn's
+            # prompt anchor is not confirmed above it, it is Turn N-1's stale output
+            # (for example, when Turn N-1 completed via callback or its previous hash differed).
+            if initial_idle_hash and effective_hash == initial_idle_hash:
+                if not (clean_anchor and prompt_anchor_seen):
+                    return False
+            # When we know the resumed prompt's anchor, never emit an idle screen while
+            # neither `saw_running` nor the new prompt anchor above finalText was observed.
+            if clean_anchor and not prompt_anchor_seen:
+                return False
+            if elapsed_since_attached < resume_grace_seconds:
+                # Give a cold uVM resume grace time to spin up and show a running indicator.
+                return False
     return True
 
 
@@ -196,11 +236,21 @@ def _trim_outer_blank_lines(lines: list[str]) -> list[str]:
     return rstripped[start:end]
 
 
-def _extract_final_text(content_lines: list[str]) -> str:
-    """Collect the final assistant response text, falling back past prompt echoes when no marker is visible."""
-    last_marker = -1
+def _locate_final_text_slice(
+    content_lines: list[str], *, prompt_tail: str = ""
+) -> tuple[int, list[str]]:
+    """Return `(start_idx, slice_lines)` for the latest turn's assistant reply."""
+    last_prompt = -1
     for idx, raw in enumerate(content_lines):
-        s = raw.strip()
+        if PROMPT_ECHO_RE.match(raw.strip()):
+            last_prompt = idx
+
+    # Scope marker search strictly after the latest echoed user prompt so a previous turn's
+    # Thought/Action marker never bleeds past a newly echoed follow-up prompt.
+    marker_search_start = last_prompt + 1 if last_prompt >= 0 else 0
+    last_marker = -1
+    for idx in range(marker_search_start, len(content_lines)):
+        s = content_lines[idx].strip()
         if (
             THOUGHT_FOR_RE.match(s)
             or ACTION_LINE_RE.match(s)
@@ -212,13 +262,24 @@ def _extract_final_text(content_lines: list[str]) -> str:
             last_marker = idx
 
     if last_marker >= 0:
-        tail = content_lines[last_marker + 1 :]
-    else:
-        last_prompt = -1
-        for idx, raw in enumerate(content_lines):
-            if PROMPT_ECHO_RE.match(raw.strip()):
-                last_prompt = idx
-        tail = content_lines[last_prompt + 1 :] if last_prompt >= 0 else content_lines
+        return last_marker + 1, content_lines[last_marker + 1 :]
+
+    if last_prompt >= 0:
+        start = last_prompt + 1
+        norm_tail = _normalize_anchor(prompt_tail)
+        if len(norm_tail) >= 3:
+            for idx in range(start, len(content_lines)):
+                if norm_tail in _normalize_anchor(content_lines[idx]):
+                    start = idx + 1
+                    break
+        return start, content_lines[start:]
+
+    return 0, content_lines
+
+
+def _extract_final_text(content_lines: list[str], *, prompt_tail: str = "") -> str:
+    """Collect the final assistant response text, staying strictly within the latest turn."""
+    _, tail = _locate_final_text_slice(content_lines, prompt_tail=prompt_tail)
 
     kept: list[str] = []
     for raw in tail:
@@ -234,13 +295,26 @@ def _extract_final_text(content_lines: list[str]) -> str:
     while kept and kept[-1] == "":
         kept.pop()
 
-    joined = textwrap.dedent("\n".join(kept)).strip()
+    joined = _redact_secrets(textwrap.dedent("\n".join(kept)).strip())
     if len(joined) > MAX_FINAL_TEXT_CHARS:
         return joined[:FINAL_TEXT_HEAD_CHARS].rstrip() + FINAL_TEXT_TRUNCATION_SUFFIX
     return joined
 
 
-def extract_snapshot(lines: list[str]) -> dict:
+def _has_prompt_anchor_before(
+    content_lines: list[str], *, anchor: str, before_idx: int
+) -> bool:
+    """Return True when `anchor` appears in `content_lines[:before_idx]`."""
+    norm_anchor = _normalize_anchor(anchor)
+    if len(norm_anchor) < 3 or before_idx <= 0:
+        return False
+    prefix_text = _normalize_anchor(" ".join(content_lines[:before_idx]))
+    return norm_anchor in prefix_text
+
+
+def extract_snapshot(
+    lines: list[str], *, prompt_anchor: str = "", prompt_tail: str = ""
+) -> dict:
     """Parse a rendered TUI frame into structured running state, actions, and final output."""
     normalized = _trim_outer_blank_lines(lines)
     content_lines, footer_lines = _find_screen_split(normalized)
@@ -294,6 +368,7 @@ def extract_snapshot(lines: list[str]) -> dict:
             param = re.sub(r"\s+", " ", param)
             if "/api/sessions/" in param:
                 continue
+            param = _redact_secrets(param)
             if param:
                 actions.append({"action": verb, "parameter": param[:300]})
 
@@ -327,8 +402,17 @@ def extract_snapshot(lines: list[str]) -> dict:
         elif has_esc_cancel:
             status_parts.append("Running in cloud")
 
-    status_text = " ".join(status_parts).strip()[:240]
-    final_text = _extract_final_text(content_lines) if is_idle else ""
+    status_text = _redact_secrets(" ".join(status_parts).strip())[:240]
+    slice_start, _ = _locate_final_text_slice(content_lines, prompt_tail=prompt_tail)
+    final_text = (
+        _extract_final_text(content_lines, prompt_tail=prompt_tail) if is_idle else ""
+    )
+    has_prompt_anchor = bool(
+        final_text
+        and _has_prompt_anchor_before(
+            content_lines, anchor=prompt_anchor, before_idx=slice_start
+        )
+    )
     final_text_hash = compute_text_hash(final_text)
     footer_preview = " | ".join(
         l.strip()
@@ -358,6 +442,7 @@ def extract_snapshot(lines: list[str]) -> dict:
         "actions": actions,
         "finalText": final_text,
         "finalTextHash": final_text_hash,
+        "hasPromptAnchor": has_prompt_anchor,
     }
 
 
@@ -377,6 +462,8 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--max-seconds", type=float, default=7200.0)
     parser.add_argument("--previous-text-hash", default="")
+    parser.add_argument("--prompt-anchor", default="")
+    parser.add_argument("--prompt-tail", default="")
     parser.add_argument("--idle-confirm-seconds", type=float, default=10.0)
     parser.add_argument("--resume-grace-seconds", type=float, default=45.0)
     args = parser.parse_args()
@@ -401,6 +488,7 @@ def main() -> int:
             extra_args=extra_args,
             rows=240,
             cols=160,
+            max_scrollback=1000,
         ) as sess:
             sess.wait_log(
                 rf"Streaming conversation {re.escape(args.conversation)}", timeout=45.0
@@ -409,7 +497,16 @@ def main() -> int:
             if stop_requested:
                 return 0
 
-            initial = extract_snapshot(sess.term.raw_lines())
+            initial = extract_snapshot(
+                sess.term.raw_lines(),
+                prompt_anchor=args.prompt_anchor,
+                prompt_tail=args.prompt_tail,
+            )
+            initial_idle_hash = (
+                initial["finalTextHash"]
+                if (args.resume and initial["isIdle"] and initial["finalText"])
+                else ""
+            )
             _emit(
                 {
                     "event": "attached",
@@ -473,7 +570,11 @@ def main() -> int:
                 if stop_requested:
                     return 0
 
-                snap = extract_snapshot(sess.term.raw_lines())
+                snap = extract_snapshot(
+                    sess.term.raw_lines(),
+                    prompt_anchor=args.prompt_anchor,
+                    prompt_tail=args.prompt_tail,
+                )
                 now_after = time.monotonic()
                 for item in snap["actions"]:
                     key = (item["action"], item["parameter"])
@@ -516,6 +617,9 @@ def main() -> int:
                         idle_stable_seconds=idle_stable,
                         previous_text_hash=args.previous_text_hash,
                         final_text_hash=snap_hash,
+                        initial_idle_hash=initial_idle_hash,
+                        prompt_anchor=args.prompt_anchor,
+                        prompt_anchor_seen=bool(snap.get("hasPromptAnchor")),
                         idle_confirm_seconds=args.idle_confirm_seconds,
                         resume_grace_seconds=args.resume_grace_seconds,
                     ):

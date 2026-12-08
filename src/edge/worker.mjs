@@ -2161,7 +2161,9 @@ async function handleRunnerApi({
     }
     if (
       body.activity?.content?.type === "response" &&
-      (current?.status === "complete" || current?.status === "error")
+      (current?.status === "complete" ||
+        current?.status === "error" ||
+        current?.status === "awaiting_clarification")
     ) {
       return Response.json(
         {

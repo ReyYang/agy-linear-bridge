@@ -46,14 +46,36 @@ def _char_display_width(ch: str) -> int:
 class MiniTerm:
     """Minimal ANSI virtual terminal grid for inspecting rendered TUI screens."""
 
-    def __init__(self, rows: int = 50, cols: int = 140) -> None:
+    def __init__(self, rows: int = 50, cols: int = 140, max_scrollback: int = 0) -> None:
         self.rows = rows
         self.cols = cols
+        self.max_scrollback = max(0, int(max_scrollback))
         self.grid = [[" "] * cols for _ in range(rows)]
+        self.scrollback: list[str] = []
         self.r = 0
         self.c = 0
+        self._saved_cursor = (0, 0)
         self.partial = ""
         self._last_char = " "
+
+    def _scroll_up(self, count: int = 1) -> None:
+        """Scroll viewport up by `count` rows, preserving scrolled-off lines when scrollback is enabled."""
+        steps = max(0, min(self.rows, count))
+        if steps <= 0:
+            return
+        if self.max_scrollback > 0:
+            for row in self.grid[:steps]:
+                self.scrollback.append("".join(row).rstrip())
+            if len(self.scrollback) > self.max_scrollback:
+                self.scrollback = self.scrollback[-self.max_scrollback :]
+        self.grid = self.grid[steps:] + [[" "] * self.cols for _ in range(steps)]
+
+    def _scroll_down(self, count: int = 1) -> None:
+        """Scroll viewport down by `count` rows."""
+        steps = max(0, min(self.rows, count))
+        if steps <= 0:
+            return
+        self.grid = [[" "] * self.cols for _ in range(steps)] + self.grid[: self.rows - steps]
 
     def _clear_cell(self, r: int, c: int) -> None:
         """Clear cell (r, c) while keeping wide-character halves consistent."""
@@ -141,12 +163,15 @@ class MiniTerm:
                             p in ("1049", "1047", "47") for p in params[1:].split(";")
                         ):
                             self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                            self.scrollback.clear()
                             self.r = 0
                             self.c = 0
                     elif cmd == "J":
                         mode = nums[0] if nums else 0
                         if mode in (2, 3):
                             self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                            if mode == 3:
+                                self.scrollback.clear()
                         elif mode == 0:
                             for col in range(self.c, self.cols):
                                 self._clear_cell(self.r, col)
@@ -187,6 +212,29 @@ class MiniTerm:
                                 + self.grid[self.r + count :]
                                 + [[" "] * self.cols for _ in range(count)]
                             )
+                    elif cmd == "S":
+                        count = max(1, min(self.rows, nums[0] if nums else 1))
+                        self._scroll_up(count)
+                    elif cmd == "T":
+                        if not params.startswith("?") and len(nums) <= 1:
+                            count = max(1, min(self.rows, nums[0] if nums else 1))
+                            self._scroll_down(count)
+                    elif cmd == "@":
+                        count = max(1, min(self.cols - self.c, nums[0] if nums else 1))
+                        self._clear_cell(self.r, self.c)
+                        row = self.grid[self.r]
+                        row[self.c : self.c] = [" "] * count
+                        del row[self.cols :]
+                        if row and row[-1] == "" and len(row) >= 2:
+                            row[-2] = " "
+                            row[-1] = " "
+                    elif cmd == "s":
+                        if not params:
+                            self._saved_cursor = (self.r, self.c)
+                    elif cmd == "u":
+                        if not params:
+                            self.r = max(0, min(self.rows - 1, self._saved_cursor[0]))
+                            self.c = max(0, min(self.cols - 1, self._saved_cursor[1]))
                     elif cmd == "P":
                         count = nums[0] if nums else 1
                         end_col = min(self.cols, self.c + count)
@@ -212,16 +260,34 @@ class MiniTerm:
                         i = end + 1
                     else:
                         i = end2 + 2
+                elif nxt == "M":
+                    # Reverse Index (RI): move cursor up one row, scrolling down if at top.
+                    if self.r > 0:
+                        self.r -= 1
+                    else:
+                        self._scroll_down(1)
+                    i += 2
+                elif nxt == "7":
+                    self._saved_cursor = (self.r, self.c)
+                    i += 2
+                elif nxt == "8":
+                    self.r = max(0, min(self.rows - 1, self._saved_cursor[0]))
+                    self.c = max(0, min(self.cols - 1, self._saved_cursor[1]))
+                    i += 2
                 else:
                     i += 2
             elif ch == "\r":
                 self.c = 0
                 i += 1
+            elif ch == "\t":
+                # Standard VT100 8-column tab stop cursor advance (non-destructive).
+                self.c = min(self.cols - 1, ((self.c // 8) + 1) * 8)
+                i += 1
             elif ch == "\n":
                 if self.r < self.rows - 1:
                     self.r += 1
                 else:
-                    self.grid = self.grid[1:] + [[" "] * self.cols]
+                    self._scroll_up(1)
                 i += 1
             elif ch == "\b":
                 self.c = max(0, self.c - 1)
@@ -240,8 +306,11 @@ class MiniTerm:
         ]
 
     def raw_lines(self) -> list[str]:
-        """Return all grid rows preserving internal blank lines for paragraph reconstruction."""
-        return ["".join(row).rstrip() for row in self.grid]
+        """Return scrollback + grid rows preserving internal blank lines for paragraph reconstruction."""
+        grid_rows = ["".join(row).rstrip() for row in self.grid]
+        if self.scrollback:
+            return [*self.scrollback, *grid_rows]
+        return grid_rows
 
     def render(self) -> str:
         return "\n".join(self.lines())
@@ -283,18 +352,20 @@ class PtySession:
         extra_args: list[str],
         rows: int = 50,
         cols: int = 140,
+        max_scrollback: int = 0,
     ) -> None:
         self.agy_bin = agy_bin
         self.cwd = cwd
         self.extra_args = extra_args
         self.rows = rows
         self.cols = cols
+        self.max_scrollback = max_scrollback
         self.log_path = Path(tempfile.gettempdir()) / (
             f"agy_provision_{os.getpid()}_{time.monotonic_ns()}.log"
         )
         self.master_fd = -1
         self.proc: subprocess.Popen[bytes] | None = None
-        self.term = MiniTerm(rows=rows, cols=cols)
+        self.term = MiniTerm(rows=rows, cols=cols, max_scrollback=max_scrollback)
         self._utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def __enter__(self) -> "PtySession":

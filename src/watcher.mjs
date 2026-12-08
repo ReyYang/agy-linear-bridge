@@ -3,12 +3,44 @@ import { createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { extractPullRequestUrls, mergeExternalUrls } from "./github-webhook.mjs";
 
+const BEARER_TOKEN_RE =
+  /(Authorization\s*:\s*Bearer\s+)[^\s"'`,;)]+|(\bBearer\s+)[A-Za-z0-9._-]{24,}/gi;
+const SENSITIVE_ANCHOR_RE =
+  /(authorization\s*:\s*bearer|\/api\/sessions\/|callback\s*token|callback\s*url)/i;
+
 function computeTextHash(text) {
   const normalized = String(text || "").trim();
   if (!normalized) {
     return "";
   }
   return createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+function redactSecrets(text) {
+  return String(text || "").replace(
+    BEARER_TOKEN_RE,
+    (_full, g1, g2) => `${g1 || g2 || ""}[redacted]`
+  );
+}
+
+/**
+ * Extract safe non-secret first/last anchor lines from a user follow-up prompt so the
+ * watcher can confirm that a resumed turn actually rendered before emitting idle text.
+ */
+export function extractPromptAnchors(rawPromptText) {
+  const safeLines = String(rawPromptText || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter((line) => line.length >= 3 && !SENSITIVE_ANCHOR_RE.test(line));
+  if (safeLines.length === 0) {
+    return { promptAnchor: "", promptTail: "" };
+  }
+  const preferredAnchor = safeLines.find((line) => line.length >= 6) || safeLines[0];
+  // Cap at 36 chars (~72 CJK display columns) so TUI line-wrapping never splits the anchor.
+  const promptAnchor = preferredAnchor.slice(0, 36).trim();
+  const lastLine = safeLines[safeLines.length - 1];
+  const promptTail = safeLines.length > 1 ? lastLine.slice(0, 36).trim() : "";
+  return { promptAnchor, promptTail };
 }
 
 /**
@@ -61,6 +93,8 @@ export class RemoteStreamWatcher {
     issueIdentifier = "",
     isResume = false,
     previousTextHash = "",
+    promptAnchor = "",
+    promptTail = "",
   }) {
     const settings = this._watcherSettings();
     if (!settings.enabled || !agentSessionId || !conversationId) {
@@ -113,6 +147,20 @@ export class RemoteStreamWatcher {
     }
     if (resolvedPrevHash) {
       args.push("--previous-text-hash", resolvedPrevHash);
+    }
+    const cleanAnchor =
+      typeof promptAnchor === "string" && !SENSITIVE_ANCHOR_RE.test(promptAnchor)
+        ? promptAnchor.replace(/\s+/g, " ").trim().slice(0, 120)
+        : "";
+    const cleanTail =
+      typeof promptTail === "string" && !SENSITIVE_ANCHOR_RE.test(promptTail)
+        ? promptTail.replace(/\s+/g, " ").trim().slice(0, 120)
+        : "";
+    if (cleanAnchor) {
+      args.push("--prompt-anchor", cleanAnchor);
+    }
+    if (cleanTail) {
+      args.push("--prompt-tail", cleanTail);
     }
 
     const child = this.spawnImpl(pythonBin, args, {
@@ -216,7 +264,7 @@ export class RemoteStreamWatcher {
     }
 
     if (event === "status") {
-      const text = typeof msg.text === "string" ? msg.text.trim() : "";
+      const text = typeof msg.text === "string" ? redactSecrets(msg.text).trim() : "";
       if (!text || !this._isSessionActive(agentSessionId)) {
         return;
       }
@@ -245,7 +293,8 @@ export class RemoteStreamWatcher {
         return;
       }
       const action = typeof msg.action === "string" ? msg.action.trim() : "";
-      const parameter = typeof msg.parameter === "string" ? msg.parameter.trim() : "";
+      const parameter =
+        typeof msg.parameter === "string" ? redactSecrets(msg.parameter).trim() : "";
       if (!action || !parameter) {
         return;
       }
@@ -280,7 +329,8 @@ export class RemoteStreamWatcher {
       if (entry.completing || !this._isSessionActive(agentSessionId)) {
         return;
       }
-      const finalText = typeof msg.finalText === "string" ? msg.finalText.trim() : "";
+      const finalText =
+        typeof msg.finalText === "string" ? redactSecrets(msg.finalText).trim() : "";
       if (!finalText) {
         return;
       }

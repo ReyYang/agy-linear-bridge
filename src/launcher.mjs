@@ -29,7 +29,7 @@ class Semaphore {
   }
 }
 
-function buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompletion = true } = {}) {
+function buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompletion = false } = {}) {
   if (!sessionCallback?.callbackUrl || !sessionCallback?.callbackToken) {
     return [];
   }
@@ -46,31 +46,29 @@ function buildSessionCallbackInstructions(sessionCallback, { watcherMirrorsCompl
     "## Linear Agent Session Callback Protocol (Required)",
     `- Linear AgentSession (\`${agentSessionId}\`) is held \`active\` and handed off to you.`,
     `- **Callback URL**: \`${callbackUrl}\``,
-    `- **Authorization Bearer Token**: \`${callbackToken}\` (scoped to this AgentSession only; never commit to git or PRs)`,
-    "- Post progress updates via HTTPS POST at key milestones so Linear does not mark the session `stale` after 30 minutes:",
-    `  - **Progress / keepalive (every 10-15 min on long runs)**: \`{"type":"thought","body":"..."}\` or \`{"type":"action","action":"...","parameter":"..."}\``,
-    `  - **Ask for human input (moves session to \`awaitingInput\`)**: \`{"type":"elicitation","body":"..."}\``,
-    `  - **Final completion (marks Linear AgentSession \`complete\`)**: \`{"type":"response","body":"Summary and PR link"}\``,
-    `  - **Attach PR link**: include \`"prUrl":"https://github.com/owner/repo/pull/123"\` (or \`"externalUrls":[...]\`) in any Callback JSON to attach the PR card to Linear.`,
-    `  - **Unrecoverable failure**: \`{"type":"error","body":"Failure reason"}\``,
-    "- Example:",
+    `- **Authorization Header**: \`Authorization: Bearer ${callbackToken}\` (scoped to this AgentSession only; never commit, write to files, or expose in PRs/visible replies)`,
+    "- **Primary lossless Markdown delivery**: Before finishing your turn, POST your **COMPLETE, full Markdown reply** (not an abridged summary) to the Callback URL so formatting, code blocks, and tables arrive cleanly in Linear without terminal line-wrapping:",
+    `  - **Completed turn**: \`{"type":"response","body":"<your full Markdown reply>"}\` (also include \`"prUrl":"https://github.com/owner/repo/pull/123"\` and \`"prBranch":"..."\` when a PR exists)`,
+    `  - **Need human input (moves session to \`awaitingInput\`)**: \`{"type":"elicitation","body":"<your full Markdown questions/options>"}\``,
+    `  - **Unrecoverable failure**: \`{"type":"error","body":"<failure reason>"}\``,
+    "- **JSON encoding**: Use `python3` or `jq` to JSON-encode multi-line Markdown cleanly (avoid hand-escaping quotes/newlines in shell strings). A background stream watcher mirrors live tool steps and acts as an automatic fallback, so you do not need to send routine `thought`/`action` callbacks on every step.",
+    "- Example (safe multi-line Markdown POST):",
     "  ```bash",
-    `  curl -fsS -X POST "${callbackUrl}" \\`,
-    `    -H "Authorization: Bearer ${callbackToken}" \\`,
-    `    -H "Content-Type: application/json" \\`,
-    `    -d '{"type":"thought","body":"Connected to remote workspace; investigating codebase."}'`,
+    `  python3 -c 'import json,sys,urllib.request; body=sys.stdin.read(); req=urllib.request.Request("${callbackUrl}", data=json.dumps({"type":"response","body":body}).encode(), headers={"Authorization":"Bearer ${callbackToken}","Content-Type":"application/json"}); urllib.request.urlopen(req, timeout=30)' <<'EOF'`,
+    "  <your complete Markdown reply here>",
+    "  EOF",
     "  ```",
-    "- **Scope note**: Use the Callback above for **AgentSession lifecycle** updates (`thought` / `action` / `elicitation` / final `response`). Use the cloud `linear` CLI (`/home/antigravity/.gemini/bin/linear`) if you also need to read upstream issue relations, move issue workflow states (`In Progress` / `In Review`), or post standalone issue comments.",
+    "- **Scope note**: Use the Callback above for **AgentSession lifecycle** updates (`response` / `elicitation` / `error`). Use the cloud `linear` CLI (`/home/antigravity/.gemini/bin/linear`) if you also need to read upstream issue relations or post standalone issue comments.",
   ];
 }
 
-function buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion = true } = {}) {
+function buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion = false } = {}) {
   if (watcherMirrorsCompletion || !sessionCallback?.callbackUrl || !sessionCallback?.callbackToken) {
     return [];
   }
   return [
     "",
-    `> Callback (\`thought\` progress / final \`response\`): \`POST ${sessionCallback.callbackUrl}\` · \`Authorization: Bearer ${sessionCallback.callbackToken}\``,
+    `> Callback (primary lossless Markdown reply): POST \`${sessionCallback.callbackUrl}\` · \`Authorization: Bearer ${sessionCallback.callbackToken}\` · JSON \`{"type":"response"|"elicitation"|"error","body":"<your complete Markdown reply>"}\` (add \`"prUrl"\` if applicable; JSON-encode via \`python3\`/\`jq\`; never commit or paste this token).`,
   ];
 }
 
@@ -167,7 +165,7 @@ export function buildDispatchPrompt({
   memoryBank = "",
   memoryContext = null,
   sessionCallback = null,
-  watcherMirrorsCompletion = true,
+  watcherMirrorsCompletion = false,
 }) {
   const identifier = issueContext?.identifier || "UNKNOWN-ISSUE";
   const branchName = String(issueContext?.branchName || "").trim();
@@ -254,7 +252,7 @@ export function buildFollowUpPrompt({
   comment,
   promptContext,
   sessionCallback = null,
-  watcherMirrorsCompletion = true,
+  watcherMirrorsCompletion = false,
 }) {
   const rawCommentBody = String(comment?.body || "").trim();
   const commentBody = isLinearThreadPlaceholder(rawCommentBody) ? "" : rawCommentBody;
@@ -280,7 +278,7 @@ export function buildGitHubFeedbackPrompt({
   feedback,
   memoryBank = "",
   sessionCallback = null,
-  watcherMirrorsCompletion = true,
+  watcherMirrorsCompletion = false,
 }) {
   const cleanIdentifier = String(issueIdentifier || "").trim() || "UNKNOWN-ISSUE";
   const cleanBranch = String(branchName || feedback?.branch || "").trim();

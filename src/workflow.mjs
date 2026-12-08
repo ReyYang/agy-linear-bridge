@@ -110,6 +110,7 @@ export class WorkflowLoader {
     this.logger = logger;
     this.nowFn = nowFn;
     this.cache = new Map();
+    this._ghUnavailable = false;
   }
 
   async load(project) {
@@ -152,6 +153,9 @@ export class WorkflowLoader {
         ? this.config.workflow.timeoutMs
         : 8_000;
     const ghBin = this.config?.workflow?.ghBin || "gh";
+    if (this._ghUnavailable) {
+      return null;
+    }
 
     const cacheKey = `${githubRepo}:${workflowPath}`;
     const now = this.nowFn();
@@ -196,6 +200,15 @@ export class WorkflowLoader {
       }
       return doc;
     } catch (err) {
+      if (err?.code === "ENOENT") {
+        if (!this._ghUnavailable) {
+          this._ghUnavailable = true;
+          this.logger.info?.(
+            `[workflow] ${ghBin} CLI not installed; skipping remote ${workflowPath} fetches`
+          );
+        }
+        return null;
+      }
       const errText = `${err?.stderr || ""} ${err?.message || ""}`;
       if (/\b404\b|Not Found/i.test(errText)) {
         if (cacheTtlMs > 0) {
