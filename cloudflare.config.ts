@@ -45,6 +45,7 @@ export default defineConfig({
       ),
       LINEAR_START_STATE: bindings.text(process.env.LINEAR_START_STATE || "In Progress"),
       LINEAR_COMPLETE_STATE: bindings.text(process.env.LINEAR_COMPLETE_STATE || "In Review"),
+      LINEAR_MERGED_STATE: bindings.text(process.env.LINEAR_MERGED_STATE || "Done"),
       CLAUDE_ROUTINE_BETA_HEADER: bindings.text(
         process.env.CLAUDE_ROUTINE_BETA_HEADER || "experimental-cc-routine-2026-04-01"
       ),

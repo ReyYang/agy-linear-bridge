@@ -64,6 +64,10 @@ function signLinear(secret, rawBody) {
   return crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
 }
 
+function signGitHub(secret, rawBody) {
+  return `sha256=${crypto.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+}
+
 const TEAM_STATES = [
   { id: "st-backlog", name: "Backlog", type: "backlog", position: 1 },
   { id: "st-todo", name: "Todo", type: "unstarted", position: 2 },
@@ -114,9 +118,16 @@ test("LinearClient getIssueStateInfo & updateIssueState send expected GraphQL op
   assert.equal(calls[1].variables.input.stateId, "st-review");
 });
 
-test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fallbacks, follow-up reopen, and terminal protection", async () => {
+test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fallbacks, merged->Done, Done reopen, and Canceled protection", async () => {
   assert.equal(pickWorkflowState(TEAM_STATES, "In Progress", "start")?.id, "st-progress");
   assert.equal(pickWorkflowState(TEAM_STATES, "In Review", "complete")?.id, "st-review");
+  assert.equal(pickWorkflowState(TEAM_STATES, "Done", "merged")?.id, "st-done");
+
+  // Fallback when team renames "Done" to "Shipped"
+  const customDoneStates = TEAM_STATES.map((s) =>
+    s.id === "st-done" ? { ...s, name: "Shipped" } : s
+  );
+  assert.equal(pickWorkflowState(customDoneStates, "Done", "merged")?.id, "st-done");
 
   // Fallback when team has no "In Review" state -> first completed state ("Done")
   const noReviewStates = TEAM_STATES.filter((s) => s.name !== "In Review");
@@ -127,6 +138,7 @@ test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fa
       autoUpdateState: true,
       startState: "In Progress",
       completeState: "In Review",
+      mergedState: "Done",
     },
   };
 
@@ -142,7 +154,7 @@ test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fa
     },
   };
 
-  // Terminal Done/Canceled are never overwritten
+  // Terminal Done must NOT be downgraded to In Review by late completion
   const doneSkip = await maybeAutoTransitionIssueState({
     linearClient,
     issueId: "iss-1",
@@ -152,7 +164,36 @@ test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fa
   assert.equal(doneSkip.reason, "already_terminal");
   assert.equal(stateChanges.length, 0);
 
-  // Follow-up from In Review -> moves back to In Progress
+  // Starting new/follow-up work on a Done issue reopens it to In Progress
+  const reopenFromDone = await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: "iss-1",
+    phase: "start",
+    isFollowUp: false,
+    cfg,
+  });
+  assert.equal(reopenFromDone.updated, true);
+  assert.equal(reopenFromDone.stateId, "st-progress");
+
+  // Canceled / Duplicate issues are never auto-reopened or auto-completed
+  mockedCurrentState = { id: "st-canceled", name: "Canceled", type: "canceled" };
+  const canceledSkip = await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: "iss-1",
+    phase: "start",
+    isFollowUp: true,
+    cfg,
+  });
+  assert.equal(canceledSkip.reason, "already_terminal");
+  const canceledMergeSkip = await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: "iss-1",
+    phase: "merged",
+    cfg,
+  });
+  assert.equal(canceledMergeSkip.reason, "already_terminal");
+
+  // Follow-up or new assignment from In Review -> moves back to In Progress
   mockedCurrentState = { id: "st-review", name: "In Review", type: "started" };
   const reopen = await maybeAutoTransitionIssueState({
     linearClient,
@@ -163,6 +204,16 @@ test("pickWorkflowState and maybeAutoTransitionIssueState handle exact match, fa
   });
   assert.equal(reopen.updated, true);
   assert.equal(reopen.stateId, "st-progress");
+
+  // PR merged from In Review -> moves to Done
+  const merged = await maybeAutoTransitionIssueState({
+    linearClient,
+    issueId: "iss-1",
+    phase: "merged",
+    cfg,
+  });
+  assert.equal(merged.updated, true);
+  assert.equal(merged.stateId, "st-done");
 });
 
 test("Edge Worker updates runner-backed issue workflow state across start -> review -> progress -> review and isolates/matches claude-routine PRs in D1", async () => {
@@ -378,6 +429,106 @@ test("Edge Worker updates runner-backed issue workflow state across start -> rev
     }),
   });
   assert.deepEqual(stateMutations, ["In Progress", "In Review", "In Progress", "In Review"]);
+
+  // 3b) GitHub PR merged -> transitions In Review -> Done
+  const mergeBody = Buffer.from(
+    JSON.stringify({
+      action: "closed",
+      repository: { full_name: "acme-org/sample-app" },
+      pull_request: {
+        number: 88,
+        merged: true,
+        merge_commit_sha: "merge-sha-88",
+        merged_by: { login: "alice" },
+        html_url: "https://github.com/acme-org/sample-app/pull/88",
+        title: "feat(YHU-42): implement auto-state",
+        head: { ref: "antigravity/yhu-42", sha: "head-sha-88" },
+      },
+    }),
+    "utf8"
+  );
+  const mergeRes = await callEdge("/webhooks/github", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-GitHub-Event": "pull_request",
+      "X-GitHub-Delivery": "gh-del-merge-88",
+      "X-Hub-Signature-256": signGitHub("gh-wh-sec", mergeBody),
+    },
+    body: mergeBody,
+  });
+  assert.equal(mergeRes.status, 200);
+  assert.deepEqual(stateMutations, ["In Progress", "In Review", "In Progress", "In Review", "Done"]);
+
+  // 3c) New follow-up after Done -> reopens Done -> In Progress
+  nowMs += 2_000;
+  const reopenRaw = Buffer.from(
+    JSON.stringify({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      webhookTimestamp: nowMs,
+      agentSession: { id: "ase-cloud-state-1", creator: { id: "h1", name: "User", app: false }, issue: { id: "iss-42", identifier: "YHU-42" } },
+      agentActivity: { id: "act-p3", type: "prompt", body: "One small follow-up fix" },
+    }),
+    "utf8"
+  );
+  await callEdge("/webhooks/linear", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Linear-Delivery": "del-c-3",
+      "Linear-Signature": signLinear("cloud-wh-sec", reopenRaw),
+    },
+    body: reopenRaw,
+  });
+  assert.deepEqual(stateMutations, [
+    "In Progress",
+    "In Review",
+    "In Progress",
+    "In Review",
+    "Done",
+    "In Progress",
+  ]);
+
+  // 3d) Even if the session was manually stopped, merging its PR still moves the issue to Done
+  const storeForStop = new D1BridgeStore(db, { nowFn });
+  await storeForStop.upsertSession("ase-cloud-state-1", { status: "stopped" });
+  const mergeBody2 = Buffer.from(
+    JSON.stringify({
+      action: "closed",
+      repository: { full_name: "acme-org/sample-app" },
+      pull_request: {
+        number: 89,
+        merged: true,
+        merge_commit_sha: "merge-sha-89",
+        merged_by: { login: "alice" },
+        html_url: "https://github.com/acme-org/sample-app/pull/89",
+        title: "fix(YHU-42): follow-up fix",
+        head: { ref: "antigravity/yhu-42-followup", sha: "head-sha-89" },
+      },
+    }),
+    "utf8"
+  );
+  const mergeRes2 = await callEdge("/webhooks/github", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-GitHub-Event": "pull_request",
+      "X-GitHub-Delivery": "gh-del-merge-89",
+      "X-Hub-Signature-256": signGitHub("gh-wh-sec", mergeBody2),
+    },
+    body: mergeBody2,
+  });
+  assert.equal(mergeRes2.status, 200);
+  assert.deepEqual(stateMutations, [
+    "In Progress",
+    "In Review",
+    "In Progress",
+    "In Review",
+    "Done",
+    "In Progress",
+    "Done",
+  ]);
 
   // 4) D1BridgeStore: claude-routine session without agyConversationId is excluded from watcher hydration and matched by PR lookup
   const store = new D1BridgeStore(db, { nowFn });

@@ -165,6 +165,7 @@ function resolveEnvConfig(env) {
         String(env.LINEAR_AUTO_UPDATE_STATE ?? "true").trim().toLowerCase() !== "false",
       startState: String(env.LINEAR_START_STATE || "In Progress").trim() || "In Progress",
       completeState: String(env.LINEAR_COMPLETE_STATE || "In Review").trim() || "In Review",
+      mergedState: String(env.LINEAR_MERGED_STATE || "Done").trim() || "Done",
     },
     knownAppUserIds: String(env.LINEAR_KNOWN_APP_USER_IDS || "")
       .split(/[,\s]+/)
@@ -314,6 +315,10 @@ export function pickWorkflowState(states, targetName, phase = "start") {
     return list.find((s) => s.type === "completed") || null;
   }
 
+  if (phase === "merged") {
+    return list.find((s) => s.type === "completed") || null;
+  }
+
   if (phase === "start") {
     const startedNonReview = list.find(
       (s) => s.type === "started" && !/review/i.test(String(s.name))
@@ -364,7 +369,7 @@ export async function maybeAutoTransitionIssueState({
     }
 
     const currentType = String(currentState?.type || "").toLowerCase();
-    if (currentType === "completed" || currentType === "canceled") {
+    if (currentType === "canceled" || currentType === "duplicate") {
       return { updated: false, reason: "already_terminal" };
     }
 
@@ -377,9 +382,9 @@ export async function maybeAutoTransitionIssueState({
       const canMoveFromStart =
         currentType === "backlog" ||
         currentType === "unstarted" ||
-        (isFollowUp &&
-          (currentNameLower === completeNameLower ||
-            (currentType === "started" && /review/i.test(currentNameLower))));
+        currentType === "completed" ||
+        currentNameLower === completeNameLower ||
+        (currentType === "started" && /review/i.test(currentNameLower));
       if (!canMoveFromStart) {
         return { updated: false, reason: "skip_existing_state" };
       }
@@ -396,7 +401,26 @@ export async function maybeAutoTransitionIssueState({
     }
 
     if (phase === "complete") {
+      if (currentType === "completed") {
+        return { updated: false, reason: "already_terminal" };
+      }
       const target = pickWorkflowState(states, cfg.linearWorkflow.completeState, "complete");
+      if (!target || target.id === currentState?.id) {
+        return { updated: false, reason: "unchanged" };
+      }
+      const res = await linearClient.updateIssueState(issueId, target.id);
+      return {
+        updated: Boolean(res?.success),
+        stateId: target.id,
+        stateName: target.name,
+      };
+    }
+
+    if (phase === "merged") {
+      if (currentType === "completed") {
+        return { updated: false, reason: "already_terminal" };
+      }
+      const target = pickWorkflowState(states, cfg.linearWorkflow.mergedState, "merged");
       if (!target || target.id === currentState?.id) {
         return { updated: false, reason: "unchanged" };
       }
@@ -1354,7 +1378,7 @@ async function processGitHubWebhookOnEdge({
   const app = resolveAppForSession(apps, session);
   const { linearClient, callbackSecret, target } = app;
   const agentSessionId = session.linearSessionId;
-  if (session.status === "stopped") {
+  if (session.status === "stopped" && ghEvent.kind !== "pr_merged") {
     return;
   }
 
@@ -1410,6 +1434,12 @@ async function processGitHubWebhookOnEdge({
       prNumber: ghEvent.prNumber,
       prBranch: ghEvent.branch || session.prBranch || null,
       externalUrls,
+    });
+    await maybeAutoTransitionIssueState({
+      linearClient,
+      issueId: session.issueId,
+      phase: "merged",
+      cfg,
     });
     await notifyPmWebhook({
       cfg,
