@@ -1,3 +1,9 @@
+import {
+  DEFAULT_MAX_RENDER_COMMENT_CHARS,
+  DEFAULT_MAX_RENDER_COMMENTS,
+  DEFAULT_MAX_RENDER_TOTAL_CHARS,
+  formatIssueCommentsBlock,
+} from "../issue-comments.mjs";
 import { isLinearThreadPlaceholder } from "../webhook.mjs";
 
 export const DEFAULT_CLAUDE_ROUTINE_BETA = "experimental-cc-routine-2026-04-01";
@@ -276,57 +282,91 @@ export function buildClaudeRoutineDispatchText({
   const headerText = headerLines.join("\n");
   const existingPrText = existingPrLines.filter((line) => line !== null).join("\n");
   const tailText = fixedTailLines.join("\n");
-
-  const fixedLength = headerText.length + existingPrText.length + tailText.length + 128;
-  const variableBudget = Math.max(2_000, MAX_ROUTINE_FIRE_TEXT_CHARS - fixedLength);
-  const perSectionCap = Math.max(600, Math.floor(variableBudget / 4));
-
-  const variableSections = [];
-  if (guidanceText) {
-    variableSections.push("", "## Workspace Guidance", truncateBlock(guidanceText, perSectionCap));
-  }
-
-  const description = String(issue.description || "").trim();
-  if (description) {
-    variableSections.push("", "## Issue Description", truncateBlock(description, perSectionCap * 2));
-  }
-
-  const commentNodes = Array.isArray(issue.comments?.nodes) ? issue.comments.nodes : [];
-  if (commentNodes.length > 0) {
-    const renderedComments = commentNodes
-      .slice(-10)
-      .map((c) => {
-        const author = String(c?.user?.displayName || c?.user?.name || "User").trim();
-        const body = String(c?.body || "").trim();
-        return body ? `- **${author}**: ${truncateBlock(body, 1_500)}` : "";
-      })
-      .filter(Boolean);
-    if (renderedComments.length > 0) {
-      variableSections.push(
-        "",
-        "## Recent Comments",
-        truncateBlock(renderedComments.join("\n"), perSectionCap)
-      );
-    }
-  }
-
-  if (latestPrompt || promptContext) {
-    variableSections.push("", "## Latest Trigger Prompt");
-    if (latestPrompt) {
-      variableSections.push(truncateBlock(latestPrompt, perSectionCap));
-    }
-    if (promptContext && promptContext !== latestPrompt) {
-      if (latestPrompt) variableSections.push("");
-      variableSections.push(truncateBlock(promptContext, perSectionCap));
-    }
-  }
-
-  const variableTextRaw = variableSections.join("\n");
   const prefixText = [headerText, existingPrText].filter((p) => Boolean(p && p.trim())).join("\n");
+
   const remainingForVariable = Math.max(
     0,
     MAX_ROUTINE_FIRE_TEXT_CHARS - prefixText.length - tailText.length - 8
   );
+
+  // Allocate variable-section budgets by priority so long descriptions never crowd out
+  // the triggering prompt or recent cross-thread review comments:
+  // 1) Latest Trigger Prompt, 2) Recent Comments, 3) Workspace Guidance, 4) Issue Description.
+  let remainingBudget = remainingForVariable;
+
+  let promptSection = "";
+  if (latestPrompt || promptContext) {
+    const promptHeading = "\n## Latest Trigger Prompt\n";
+    const promptMax = Math.min(12_000, Math.max(1_000, Math.floor(remainingBudget * 0.35)));
+    const promptParts = [];
+    if (latestPrompt) {
+      promptParts.push(truncateBlock(latestPrompt, promptMax));
+    }
+    if (promptContext && promptContext !== latestPrompt) {
+      const usedPrompt = promptParts.join("\n\n").length;
+      const contextMax = Math.max(0, promptMax - usedPrompt - 2);
+      if (contextMax > 0) {
+        promptParts.push(truncateBlock(promptContext, contextMax));
+      }
+    }
+    const promptBody = promptParts.filter(Boolean).join("\n\n");
+    if (promptBody) {
+      promptSection = `${promptHeading}${promptBody}`;
+      remainingBudget = Math.max(0, remainingBudget - promptSection.length - 1);
+    }
+  }
+
+  let commentsSection = "";
+  const commentsHeading = "\n## Recent Comments\n";
+  const commentsCap = Math.min(
+    DEFAULT_MAX_RENDER_TOTAL_CHARS,
+    Math.max(0, remainingBudget - commentsHeading.length - 1)
+  );
+  if (commentsCap > 0) {
+    const formattedComments = formatIssueCommentsBlock(issue, {
+      excludeExactLatestBody: latestPrompt,
+      maxComments: DEFAULT_MAX_RENDER_COMMENTS,
+      maxPerCommentChars: DEFAULT_MAX_RENDER_COMMENT_CHARS,
+      maxTotalChars: commentsCap,
+    });
+    if (formattedComments.text) {
+      commentsSection = `${commentsHeading}${formattedComments.text}`;
+      remainingBudget = Math.max(0, remainingBudget - commentsSection.length - 1);
+    }
+  }
+
+  let guidanceSection = "";
+  if (guidanceText && remainingBudget > 40) {
+    const guidanceHeading = "\n## Workspace Guidance\n";
+    const guidanceCap = Math.min(
+      10_000,
+      Math.max(0, remainingBudget - guidanceHeading.length - 1)
+    );
+    if (guidanceCap > 0) {
+      guidanceSection = `${guidanceHeading}${truncateBlock(guidanceText, guidanceCap)}`;
+      remainingBudget = Math.max(0, remainingBudget - guidanceSection.length - 1);
+    }
+  }
+
+  const description = String(issue.description || "").trim();
+  let descriptionSection = "";
+  if (description && remainingBudget > 40) {
+    const descriptionHeading = "\n## Issue Description\n";
+    const descriptionCap = Math.max(0, remainingBudget - descriptionHeading.length - 1);
+    if (descriptionCap > 0) {
+      descriptionSection = `${descriptionHeading}${truncateBlock(description, descriptionCap)}`;
+      remainingBudget = Math.max(0, remainingBudget - descriptionSection.length - 1);
+    }
+  }
+
+  const variableTextRaw = [
+    guidanceSection,
+    descriptionSection,
+    commentsSection,
+    promptSection,
+  ]
+    .filter(Boolean)
+    .join("\n");
   const boundedVariableText = truncateBlock(variableTextRaw, remainingForVariable);
 
   const combined = [prefixText, boundedVariableText, tailText]

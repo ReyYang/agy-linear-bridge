@@ -1,6 +1,7 @@
 import { ensureProjectProvisioned } from "./auto-provision.mjs";
 import { getProjectsConfig } from "./config.mjs";
 import { buildReviewGroupKey, mergeExternalUrls } from "./github-webhook.mjs";
+import { resolveThreadRootCommentId } from "./issue-comments.mjs";
 import {
   buildDispatchPrompt,
   buildFollowUpPrompt,
@@ -249,11 +250,15 @@ export class EventDispatcher {
     const comment = event.promptBody
       ? { body: event.promptBody }
       : event.comment || null;
+    const threadRootCommentId =
+      resolveThreadRootCommentId(event?.comment) || existing?.threadRootCommentId || null;
     const prompt = buildFollowUpPrompt({
       issueIdentifier,
       branchName: existing.suggestedBranchName || "",
       comment,
       promptContext: event.promptContext,
+      issueContext,
+      threadRootCommentId,
       guidance: event.guidance,
       sessionCallback,
       watcherMirrorsCompletion: false,
@@ -473,6 +478,10 @@ export class EventDispatcher {
     const existingBeforeLaunch = this.sessionStore.get(agentSessionId);
     const turnSeq = Number(existingBeforeLaunch?.turnSeq || 0) + 1;
     const suggestedBranchName = String(issueContext?.branchName || "").trim() || null;
+    const threadRootCommentId =
+      resolveThreadRootCommentId(event?.comment) ||
+      existingBeforeLaunch?.threadRootCommentId ||
+      null;
     const sessionCallback = this._buildSessionCallback(agentSessionId, turnSeq);
     const prompt = buildDispatchPrompt({
       issueContext,
@@ -527,6 +536,7 @@ export class EventDispatcher {
     this.sessionStore.upsert(agentSessionId, {
       issueId: issueContext?.id || event.issue?.id || null,
       issueIdentifier: issueContext?.identifier || event.issue?.identifier || null,
+      ...(threadRootCommentId ? { threadRootCommentId } : {}),
       turnSeq,
       status: "active",
       lastError: null,

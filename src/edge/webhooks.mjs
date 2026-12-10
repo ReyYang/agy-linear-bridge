@@ -1,4 +1,8 @@
 import { buildReviewGroupKey, mergeExternalUrls } from "../github-webhook.mjs";
+import {
+  compactIssueContextComments,
+  resolveThreadRootCommentId,
+} from "../issue-comments.mjs";
 import { isLocalExecutionMode, isStoppedStatus, SESSION_STATUS } from "../session-state.mjs";
 import {
   buildClaudeRoutineDispatchText,
@@ -23,7 +27,7 @@ export async function loadIssueContextSafe(linearClient, event, appKey) {
     try {
       const detailed = await linearClient.getIssueContext(event.issue.id);
       if (detailed) {
-        issueContext = detailed;
+        issueContext = compactIssueContextComments(detailed);
       }
     } catch (err) {
       logError("edge_issue_context_warning", {
@@ -364,6 +368,8 @@ export async function processLinearWebhookOnEdge({
     issueContext?.id || effectiveExisting?.issueId || event.issue?.id || null;
   const suggestedBranchName =
     String(issueContext?.branchName || effectiveExisting?.suggestedBranchName || "").trim() || null;
+  const threadRootCommentId =
+    resolveThreadRootCommentId(event?.comment) || effectiveExisting?.threadRootCommentId || null;
 
   await store.upsertSession(agentSessionId, {
     appKey,
@@ -372,6 +378,7 @@ export async function processLinearWebhookOnEdge({
     issueIdentifier:
       issueContext?.identifier || effectiveExisting?.issueIdentifier || event.issue?.identifier || null,
     ...(suggestedBranchName ? { suggestedBranchName } : {}),
+    ...(threadRootCommentId ? { threadRootCommentId } : {}),
     status: wasActive
       ? SESSION_STATUS.ACTIVE
       : isFollowUp

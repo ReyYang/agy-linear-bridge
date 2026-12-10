@@ -7,6 +7,7 @@ import {
   makeTimeoutSignal,
   RunnerSessionMirror,
 } from "./edge-proxy.mjs";
+import { resolveThreadRootCommentId } from "./issue-comments.mjs";
 import {
   buildDispatchPrompt,
   buildFollowUpPrompt,
@@ -573,6 +574,8 @@ export class EdgeRunner {
     const projectsConfig = getProjectsConfig(this.config);
     const isFollowUp = Boolean(event.action === "prompted" && existing?.agyConversationId);
     const labelSnapshot = parseModelDirective({ labels: issueContext?.labels || [] });
+    const threadRootCommentId =
+      resolveThreadRootCommentId(event?.comment) || existing?.threadRootCommentId || null;
 
     if (isFollowUp && existing?.execution === "local") {
       const issueIdentifier = existing.issueIdentifier || issueContext?.identifier || "";
@@ -582,6 +585,8 @@ export class EdgeRunner {
         branchName: existing.suggestedBranchName || "",
         comment,
         promptContext: event.promptContext,
+        issueContext,
+        threadRootCommentId,
         guidance: event.guidance,
         sessionCallback: null,
       });
@@ -637,6 +642,8 @@ export class EdgeRunner {
         branchName: existing.suggestedBranchName || "",
         comment,
         promptContext: event.promptContext,
+        issueContext,
+        threadRootCommentId,
         guidance: event.guidance,
         sessionCallback: null,
       });
@@ -705,6 +712,8 @@ export class EdgeRunner {
         branchName: existing.suggestedBranchName || "",
         comment,
         promptContext: event.promptContext,
+        issueContext,
+        threadRootCommentId,
         guidance: event.guidance,
         sessionCallback,
         watcherMirrorsCompletion: false,

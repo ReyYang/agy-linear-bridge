@@ -166,6 +166,25 @@ const ISSUE_CONTEXT_QUERY = `
         name
         type
       }
+      comments(first: 25, orderBy: createdAt) {
+        nodes {
+          id
+          body
+          createdAt
+          parentId
+          user {
+            id
+            name
+            displayName
+          }
+          botActor {
+            id
+            name
+            type
+            userDisplayName
+          }
+        }
+      }
     }
   }
 `;

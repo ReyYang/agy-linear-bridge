@@ -2,6 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import {
+  DEFAULT_MAX_RENDER_COMMENT_CHARS,
+  DEFAULT_MAX_RENDER_COMMENTS,
+  formatIssueCommentsBlock,
+  resolveThreadRootCommentId,
+} from "./issue-comments.mjs";
 import { shouldPassEffortFlag } from "./model-selection.mjs";
 import { isLinearThreadPlaceholder } from "./webhook.mjs";
 
@@ -233,6 +239,14 @@ export function buildDispatchPrompt({
     ? `\n<memory_context bank="${escapeXmlAttr(bankAttr)}" prefetched="true" project_initialized="${memoryContext?.projectInitialized ? "true" : "false"}">\n${prefetchedMarkdown}\n</memory_context>`
     : null;
 
+  const recentComments = formatIssueCommentsBlock(issueContext, {
+    excludeExactLatestBody: commentBody,
+    existingContainerText: rawPromptContext,
+    maxComments: DEFAULT_MAX_RENDER_COMMENTS,
+    maxPerCommentChars: DEFAULT_MAX_RENDER_COMMENT_CHARS,
+    maxTotalChars: 16_000,
+  });
+
   const memoryDonePhase = watcherMirrorsCompletion
     ? "delivering your final reply"
     : "sending your final `response` callback (or blocking `elicitation`)";
@@ -254,6 +268,7 @@ export function buildDispatchPrompt({
     "",
     hasIssueXml ? rawPromptContext : renderFallbackIssueXml(issueContext),
     !hasIssueXml && rawPromptContext ? `\n## Linear Prompt Context\n${rawPromptContext}` : null,
+    recentComments.text ? `\n## Recent Issue Comments\n${recentComments.text}` : null,
     commentBody && !isTextAlreadyIncluded(commentBody, rawPromptContext)
       ? `\n## Triggering Comment\n${commentBody}`
       : null,
@@ -286,6 +301,8 @@ export function buildFollowUpPrompt({
   issueIdentifier,
   comment,
   promptContext,
+  issueContext = null,
+  threadRootCommentId = null,
   sessionCallback = null,
   watcherMirrorsCompletion = false,
 }) {
@@ -298,13 +315,31 @@ export function buildFollowUpPrompt({
     rawPromptContext ||
     `Continue working on ${cleanIdentifier || "this task"}.`;
 
-  if (watcherMirrorsCompletion) {
-    return basePrompt;
+  const resolvedThreadRoot =
+    String(threadRootCommentId || "").trim() || resolveThreadRootCommentId(comment) || null;
+  const crossThreadComments = formatIssueCommentsBlock(issueContext, {
+    excludeThreadRootId: resolvedThreadRoot,
+    excludeExactLatestBody: commentBody,
+    existingContainerText: rawPromptContext,
+    maxComments: DEFAULT_MAX_RENDER_COMMENTS,
+    maxPerCommentChars: DEFAULT_MAX_RENDER_COMMENT_CHARS,
+    maxTotalChars: 16_000,
+  });
+
+  const parts = [basePrompt];
+  if (crossThreadComments.text) {
+    parts.push(
+      "",
+      "## Other Issue Comments (Cross-Thread Context)",
+      "<other_issue_comments>",
+      crossThreadComments.text,
+      "</other_issue_comments>"
+    );
   }
-  return [
-    basePrompt,
-    ...buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion }),
-  ].join("\n");
+  if (!watcherMirrorsCompletion) {
+    parts.push(...buildCompactCallbackReminder(sessionCallback, { watcherMirrorsCompletion }));
+  }
+  return parts.join("\n");
 }
 
 export function buildGitHubFeedbackPrompt({
