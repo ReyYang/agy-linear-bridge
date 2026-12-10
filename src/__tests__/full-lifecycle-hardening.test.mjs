@@ -899,14 +899,14 @@ test("Layer 4 hardening: router isolation/elicit, model-selection split & resume
     else process.env.LINEAR_CLIENT_SECRET = prevSecret;
   }
 
-  // 2) Model selection: split brackets, inline code / quote ignored, invalid prose rejected, omitted issueLabels preserves label model on GitHub feedback
-  assert.deepEqual(parseModelDirective({ texts: ["[model: opus] [effort: low]"] }), {
+  // 2) Model selection: split CLI flags, inline code / quote ignored, invalid prose rejected, omitted issueLabels preserves label model on GitHub feedback
+  assert.deepEqual(parseModelDirective({ texts: ["--model opus --effort low"] }), {
     model: "claude-opus-5-5-low",
     effort: "low",
     source: "directive",
   });
   assert.deepEqual(
-    parseModelDirective({ texts: ["`[model: opus]`\n> [model: hydrogen]\n[model: v2]"] }),
+    parseModelDirective({ texts: ["`--model opus`\n> --model hydrogen\n--model v2"] }),
     { model: "", effort: "", source: null }
   );
   assert.deepEqual(normalizeModelSpec("opus-medium", "low"), {

@@ -75,6 +75,14 @@ function stripFencedCode(raw) {
 }
 
 /**
+ * Unescape Markdown backslash escapes that Linear's rich-text serializer inserts
+ * around punctuation (e.g. `\--mac`, `--local\_cli`, `--neon\:high`).
+ */
+function unescapeLinearMarkdown(text) {
+  return String(text || "").replace(/\\([\-_:=])/g, "$1");
+}
+
+/**
  * Normalize an effort value into one of `low|medium|high|xhigh|max`, or `""` if invalid.
  */
 export function normalizeEffort(raw) {
@@ -166,12 +174,13 @@ export function normalizeModelSpec(rawModel, rawEffort = "") {
   return { model: spec, effort };
 }
 
-const BRACKET_DIRECTIVE_RE = /(?<!\!)\[([^\]]{2,160})\](?![(\[])/g;
 const SHORTHAND_EXEC_ALIASES = new Set([
   "mac",
+  "mac-cli",
   "local",
   "local-cli",
   "local_cli",
+  "agy-cli",
   "remote",
   "remote-agent",
   "agy-remote",
@@ -181,160 +190,165 @@ const SHORTHAND_EXEC_ALIASES = new Set([
   "local-bridge",
 ]);
 
-function parseShorthandBracket(inside) {
-  // Collapse whitespace around ':' or '=' so `exec: local` / `neon : high` stays a single token.
-  const normalized = String(inside || "")
-    .trim()
-    .replace(/\s*([:=])\s*/g, "$1");
-  if (!normalized) {
-    return null;
+// Match CLI-style flags (`--flag`, `--key=value`, `--key:value`, `--key value`)
+// including macOS/iOS Smart Dashes (`—flag`, `–flag`) when preceded by whitespace/delimiter
+// and immediately followed by an ASCII flag name (never matching spaced prose dashes like ` — local`
+// or Chinese dashes like `中文——remote`).
+const CLI_FLAG_TOKEN_RE =
+  /(?:(?:^|[\s,;(（\u4e00-\u9fff])--|(?:^|[\s,;(（])[—–])([A-Za-z][A-Za-z0-9._:=-]*)(?=$|[\s,;.)）\]，。、；：！？\u4e00-\u9fff])/g;
+const CLI_NEXT_VALUE_RE =
+  /^\s+([A-Za-z0-9][A-Za-z0-9._:-]*)(?=$|[\s,;.)）\]，。、；：！？\u4e00-\u9fff])/;
+
+function splitModelValue(rawValue) {
+  const value = String(rawValue || "").trim();
+  if (!value) {
+    return { rawModel: "", pairEffort: "" };
   }
-  const tokens = normalized
-    .split(/[\s,;]+/)
-    .map((t) => t.trim())
-    .filter(Boolean);
-  if (tokens.length === 0 || tokens.length > 6) {
-    return null;
+  const colonPair = value.match(/^([A-Za-z0-9._-]+)[:=](low|medium|high|xhigh|max)$/i);
+  if (colonPair?.[1] && colonPair?.[2] && normalizeModelSpec(colonPair[1]).model) {
+    return {
+      rawModel: colonPair[1],
+      pairEffort: normalizeEffort(colonPair[2]),
+    };
+  }
+  if (normalizeModelSpec(value).model) {
+    const suffixMatch = value.match(/^(.+)-(low|medium|high|xhigh)$/i);
+    return {
+      rawModel: value,
+      pairEffort: suffixMatch ? normalizeEffort(suffixMatch[2]) : "",
+    };
+  }
+  return { rawModel: "", pairEffort: "" };
+}
+
+/**
+ * Parse CLI-style `--` flags from a single text block (comment, issue title, or description).
+ *
+ * Supported forms:
+ * - Execution: `--mac`, `--local`, `--local-cli`, `--remote`, `--cloud`, `--remote-agent`,
+ *              `--exec <val>`, `--exec=<val>`, `--execution <val>`
+ * - Model:     `--opus`, `--sonnet`, `--neon`, `--hydrogen`, `--carbon`, `--orchestrator`,
+ *              `--neon-high`, `--neon:high`, `--neon=high`,
+ *              `--model <val>`, `--model=<val>`
+ * - Effort:    `--effort <low|medium|high|xhigh|max>`, `--effort=<val>`
+ */
+function parseCliDirectives(text) {
+  const cleaned = unescapeLinearMarkdown(stripFencedCode(text));
+  if (!cleaned.trim()) {
+    return { execution: "", rawModel: "", rawEffort: "" };
   }
 
-  let rawModel = "";
-  let rawEffort = "";
   let execution = "";
-  let hasNonEffortToken = false;
+  let rawModel = "";
+  let explicitEffort = "";
+  let modelPairEffort = "";
 
-  for (const token of tokens) {
+  CLI_FLAG_TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = CLI_FLAG_TOKEN_RE.exec(cleaned)) !== null) {
+    const token = match[1];
     const lower = token.toLowerCase();
+    const rest = cleaned.slice(match.index + match[0].length);
 
-    const keyedModel = token.match(/^model[:=]([A-Za-z0-9._-]+)$/i);
-    if (keyedModel?.[1] && normalizeModelSpec(keyedModel[1]).model) {
-      if (!rawModel) rawModel = keyedModel[1];
-      hasNonEffortToken = true;
-      continue;
-    }
-
-    const keyedEffort = token.match(/^effort[:=](low|medium|high|xhigh|max)$/i);
-    if (keyedEffort?.[1]) {
-      if (!rawEffort) rawEffort = normalizeEffort(keyedEffort[1]);
-      hasNonEffortToken = true;
-      continue;
-    }
-
-    const keyedExec = token.match(/^(?:exec|execution)[:=]([A-Za-z0-9._-]+)$/i);
-    if (keyedExec?.[1]) {
-      const exec = normalizeExecutionSpec(keyedExec[1]);
-      if (exec) {
-        if (!execution) execution = exec;
-        hasNonEffortToken = true;
-        continue;
+    // 1) Explicit keyed flags with inline separator: --exec=local, --exec:local, --model=opus, --effort=xhigh
+    const keyedExecInline = token.match(/^(?:exec|execution)[:=]([A-Za-z0-9._-]+)$/i);
+    if (keyedExecInline?.[1]) {
+      const exec = normalizeExecutionSpec(keyedExecInline[1]);
+      if (exec && !execution) {
+        execution = exec;
       }
-      return null;
+      continue;
     }
 
-    // Bare execution shorthand: [mac], [local], [remote], [cloud]
+    const keyedModelInline = token.match(/^model[:=]([A-Za-z0-9._:-]+)$/i);
+    if (keyedModelInline?.[1]) {
+      const parsed = splitModelValue(keyedModelInline[1]);
+      if (parsed.rawModel && !rawModel) {
+        rawModel = parsed.rawModel;
+        if (parsed.pairEffort && !modelPairEffort) {
+          modelPairEffort = parsed.pairEffort;
+        }
+      }
+      continue;
+    }
+
+    const keyedEffortInline = token.match(/^effort[:=](low|medium|high|xhigh|max)$/i);
+    if (keyedEffortInline?.[1]) {
+      const eff = normalizeEffort(keyedEffortInline[1]);
+      if (eff && !explicitEffort) {
+        explicitEffort = eff;
+      }
+      continue;
+    }
+
+    // 2) Explicit keyed flags with space-separated value: --exec local, --model neon:high, --effort xhigh
+    if (lower === "exec" || lower === "execution") {
+      const nextVal = rest.match(CLI_NEXT_VALUE_RE);
+      if (nextVal?.[1]) {
+        const exec = normalizeExecutionSpec(nextVal[1]);
+        if (exec && !execution) {
+          execution = exec;
+        }
+      }
+      continue;
+    }
+
+    if (lower === "model") {
+      const nextVal = rest.match(CLI_NEXT_VALUE_RE);
+      if (nextVal?.[1]) {
+        const parsed = splitModelValue(nextVal[1]);
+        if (parsed.rawModel && !rawModel) {
+          rawModel = parsed.rawModel;
+          if (parsed.pairEffort && !modelPairEffort) {
+            modelPairEffort = parsed.pairEffort;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (lower === "effort") {
+      const nextVal = rest.match(CLI_NEXT_VALUE_RE);
+      if (nextVal?.[1]) {
+        const eff = normalizeEffort(nextVal[1]);
+        if (eff && !explicitEffort) {
+          explicitEffort = eff;
+        }
+      }
+      continue;
+    }
+
+    // 3) Execution shorthand flags: --mac, --local, --local-cli, --remote, --cloud, --remote-agent
     if (SHORTHAND_EXEC_ALIASES.has(lower)) {
       const exec = normalizeExecutionSpec(lower);
-      if (exec) {
-        if (!execution) execution = exec;
-        hasNonEffortToken = true;
-        continue;
+      if (exec && !execution) {
+        execution = exec;
+      }
+      continue;
+    }
+
+    // 4) Model shorthand flags: --opus, --sonnet, --neon, --neon-high, --neon:high, --neon=high
+    const parsedModel = splitModelValue(token);
+    if (parsedModel.rawModel) {
+      if (!rawModel) {
+        rawModel = parsedModel.rawModel;
+      }
+      if (parsedModel.pairEffort && !modelPairEffort) {
+        modelPairEffort = parsedModel.pairEffort;
       }
     }
-
-    // Model+effort shorthand: [neon:high], [opus:medium], [hydrogen:xhigh]
-    const colonPair = token.match(/^([A-Za-z0-9._-]+)[:=](low|medium|high|xhigh|max)$/i);
-    if (colonPair?.[1] && colonPair?.[2] && normalizeModelSpec(colonPair[1]).model) {
-      if (!rawModel) rawModel = colonPair[1];
-      if (!rawEffort) rawEffort = normalizeEffort(colonPair[2]);
-      hasNonEffortToken = true;
-      continue;
-    }
-
-    // Bare model shorthand: [opus], [sonnet], [neon], [neon-high], [gemini-4-neon-high]
-    if (normalizeModelSpec(token).model) {
-      if (!rawModel) rawModel = token;
-      hasNonEffortToken = true;
-      continue;
-    }
-
-    // Bare effort token (only valid when paired with a model/exec token in the same bracket)
-    const bareEffort = normalizeEffort(lower);
-    if (bareEffort) {
-      if (!rawEffort) rawEffort = bareEffort;
-      continue;
-    }
-
-    // Any unrecognized prose word disqualifies the entire bracket from shorthand parsing
-    // so titles like "[Fix mac build]" or "[WIP local test]" never false-trigger.
-    return null;
   }
 
-  // Prevent bare priority brackets like "[high] Fix crash" from overriding reasoning effort.
-  if (!hasNonEffortToken) {
-    return null;
-  }
-
-  return { rawModel, rawEffort, execution };
+  return {
+    execution,
+    rawModel,
+    rawEffort: normalizeEffort(explicitEffort || modelPairEffort),
+  };
 }
 
 function parseSingleTextDirectiveRaw(text) {
-  const cleaned = stripFencedCode(text);
-  if (!cleaned.trim()) {
-    return { rawModel: "", rawEffort: "" };
-  }
-
-  let rawModel = "";
-  let rawEffort = "";
-
-  // Match bracketed directives:
-  // - Explicit keyed: [model: opus], [model: opus] [effort: low], [model: hydrogen, effort: xhigh]
-  // - Shorthand: [opus], [neon:high], [neon-high], [mac, neon:high]
-  for (const match of cleaned.matchAll(BRACKET_DIRECTIVE_RE)) {
-    const inside = match[1];
-    if (!rawModel) {
-      const modelPair = inside.match(
-        /\bmodel\s*[:=]\s*([A-Za-z0-9._-]+)(?=$|\s|[,;.)\]])/i
-      );
-      if (modelPair?.[1] && normalizeModelSpec(modelPair[1]).model) {
-        rawModel = modelPair[1];
-      }
-    }
-    if (!rawEffort) {
-      const effortPair = inside.match(/\beffort\s*[:=]\s*(low|medium|high|xhigh|max)\b/i);
-      if (effortPair?.[1]) {
-        rawEffort = effortPair[1];
-      }
-    }
-    if (!rawModel || !rawEffort) {
-      const short = parseShorthandBracket(inside);
-      if (short) {
-        if (!rawModel && short.rawModel) rawModel = short.rawModel;
-        if (!rawEffort && short.rawEffort) rawEffort = short.rawEffort;
-      }
-    }
-    if (rawModel && rawEffort) {
-      break;
-    }
-  }
-
-  // Fallback to CLI-style flags in comment text: `--model opus --effort medium`
-  if (!rawModel) {
-    const flagModel = cleaned.match(
-      /(?:^|\s)--model(?:=|\s+)([A-Za-z0-9._-]+)(?=$|\s|[,;.)\]])/i
-    );
-    if (flagModel?.[1] && normalizeModelSpec(flagModel[1]).model) {
-      rawModel = flagModel[1];
-    }
-  }
-  if (!rawEffort) {
-    const flagEffort = cleaned.match(
-      /(?:^|\s)--effort(?:=|\s+)(low|medium|high|xhigh|max)\b/i
-    );
-    if (flagEffort?.[1]) {
-      rawEffort = flagEffort[1];
-    }
-  }
-
-  return { rawModel, rawEffort: normalizeEffort(rawEffort) };
+  const { rawModel, rawEffort } = parseCliDirectives(text);
+  return { rawModel, rawEffort };
 }
 
 function parseLabelDirectivesRaw(labels = []) {
@@ -648,39 +662,7 @@ function normalizeConfigExecution(raw) {
 }
 
 function parseSingleExecutionTextDirective(text) {
-  const cleaned = stripFencedCode(text);
-  if (!cleaned.trim()) {
-    return "";
-  }
-
-  for (const match of cleaned.matchAll(BRACKET_DIRECTIVE_RE)) {
-    const inside = match[1];
-    const execPair = inside.match(/\b(?:exec|execution)\s*[:=]\s*([A-Za-z0-9._-]+)\b/i);
-    if (execPair?.[1]) {
-      const normalized = normalizeExecutionSpec(execPair[1]);
-      if (normalized) {
-        return normalized;
-      }
-    }
-    const short = parseShorthandBracket(inside);
-    if (short?.execution) {
-      return short.execution;
-    }
-  }
-
-  const flagMatch = cleaned.match(/(?:^|\s)--(?:exec|execution)(?:=|\s+)([A-Za-z0-9._-]+)\b/i);
-  if (flagMatch?.[1]) {
-    const normalized = normalizeExecutionSpec(flagMatch[1]);
-    if (normalized) {
-      return normalized;
-    }
-  }
-
-  if (/(?:^|\s)--remote-agent(?:\s|$)/i.test(cleaned)) {
-    return "remote";
-  }
-
-  return "";
+  return parseCliDirectives(text).execution;
 }
 
 /**

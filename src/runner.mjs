@@ -1085,7 +1085,7 @@ export class EdgeRunner {
           linearActivity: {
             content: {
               type: "elicitation",
-              body: `❌ Project **${matchedEntry.name || matchedEntry.key}** is restricted to local Mac execution (\`allowRemote: false\`) and cannot run on Google Cloud Remote Agent. Remove \`exec:remote\` or \`[exec: remote]\` to run locally.`,
+              body: `❌ Project **${matchedEntry.name || matchedEntry.key}** is restricted to local Mac execution (\`allowRemote: false\`) and cannot run on Google Cloud Remote Agent. Remove \`exec:remote\` or \`--remote\` / \`--exec remote\` to run locally.`,
             },
           },
         });

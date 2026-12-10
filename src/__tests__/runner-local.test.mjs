@@ -578,7 +578,7 @@ test("EdgeRunner execution=local-cli spawns local agy CLI with default neon-medi
   }
 });
 
-test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote / [exec: remote], streams watcher, and enforces allowRemote & denied patterns", async () => {
+test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote / --remote, streams watcher, and enforces allowRemote & denied patterns", async () => {
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-mac-hybrid-")));
   const appDir = path.join(tmpDir, "personal-app");
   const notesDir = path.join(tmpDir, "personal-notes");
@@ -749,7 +749,7 @@ test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote /
       "job-rem-block",
       "sess-rem-block",
       {
-        event: { action: "created", promptBody: "[exec: remote] Sync notes" },
+        event: { action: "created", promptBody: "--exec remote Sync notes" },
         issueContext: {
           id: "iss-rem-2",
           identifier: "ENG-102",
@@ -772,7 +772,7 @@ test("EdgeRunner Mac hybrid mode switches to cloud Remote Agent on exec:remote /
           "job-rem-denied",
           "sess-rem-denied",
           {
-            event: { action: "created", promptBody: "[exec: remote] Touch corp" },
+            event: { action: "created", promptBody: "--remote Touch corp" },
             issueContext: {
               id: "iss-rem-3",
               identifier: "ENG-103",

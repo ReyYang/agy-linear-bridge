@@ -55,13 +55,13 @@ test("normalizeEffort and normalizeModelSpec resolve aliases and pass-through fu
   });
 });
 
-test("parseModelDirective extracts bracketed directives, flags, and labels while ignoring fenced code blocks", () => {
-  const fromBracket = parseModelDirective({
+test("parseModelDirective extracts CLI flags and labels while ignoring fenced code blocks and retired bracket syntax", () => {
+  const fromCliKeyed = parseModelDirective({
     texts: [
-      "```\n[model: neon]\n```\n请用 [model: opus, effort: medium] 看下这个 PR",
+      "```\n--model neon\n```\n请用 --model opus --effort medium 看下这个 PR",
     ],
   });
-  assert.deepEqual(fromBracket, {
+  assert.deepEqual(fromCliKeyed, {
     model: "claude-opus-5-5-medium",
     effort: "medium",
     source: "directive",
@@ -75,6 +75,21 @@ test("parseModelDirective extracts bracketed directives, flags, and labels while
     effort: "xhigh",
     source: "directive",
   });
+
+  const fromShort = parseModelDirective({
+    texts: ["@Antigravity --neon:xhigh 看下这个 PR"],
+  });
+  assert.deepEqual(fromShort, {
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    source: "directive",
+  });
+
+  // Retired bracket syntax is no longer parsed
+  assert.deepEqual(
+    parseModelDirective({ texts: ["@Antigravity [model: opus] [neon:high]"] }),
+    { model: "", effort: "", source: null }
+  );
 
   const fromLabels = parseModelDirective({
     texts: ["普通需求描述"],
@@ -118,7 +133,7 @@ test("resolveModelSelection applies 4-layer precedence for new dispatches and pr
   // Priority 1: inline comment overrides everything
   assert.deepEqual(
     resolveModelSelection({
-      commentText: "@Antigravity [model: opus] 用最强逻辑审一遍",
+      commentText: "@Antigravity --opus 用最强逻辑审一遍",
       issueLabels: [{ name: "model:carbon" }],
       workflowFrontmatter: { model: "hydrogen", effort: "xhigh" },
       project: { model: "sonnet" },
@@ -142,7 +157,7 @@ test("resolveModelSelection applies 4-layer precedence for new dispatches and pr
   // Resume switches model when comment explicitly specifies a new model
   assert.deepEqual(
     resolveModelSelection({
-      commentText: "@Antigravity [model: opus] 再重审一遍",
+      commentText: "@Antigravity --model opus 再重审一遍",
       existingSession: {
         resolvedModel: "gemini-4-hydrogen-xhigh",
         resolvedEffort: "xhigh",
@@ -331,7 +346,7 @@ test("EventDispatcher forwards comment model selection on new launch and follow-
       agentSessionId: "sess-11",
       action: "created",
       issue: { id: "issue-1", identifier: "YHU-11", title: "Optimize widget" },
-      comment: { body: "@Antigravity [model: hydrogen, effort: xhigh] 设计一下" },
+      comment: { body: "@Antigravity --model hydrogen --effort xhigh 设计一下" },
     });
 
     assert.equal(launches.length, 1);
@@ -343,7 +358,7 @@ test("EventDispatcher forwards comment model selection on new launch and follow-
       agentSessionId: "sess-11",
       action: "prompted",
       issue: { id: "issue-1", identifier: "YHU-11" },
-      promptBody: "@Antigravity [model: opus] 用 Opus 复核",
+      promptBody: "@Antigravity --opus 用 Opus 复核",
     });
 
     assert.equal(resumes.length, 1);
@@ -486,7 +501,7 @@ test("parseExecutionDirective and resolveExecutionSelection resolve remote/local
 
   assert.deepEqual(
     parseExecutionDirective({
-      texts: ["```\n[exec: local]\n```\n请切换到 [model: opus, exec: remote]"],
+      texts: ["```\n--exec local\n```\n请切换到 --model opus --exec remote"],
     }),
     { execution: "remote", source: "directive" }
   );
@@ -510,8 +525,8 @@ test("parseExecutionDirective and resolveExecutionSelection resolve remote/local
   const projectsConfig = { defaultExecution: "local-cli" };
   assert.deepEqual(
     resolveExecutionSelection({
-      commentText: "[exec: local]",
-      issueDescription: "[exec: remote]",
+      commentText: "--mac",
+      issueDescription: "--remote",
       issueLabels: [{ name: "exec:remote" }],
       workflowFrontmatter: { execution: "remote" },
       project: { execution: "remote" },

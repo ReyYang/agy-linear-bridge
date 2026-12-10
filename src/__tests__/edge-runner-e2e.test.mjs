@@ -296,14 +296,14 @@ test("Real Edge + Real Mac EdgeRunner E2E: local-cli survives multiple poll cycl
       logger: { log() {}, info() {}, warn: console.warn, error: console.error },
     });
 
-    // 1) User sends shorthand [mac, neon:high] overriding sticky exec:remote + model:opus labels!
+    // 1) User sends CLI flags --mac --neon:high overriding sticky exec:remote + model:opus labels!
     await harness.sendMacWebhook(
       {
         action: "created",
         agentSession: {
           id: "sess-mac-e2e-1",
           issue: { id: "issue-yhu-8", identifier: "YHU-8", title: "Yubai bottom sheet" },
-          comment: { body: "@mac-antigravity [mac, neon:high] 接手完成编译、测试并提 PR" },
+          comment: { body: "@mac-antigravity --mac --neon:high 接手完成编译、测试并提 PR" },
         },
       },
       "del-mac-1"
@@ -407,7 +407,7 @@ test("Real Edge + Real Mac EdgeRunner E2E: local-cli survives multiple poll cycl
           issue: { id: "issue-yhu-8", identifier: "YHU-8", title: "Yubai bottom sheet" },
         },
         agentActivity: {
-          content: { type: "prompt", body: "[opus] 顺便补一个 UI 截图" },
+          content: { type: "prompt", body: "--opus 顺便补一个 UI 截图" },
         },
       },
       "del-mac-2"
@@ -797,29 +797,47 @@ test("session-state pure contract: legacy runners never self-kill queued session
   assert.deepEqual(splitRes.stopLocalSessionIds, ["s-stopped"]);
 });
 
-test("Shorthand bracket directives ([mac], [neon:high], [mac, neon:high], [opus]) work cleanly with zero prose/link false positives", () => {
-  // Single and combined shorthands
-  assert.deepEqual(parseExecutionDirective({ texts: ["@mac-antigravity [mac] 开始"] }), {
+test("CLI flag directives (--mac, --neon:high, --opus, --exec=local, Smart Dashes, Linear escapes) work cleanly with zero false positives", () => {
+  // Single and combined CLI flags
+  assert.deepEqual(parseExecutionDirective({ texts: ["@mac-antigravity --mac 开始"] }), {
     execution: "local-cli",
     source: "directive",
   });
-  assert.deepEqual(parseExecutionDirective({ texts: ["@mac-antigravity [remote] 跑云端"] }), {
+  assert.deepEqual(parseExecutionDirective({ texts: ["@mac-antigravity --remote 跑云端"] }), {
     execution: "remote",
     source: "directive",
   });
-  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity [neon:high] 接手"] }), {
+  assert.deepEqual(parseExecutionDirective({ texts: ["@mac-antigravity --cloud 跑云端"] }), {
+    execution: "remote",
+    source: "directive",
+  });
+  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity --neon:high 接手"] }), {
     model: "gemini-4-neon-high",
     effort: "high",
     source: "directive",
   });
-  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity [opus] 审一下"] }), {
+  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity --neon=xhigh 接手"] }), {
+    model: "gemini-4-neon-xhigh",
+    effort: "xhigh",
+    source: "directive",
+  });
+  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity --neon-medium 接手"] }), {
+    model: "gemini-4-neon-medium",
+    effort: "medium",
+    source: "directive",
+  });
+  assert.deepEqual(parseModelDirective({ texts: ["@mac-antigravity --opus 审一下"] }), {
     model: "claude-opus-5-5-high",
     effort: "high",
     source: "directive",
   });
+  assert.deepEqual(
+    parseModelDirective({ texts: ["@mac-antigravity --model=opus:medium 审一下"] }),
+    { model: "claude-opus-5-5-medium", effort: "medium", source: "directive" }
+  );
 
-  // Combined [mac, neon:high] overrides sticky exec:remote + model:opus labels
-  const comment = "@mac-antigravity [mac, neon:high] 接手完成编译测试";
+  // Combined --mac --neon:high overrides sticky exec:remote + model:opus labels
+  const comment = "@mac-antigravity --mac --neon:high 接手完成编译测试";
   const stickyLabels = [{ name: "exec:remote" }, { name: "model:opus" }];
   assert.equal(
     resolveExecutionSelection({ commentText: comment, issueLabels: stickyLabels }).execution,
@@ -830,30 +848,83 @@ test("Shorthand bracket directives ([mac], [neon:high], [mac, neon:high], [opus]
     { model: "gemini-4-neon-high", effort: "high", source: "comment" }
   );
 
-  // Space-separated shorthand [local neon xhigh]
+  // Sticky exec:remote label still applies when comment has no execution flag
   assert.equal(
-    resolveExecutionSelection({ commentText: "[local neon xhigh]" }).execution,
+    resolveExecutionSelection({
+      commentText: "@mac-antigravity 做 review 和 编译",
+      issueLabels: stickyLabels,
+      projectsConfig: { defaultExecution: "local-cli" },
+    }).execution,
+    "remote"
+  );
+
+  // Linear Markdown escaping + macOS/iOS Smart Dashes + Chinese punctuation boundaries
+  assert.equal(
+    parseExecutionDirective({ texts: ["@mac-antigravity \\--mac 你来编译"] }).execution,
     "local-cli"
   );
   assert.equal(
-    resolveModelSelection({ commentText: "[local neon xhigh]" }).model,
-    "gemini-4-neon-xhigh"
+    parseExecutionDirective({ texts: ["@mac-antigravity --local\\_cli 你来编译"] }).execution,
+    "local-cli"
+  );
+  assert.deepEqual(
+    parseModelDirective({ texts: ["@mac-antigravity --neon\\:xhigh，帮我看下"] }),
+    { model: "gemini-4-neon-xhigh", effort: "xhigh", source: "directive" }
+  );
+  assert.equal(
+    parseExecutionDirective({ texts: ["@mac-antigravity —mac 你来编译"] }).execution,
+    "local-cli"
+  );
+  assert.equal(
+    parseExecutionDirective({ texts: ["@mac-antigravity –exec local 你来编译"] }).execution,
+    "local-cli"
+  );
+  assert.deepEqual(
+    parseModelDirective({ texts: ["@mac-antigravity —neon:high 你来编译"] }),
+    { model: "gemini-4-neon-high", effort: "high", source: "directive" }
+  );
+  assert.equal(
+    parseExecutionDirective({ texts: ["请用--mac编译"] }).execution,
+    "local-cli"
   );
 
+  // Explicit --effort overrides model suffix in the same comment
+  assert.deepEqual(
+    parseModelDirective({ texts: ["@mac-antigravity --neon-high --effort low 速查"] }),
+    { model: "gemini-4-neon-low", effort: "low", source: "directive" }
+  );
+
+  // Issue description --neon-high keeps its embedded effort over lower-priority issue label effort:low
+  assert.deepEqual(
+    resolveModelSelection({
+      issueDescription: "Default --neon-high for this ticket",
+      issueLabels: [{ name: "effort:low" }],
+    }),
+    { model: "gemini-4-neon-high", effort: "high", source: "directive" }
+  );
+
+  // Retired bracket syntax (raw or Linear-escaped) is NOT parsed
+  assert.equal(parseExecutionDirective({ texts: ["@mac-antigravity [mac]"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["@mac-antigravity \\[mac\\]"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["@mac-antigravity [exec: local]"] }).execution, "");
+  assert.equal(parseModelDirective({ texts: ["@mac-antigravity [opus] [model: neon]"] }).model, "");
+
   // False-positive immunity checks:
-  // 1) Markdown links [mac](https://...) must NOT trigger
-  assert.equal(parseExecutionDirective({ texts: ["See [mac](https://apple.com) docs"] }).execution, "");
-  assert.equal(parseModelDirective({ texts: ["See [opus](https://example.com) spec"] }).model, "");
-  // 2) Prose brackets containing extra words must NOT trigger
-  assert.equal(parseExecutionDirective({ texts: ["[Fix mac crash on startup]"] }).execution, "");
-  assert.equal(parseModelDirective({ texts: ["[Switch opus theme color]"] }).model, "");
-  // 3) Priority tags like [high] / [low] / [medium] alone must NOT hijack effort
-  assert.equal(parseModelDirective({ texts: ["[high] Fix crash"] }).effort, "");
-  // 4) [cli] alone in ticket title must NOT switch execution mode (only explicit [exec: cli])
-  assert.equal(parseExecutionDirective({ texts: ["[cli] Fix output format"] }).execution, "");
-  assert.equal(parseExecutionDirective({ texts: ["[exec: cli] Fix output format"] }).execution, "local-cli");
-  // 5) Code blocks and quotes still ignored
-  assert.equal(parseExecutionDirective({ texts: ["`[mac]`\n> [local]"] }).execution, "");
+  // 1) Prose dashes & Chinese em-dashes must NOT trigger
+  assert.equal(parseExecutionDirective({ texts: ["中文说明——remote 对比"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["本地—remote对比"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["Design — local first"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["Design—local"] }).execution, "");
+  // 2) URLs and compound CLI flags must NOT trigger
+  assert.equal(parseExecutionDirective({ texts: ["See https://example.com/--mac"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["Run --remote-host racknerd --local-storage"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["Test --mac-pro build"] }).execution, "");
+  // 3) Standalone --cli and --high/--max must NOT hijack execution/effort
+  assert.equal(parseExecutionDirective({ texts: ["Fix --cli output format"] }).execution, "");
+  assert.equal(parseExecutionDirective({ texts: ["--exec cli Fix output format"] }).execution, "local-cli");
+  assert.equal(parseModelDirective({ texts: ["Pass --high --max 10"] }).effort, "");
+  // 4) Inline code, fenced code blocks, and quotes still ignored
+  assert.equal(parseExecutionDirective({ texts: ["`--mac`\n> --local\n```\n--remote\n```"] }).execution, "");
 });
 
 test("AgyStreamJsonParser handles split chunks, non-JSON warning lines, tool steps, and PR metadata extraction", () => {
@@ -983,7 +1054,7 @@ test("Real Edge + Real Cloud EdgeRunner E2E: cloud remote launch -> callback res
       agentSession: {
         id: "sess-cloud-e2e-1",
         issue: { id: "issue-yhu-8", identifier: "YHU-8", title: "Cloud design" },
-        comment: { body: "@Antigravity [neon:high] 做设计" },
+        comment: { body: "@Antigravity --neon:high 做设计" },
       },
     },
     "del-cloud-1"
