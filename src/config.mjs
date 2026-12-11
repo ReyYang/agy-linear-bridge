@@ -441,6 +441,51 @@ export function loadConfig(
           ? Math.max(1_000, Number(env.HINDSIGHT_PREFETCH_MAX_CHARS) || 6_000)
           : 6_000,
     },
+    openArtifacts: (() => {
+      const baseUrl = String(env.OA_LINK_BASE_URL || "")
+        .trim()
+        .replace(/\/+$/, "");
+      const tokenFileRaw = String(env.OA_LINK_TOKEN_FILE || "").trim();
+      let token = String(env.OA_LINK_TOKEN || "").trim();
+      if (!token && tokenFileRaw) {
+        try {
+          const resolved = path.isAbsolute(tokenFileRaw)
+            ? tokenFileRaw
+            : path.resolve(rootDir, tokenFileRaw);
+          if (fs.existsSync(resolved)) {
+            token = fs.readFileSync(resolved, "utf8").trim();
+          }
+        } catch {
+          // Unreadable token file leaves Open Artifacts Link disabled
+        }
+      }
+      const fallbackRaw = String(env.OA_LINK_FALLBACK_CWD || "data/oa-work").trim();
+      const fallbackCwd = path.isAbsolute(fallbackRaw)
+        ? fallbackRaw
+        : path.resolve(rootDir, fallbackRaw);
+      const convTtlSec =
+        env.OA_LINK_CONV_TTL_SEC !== undefined && env.OA_LINK_CONV_TTL_SEC !== ""
+          ? Math.max(60, Number(env.OA_LINK_CONV_TTL_SEC) || 7 * 24 * 3600)
+          : 7 * 24 * 3600;
+      return {
+        enabled: Boolean(baseUrl && token && env.OA_LINK_ENABLED !== "false"),
+        baseUrl,
+        token,
+        model: String(
+          env.OA_LINK_MODEL || projectsConfig?.defaultModel || "gemini-4-neon-medium"
+        ).trim(),
+        effort: String(env.OA_LINK_EFFORT || projectsConfig?.defaultEffort || "medium").trim(),
+        mode: String(env.OA_LINK_MODE || "accept-edits").trim(),
+        timeoutSec: Math.max(30, Number(env.OA_LINK_TIMEOUT_SEC || 300) || 300),
+        heartbeatTimeoutMs: Math.max(
+          15_000,
+          Number(env.OA_LINK_HEARTBEAT_TIMEOUT_MS || 90_000) || 90_000
+        ),
+        conversationsFile: path.join(rootDir, "data", "oa-conversations.json"),
+        conversationTtlMs: convTtlSec * 1000,
+        fallbackCwd,
+      };
+    })(),
     projectsConfig,
   };
 }

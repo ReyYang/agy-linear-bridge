@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadConfig } from "./config.mjs";
+import { getProjectsConfig, loadConfig } from "./config.mjs";
+import { OpenArtifactsLinkWorker } from "./open-artifacts-link.mjs";
 import { LinearTokenManager } from "./linear-auth.mjs";
 import { LinearClient } from "./linear-client.mjs";
 import { routeIssue } from "./router.mjs";
@@ -68,6 +69,9 @@ async function cmdRunner(config) {
     );
   }
   const runner = new EdgeRunner({ config });
+  const oaLink = config.openArtifacts?.enabled
+    ? new OpenArtifactsLinkWorker({ config, getProjectsConfig })
+    : null;
 
   let shuttingDown = false;
   const shutdown = async (signal) => {
@@ -79,7 +83,7 @@ async function cmdRunner(config) {
     try {
       runner.stop();
       await Promise.race([
-        runner.drainActiveJobs(),
+        Promise.allSettled([runner.drainActiveJobs(), oaLink ? oaLink.stop() : Promise.resolve()]),
         new Promise((resolve) => setTimeout(resolve, 6_000)),
       ]);
       // Give child process SIGTERM handlers / process-group cleanup a short window to exit cleanly
@@ -104,8 +108,11 @@ async function cmdRunner(config) {
     return;
   }
   runner.start({ skipImmediatePoll: true, initialClaimedCount: initialCount });
+  if (oaLink) {
+    oaLink.start();
+  }
   console.log(
-    `[agy-linear-bridge:runner] Connected to edge=${config.edge.baseUrl} runnerId=${runner.runnerId} (outbound-only, zero local ports)`
+    `[agy-linear-bridge:runner] Connected to edge=${config.edge.baseUrl} runnerId=${runner.runnerId} oaLink=${oaLink ? config.openArtifacts.baseUrl : "disabled"} (outbound-only, zero local ports)`
   );
 }
 
